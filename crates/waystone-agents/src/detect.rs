@@ -33,6 +33,7 @@ pub(crate) struct AgentSpec {
     pub root_key: &'static str,
     pub is_toml: bool,
     pub router_skill_dir: Option<PathBuf>,
+    pub router_plugin_dir: Option<PathBuf>,
 }
 
 pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
@@ -47,12 +48,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
+            router_plugin_dir: None,
         },
         AgentKind::ClaudeDesktop => AgentSpec {
             config_path: env.app_data.join("Claude").join("claude_desktop_config.json"),
             root_key: "mcpServers",
             is_toml: false,
             router_skill_dir: None,
+            router_plugin_dir: None,
         },
         AgentKind::VsCode => AgentSpec {
             config_path: env.app_data.join("Code").join("User").join("mcp.json"),
@@ -64,6 +67,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
+            router_plugin_dir: None,
         },
         AgentKind::Cursor => AgentSpec {
             config_path: env.user_profile.join(".cursor").join("mcp.json"),
@@ -75,6 +79,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
+            router_plugin_dir: None,
         },
         AgentKind::Windsurf => AgentSpec {
             config_path: env
@@ -85,6 +90,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             root_key: "mcpServers",
             is_toml: false,
             router_skill_dir: None,
+            router_plugin_dir: None,
         },
         AgentKind::GeminiCli => AgentSpec {
             config_path: env.user_profile.join(".gemini").join("settings.json"),
@@ -96,6 +102,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
+            router_plugin_dir: None,
         },
         AgentKind::Antigravity => AgentSpec {
             config_path: env
@@ -112,6 +119,13 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
+            router_plugin_dir: Some(
+                env.user_profile
+                    .join(".gemini")
+                    .join("config")
+                    .join("plugins")
+                    .join("waystone-router"),
+            ),
         },
         AgentKind::Codex => AgentSpec {
             config_path: env.user_profile.join(".codex").join("config.toml"),
@@ -123,6 +137,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
+            router_plugin_dir: None,
         },
         AgentKind::Cline => AgentSpec {
             config_path: env
@@ -136,12 +151,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             root_key: "mcpServers",
             is_toml: false,
             router_skill_dir: None,
+            router_plugin_dir: None,
         },
         AgentKind::Zed => AgentSpec {
             config_path: env.app_data.join("Zed").join("settings.json"),
             root_key: "context_servers",
             is_toml: false,
             router_skill_dir: None,
+            router_plugin_dir: None,
         },
     }
 }

@@ -600,12 +600,14 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     )
     .unwrap();
     let fake_exe = PathBuf::from(r"C:\Waystone\waystone.exe");
+    let enabled_manifests = gw.enabled_manifests();
     connect_agent_with_env(
         AgentKind::ClaudeCode,
         &fake_exe,
         47200,
         AgentTransport::Stdio,
         true,
+        &enabled_manifests,
         &agent_env,
     )
     .unwrap();
@@ -616,8 +618,16 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         AgentKind::Codex,
         AgentKind::Cline,
     ] {
-        connect_agent_with_env(kind, &fake_exe, 47200, AgentTransport::Http, false, &agent_env)
-            .unwrap();
+        connect_agent_with_env(
+            kind,
+            &fake_exe,
+            47200,
+            AgentTransport::Http,
+            false,
+            &enabled_manifests,
+            &agent_env,
+        )
+        .unwrap();
     }
     assert!(PathBuf::from(format!("{}.waystone.bak", claude_cfg.display())).is_file());
     let statuses = detect_all_agents_with_env(&cfg, &agent_env, false);

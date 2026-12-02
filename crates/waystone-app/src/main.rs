@@ -24,6 +24,19 @@ fn main() -> Result<()> {
         return stdio_bridge::run_stdio_bridge(port_override);
     }
 
+    if mode == "sync-routers" {
+        let config = AppConfig::load_or_default();
+        let mut manifests = waystone_mcp::default_plugins();
+        manifests.extend(config.custom_plugins.clone());
+        let enabled: Vec<_> = manifests
+            .into_iter()
+            .filter(|m| config.is_plugin_enabled(&m.id, m.default_enabled))
+            .collect();
+        let count = waystone_agents::sync_connected_agent_routers(&config, &enabled)?;
+        println!("Synced Waystone router skills and rules for {count} connected agent(s)");
+        return Ok(());
+    }
+
     let mut config = AppConfig::load_or_default();
     if let Some(p) = port_override {
         config.port = p;
@@ -51,6 +64,12 @@ fn main() -> Result<()> {
     let startup_links = config.linked_skill_urls.clone();
 
     let gateway = McpGateway::new(db, config, vault)?;
+    if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+        let _ = waystone_agents::sync_connected_agent_routers(
+            &gateway.config_snapshot(),
+            &gateway.enabled_manifests(),
+        );
+    }
 
     // Bounded 2-thread Tokio runtime keeps RAM low on multi-core Windows PCs.
     let rt = tokio::runtime::Builder::new_multi_thread()

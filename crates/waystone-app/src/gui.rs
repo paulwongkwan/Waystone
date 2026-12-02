@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
-use waystone_agents::{connect_agent, detect_all_agents, disconnect_agent};
+use waystone_agents::{
+    connect_agent, detect_all_agents, disconnect_agent, sync_connected_agent_routers,
+};
 use waystone_core::{AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime};
 use waystone_mcp::{detect_chrome_path, launch_in_chrome, McpGateway};
 use waystone_skills::{
@@ -463,7 +465,15 @@ pub fn run_gui(
             let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
             let res = if connect {
-                connect_agent(kind, &exe, cfg.port, pref.transport, pref.install_router_skill)
+                let enabled = gw.enabled_manifests();
+                connect_agent(
+                    kind,
+                    &exe,
+                    cfg.port,
+                    pref.transport,
+                    pref.install_router_skill,
+                    &enabled,
+                )
             } else {
                 disconnect_agent(kind)
             };
@@ -514,7 +524,15 @@ pub fn run_gui(
                 if agents.iter().any(|a| a.kind == kind && a.connected) {
                     let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
-                    if let Err(e) = connect_agent(kind, &exe, cfg.port, transport, pref.install_router_skill) {
+                    let enabled = gw.enabled_manifests();
+                    if let Err(e) = connect_agent(
+                        kind,
+                        &exe,
+                        cfg.port,
+                        transport,
+                        pref.install_router_skill,
+                        &enabled,
+                    ) {
                         if let Some(w) = ui_weak.upgrade() {
                             w.set_banner_is_error(true);
                             w.set_status_banner(format!("Transport switch failed: {e}").into());
@@ -551,7 +569,8 @@ pub fn run_gui(
                 if agents.iter().any(|a| a.kind == kind && a.connected) {
                     let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
-                    let _ = connect_agent(kind, &exe, cfg.port, pref.transport, install);
+                    let enabled = gw.enabled_manifests();
+                    let _ = connect_agent(kind, &exe, cfg.port, pref.transport, install, &enabled);
                 }
             }
             ra();
@@ -575,6 +594,9 @@ pub fn run_gui(
         let ui_weak = ui.as_weak();
         ui.on_toggle_plugin_enabled(move |pid, enabled| {
             let res = rt.block_on(gw.set_plugin_enabled(&pid, enabled));
+            if res.is_ok() && std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                let _ = sync_connected_agent_routers(&gw.config_snapshot(), &gw.enabled_manifests());
+            }
             if let Some(w) = ui_weak.upgrade() {
                 if let Err(e) = res {
                     w.set_banner_is_error(true);
@@ -773,6 +795,9 @@ pub fn run_gui(
             }
 
             let _ = rt.block_on(gw.refresh_plugin_tools(&pid));
+            if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                let _ = sync_connected_agent_routers(&gw.config_snapshot(), &gw.enabled_manifests());
+            }
             if let Some(w) = ui_weak.upgrade() {
                 w.set_show_plugin_config(false);
                 w.set_banner_is_error(false);
@@ -849,6 +874,9 @@ pub fn run_gui(
                 cfg.plugins.entry(pid.clone()).or_default().enabled = true;
             });
             let _ = rt.block_on(gw.refresh_plugin_tools(&pid));
+            if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                let _ = sync_connected_agent_routers(&gw.config_snapshot(), &gw.enabled_manifests());
+            }
 
             if let Some(w) = ui_weak.upgrade() {
                 w.set_show_add_custom_plugin(false);

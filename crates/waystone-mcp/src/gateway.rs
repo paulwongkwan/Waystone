@@ -123,13 +123,38 @@ impl McpGateway {
         list
     }
 
-    pub fn enabled_plugin_ids(&self) -> Vec<String> {
+    pub fn enabled_manifests(&self) -> Vec<PluginManifest> {
         let cfg = self.config.read().unwrap();
         self.all_manifests_from_cfg(&cfg)
             .into_iter()
             .filter(|m| cfg.is_plugin_enabled(&m.id, m.default_enabled))
+            .collect()
+    }
+
+    pub fn enabled_plugin_ids(&self) -> Vec<String> {
+        self.enabled_manifests()
+            .into_iter()
             .map(|m| m.id)
             .collect()
+    }
+
+    /// Concise dynamic instructions returned during MCP `initialize` so clients know
+    /// which MCP servers are currently enabled inside Waystone without loading every schema.
+    pub fn build_mcp_instructions(&self) -> String {
+        let enabled = self.enabled_manifests();
+        if enabled.is_empty() {
+            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, search_skills, and get_skill.".into();
+        }
+        let mut out = String::from(
+            "Waystone aggregates enabled MCP servers behind compact discovery tools (`search_tools` -> `call_tool`) and playbooks (`search_skills` -> `get_skill`).\nCurrently enabled MCP servers:\n",
+        );
+        for m in &enabled {
+            out.push_str(&format!("- {} ({}, {}): {}\n", m.name, m.id, m.category, m.description));
+        }
+        out.push_str(
+            "Always call `search_tools` (optionally filtered by `plugin` ID) before assuming any of these integrations is unavailable.",
+        );
+        out
     }
 
     pub fn seed_builtin_tool_cache(&self) -> Result<()> {
@@ -488,11 +513,12 @@ impl McpGateway {
                 "serverInfo": {
                     "name": "Waystone",
                     "version": "0.1.0"
-                }
+                },
+                "instructions": self.build_mcp_instructions()
             })),
             "ping" => Ok(json!({})),
             "notifications/initialized" => return None,
-            "tools/list" => Ok(json!({ "tools": gateway_meta_tools() })),
+            "tools/list" => Ok(json!({ "tools": gateway_meta_tools_for(&self.enabled_manifests()) })),
             "tools/call" => {
                 let params = req.params.unwrap_or(Value::Null);
                 let name = params
@@ -950,18 +976,37 @@ impl McpGateway {
 }
 
 pub fn gateway_meta_tools() -> Vec<McpToolDef> {
+    gateway_meta_tools_for(&[])
+}
+
+pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
+    let server_summary = if enabled.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = enabled
+            .iter()
+            .map(|m| format!("{} ({})", m.name, m.id))
+            .collect();
+        format!(" Currently enabled servers: {}.", items.join(", "))
+    };
+    let plugin_desc = if enabled.is_empty() {
+        "Optional plugin ID filter".to_string()
+    } else {
+        let ids: Vec<&str> = enabled.iter().map(|m| m.id.as_str()).collect();
+        format!("Optional plugin ID filter (enabled: {})", ids.join(", "))
+    };
+
     vec![
         McpToolDef {
             name: "search_tools".into(),
-            description: Some(
-                "Discover relevant MCP tools across enabled Waystone plugins without loading every schema into context. Returns qualified tool names (`<plugin>__<tool>`) and input schemas."
-                    .into(),
-            ),
+            description: Some(format!(
+                "Discover relevant MCP tools across enabled Waystone plugins without loading every schema into context. Returns qualified tool names (`<plugin>__<tool>`) and input schemas.{server_summary}"
+            )),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Keywords describing the needed capability (e.g. 'read file', 'timezone', 'github pull request')" },
-                    "plugin": { "type": "string", "description": "Optional plugin ID filter" },
+                    "plugin": { "type": "string", "description": plugin_desc },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum results (default 10)" },
                     "include_schema": { "type": "boolean", "description": "Include JSON input schemas (default true)" }
                 },
@@ -1036,7 +1081,24 @@ mod tests {
 
         let gw = McpGateway::new(db, cfg, vault).unwrap();
 
-        // tools/list returns only the 4 meta-tools
+        // initialize returns dynamic instructions listing enabled servers
+        let init_resp = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(0)),
+                method: "initialize".into(),
+                params: None,
+            })
+            .await
+            .unwrap();
+        let instructions = init_resp.result.unwrap()["instructions"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(instructions.contains("Filesystem"));
+        assert!(instructions.contains("Time & Timezones"));
+
+        // tools/list returns only the 4 meta-tools with enabled servers reflected
         let list_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
@@ -1048,6 +1110,9 @@ mod tests {
             .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
         assert_eq!(tools.len(), 4);
+        let search_desc = tools[0]["description"].as_str().unwrap();
+        assert!(search_desc.contains("filesystem"));
+        assert!(search_desc.contains("time"));
 
         // search_tools discovers time__get_current_time
         let search_res = gw.search_tools("current time timezone", None, 5, true).unwrap();
