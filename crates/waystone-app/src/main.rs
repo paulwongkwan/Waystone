@@ -33,7 +33,7 @@ fn main() -> Result<()> {
             .filter(|m| config.is_plugin_enabled(&m.id, m.default_enabled))
             .collect();
         let count = waystone_agents::sync_connected_agent_routers(&config, &enabled)?;
-        println!("Synced Waystone router skills and rules for {count} connected agent(s)");
+        println!("Synced Waystone router skills for {count} connected agent(s)");
         return Ok(());
     }
 
@@ -106,8 +106,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let start_minimized = args.iter().any(|a| a == "--minimized");
     let show_rx = handles.show_events.subscribe();
-    gui::run_gui(gateway, rt.handle().clone(), show_rx)
+    let oauth_rx = handles.oauth_events.subscribe();
+    gui::run_gui(gateway, rt.handle().clone(), show_rx, oauth_rx, start_minimized)
 }
 
 fn try_activate_existing_instance(port: u16) -> bool {

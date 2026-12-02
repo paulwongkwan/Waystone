@@ -43,6 +43,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default)]
+    pub launch_on_startup: bool,
+    #[serde(default)]
     pub watched_skill_dirs: Vec<String>,
     #[serde(default)]
     pub linked_skill_urls: Vec<String>,
@@ -85,6 +87,7 @@ impl Default for AppConfig {
             chrome_path: None,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             minimize_to_tray: true,
+            launch_on_startup: false,
             watched_skill_dirs: default_skill_dirs(),
             linked_skill_urls: Vec::new(),
             plugins,

@@ -87,9 +87,9 @@ impl OAuthManager {
     }
 
     /// Discovers OAuth 2.1 metadata (RFC 9728 / RFC 8414), performs Dynamic Client Registration
-    /// (RFC 7591) when needed, generates PKCE S256 parameters, and opens Chrome directly.
+    /// (RFC 7591) when needed, and generates PKCE S256 parameters without launching Chrome.
     #[allow(clippy::too_many_arguments)]
-    pub async fn start_chrome_login(
+    pub async fn prepare_login_flow(
         &self,
         plugin_id: &str,
         resource_url: &str,
@@ -98,7 +98,6 @@ impl OAuthManager {
         configured_client_id: Option<&str>,
         configured_auth_ep: Option<&str>,
         configured_token_ep: Option<&str>,
-        chrome_override: Option<&str>,
     ) -> Result<String> {
         let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
         let meta = self
@@ -158,7 +157,34 @@ impl OAuthManager {
             );
         }
 
-        let auth_url_str = auth_url.to_string();
+        Ok(auth_url.to_string())
+    }
+
+    /// Discovers OAuth 2.1 metadata (RFC 9728 / RFC 8414), performs Dynamic Client Registration
+    /// (RFC 7591) when needed, generates PKCE S256 parameters, and opens Chrome directly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_chrome_login(
+        &self,
+        plugin_id: &str,
+        resource_url: &str,
+        port: u16,
+        scopes: &[String],
+        configured_client_id: Option<&str>,
+        configured_auth_ep: Option<&str>,
+        configured_token_ep: Option<&str>,
+        chrome_override: Option<&str>,
+    ) -> Result<String> {
+        let auth_url_str = self
+            .prepare_login_flow(
+                plugin_id,
+                resource_url,
+                port,
+                scopes,
+                configured_client_id,
+                configured_auth_ep,
+                configured_token_ep,
+            )
+            .await?;
         launch_in_chrome(&auth_url_str, chrome_override)?;
         Ok(auth_url_str)
     }

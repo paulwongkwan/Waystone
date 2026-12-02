@@ -1,5 +1,5 @@
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -48,17 +48,30 @@ impl Drop for TrayHandle {
     }
 }
 
-static mut TRAY_TX: Option<Sender<TrayEvent>> = None;
+static TRAY_TX: OnceLock<Mutex<Option<Sender<TrayEvent>>>> = OnceLock::new();
+
+fn send_tray_event(ev: TrayEvent) {
+    if let Some(lock) = TRAY_TX.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+}
 
 /// Starts a tiny native Win32 hidden window + System Tray icon on a dedicated thread.
 pub fn spawn_windows_tray(tx: Sender<TrayEvent>) -> TrayHandle {
+    let cell = TRAY_TX.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(tx);
+    }
     let hwnd_holder = Arc::new(Mutex::new(None));
     let hwnd_clone = Arc::clone(&hwnd_holder);
 
     let _ = std::thread::Builder::new()
         .name("waystone-tray".into())
         .spawn(move || unsafe {
-            TRAY_TX = Some(tx);
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name: Vec<u16> = "WaystoneTrayWindow\0".encode_utf16().collect();
 
@@ -144,9 +157,7 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TRAY_CALLBACK => {
             let ev = lparam.0 as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                if let Some(ref tx) = TRAY_TX {
-                    let _ = tx.send(TrayEvent::ShowWindow);
-                }
+                send_tray_event(TrayEvent::ShowWindow);
             } else if ev == WM_RBUTTONUP {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -173,13 +184,9 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_COMMAND => {
             let cmd_id = wparam.0 & 0xFFFF;
             if cmd_id == ID_TRAY_SHOW {
-                if let Some(ref tx) = TRAY_TX {
-                    let _ = tx.send(TrayEvent::ShowWindow);
-                }
+                send_tray_event(TrayEvent::ShowWindow);
             } else if cmd_id == ID_TRAY_QUIT {
-                if let Some(ref tx) = TRAY_TX {
-                    let _ = tx.send(TrayEvent::QuitApp);
-                }
+                send_tray_event(TrayEvent::QuitApp);
                 PostQuitMessage(0);
             }
             LRESULT(0)

@@ -14,6 +14,7 @@ use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToo
 /// Async JSON-RPC 2.0 stdio transport for a single lazy-spawned MCP child process.
 pub struct StdioClient {
     child: Mutex<Child>,
+    rpc_lock: Mutex<()>,
     stdin: Mutex<ChildStdin>,
     stdout: Mutex<BufReader<ChildStdout>>,
     next_id: AtomicU64,
@@ -50,6 +51,7 @@ impl StdioClient {
 
         let client = Self {
             child: Mutex::new(child),
+            rpc_lock: Mutex::new(()),
             stdin: Mutex::new(stdin),
             stdout: Mutex::new(BufReader::new(stdout)),
             next_id: AtomicU64::new(1),
@@ -132,6 +134,7 @@ impl StdioClient {
     }
 
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value> {
+        let _rpc_guard = self.rpc_lock.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -194,5 +197,61 @@ impl StdioClient {
                 anyhow::bail!("Timed out waiting for stdio MCP response")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_stdio_requests_do_not_drop_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("echo_stdio.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
+    elif m == "tools/call":
+        arg = req["params"]["arguments"]["val"]
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"echo:{arg}"}], "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let client = StdioClient::spawn_and_initialize(
+            "python",
+            &["-u".into(), script.to_string_lossy().into_owned()],
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            client.call_tool("echo", json!({ "val": "one" })),
+            client.call_tool("echo", json!({ "val": "two" })),
+            client.call_tool("echo", json!({ "val": "three" })),
+            client.call_tool("echo", json!({ "val": "four" })),
+        );
+        assert_eq!(r1.unwrap().content[0].text.as_deref(), Some("echo:one"));
+        assert_eq!(r2.unwrap().content[0].text.as_deref(), Some("echo:two"));
+        assert_eq!(r3.unwrap().content[0].text.as_deref(), Some("echo:three"));
+        assert_eq!(r4.unwrap().content[0].text.as_deref(), Some("echo:four"));
+        client.shutdown().await;
     }
 }

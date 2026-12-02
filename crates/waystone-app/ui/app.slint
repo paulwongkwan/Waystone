@@ -23,6 +23,12 @@ export struct AgentRow {
     detection-reason: string,
 }
 
+export struct ToolInspectorRow {
+    qualified-name: string,
+    tool-name: string,
+    description: string,
+}
+
 export struct PluginRow {
     id: string,
     name: string,
@@ -30,6 +36,7 @@ export struct PluginRow {
     category: string,
     runtime-label: string,
     enabled: bool,
+    custom: bool,
     keep-warm: bool,
     running: bool,
     runtime-found: bool,
@@ -401,6 +408,8 @@ component PluginConfigDrawer inherits Rectangle {
     in property <string> plugin-name;
     in property <string> instructions;
     in property <string> setup-url;
+    in property <[string]> secret-keys;
+    in-out property <string> selected-secret-key;
     in property <string> secret-label;
     in property <bool> has-secret;
     in property <bool> is-filesystem;
@@ -415,7 +424,7 @@ component PluginConfigDrawer inherits Rectangle {
     in property <color> text-muted;
     in property <color> info-fg;
 
-    callback save-clicked(string, string, string);
+    callback save-clicked(string, string, string, string);
     callback close-clicked();
     callback open-url-clicked(string);
 
@@ -471,14 +480,29 @@ component PluginConfigDrawer inherits Rectangle {
 
         if root.has-secret : VerticalLayout {
             spacing: 4px;
+            if root.secret-keys.length > 1 : HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Environment Variable:";
+                    font-size: 11px;
+                    color: root.text-muted;
+                    vertical-alignment: center;
+                }
+                ComboBox {
+                    width: 240px;
+                    model: root.secret-keys;
+                    current-value <=> root.selected-secret-key;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
             Text {
-                text: root.secret-label + " (stored encrypted via Windows DPAPI; leave blank to keep)";
+                text: (root.secret-keys.length > 1 ? root.selected-secret-key : root.secret-label) + " (stored encrypted via Windows DPAPI; leave blank to keep)";
                 font-size: 11px;
                 color: root.text-muted;
                 wrap: word-wrap;
             }
             LineEdit {
-                placeholder-text: "Paste " + root.secret-label + " here...";
+                placeholder-text: "Paste " + (root.secret-keys.length > 1 ? root.selected-secret-key : root.secret-label) + " here...";
                 text <=> root.secret-input;
             }
         }
@@ -505,6 +529,7 @@ component PluginConfigDrawer inherits Rectangle {
                 clicked => {
                     root.save-clicked(
                         root.plugin-id,
+                        root.selected-secret-key,
                         root.secret-input,
                         root.dirs-input
                     );
@@ -513,6 +538,83 @@ component PluginConfigDrawer inherits Rectangle {
             Button {
                 text: "Close";
                 clicked => { root.close-clicked(); }
+            }
+        }
+    }
+}
+
+component PluginToolsDrawer inherits Rectangle {
+    in property <string> plugin-name;
+    in property <[ToolInspectorRow]> tools;
+    in property <color> card-bg;
+    in property <color> card-alt-bg;
+    in property <color> card-border;
+    in property <color> accent-color;
+    in property <color> text-primary;
+    in property <color> text-muted;
+    callback close-clicked();
+
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.accent-color;
+    background: root.card-bg;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Indexed Tools — " + root.plugin-name + " (" + root.tools.length + ")";
+                font-size: 14px;
+                font-weight: 700;
+                color: root.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+            Button {
+                text: "Close";
+                clicked => { root.close-clicked(); }
+            }
+        }
+
+        ScrollView {
+            height: 200px;
+            horizontal-stretch: 1;
+            content-width: self.visible-width;
+            content-height: tools-inner.preferred-height;
+
+            tools-inner := VerticalLayout {
+                width: parent.visible-width;
+                alignment: start;
+                padding-right: 10px;
+                spacing: 6px;
+
+                for t in root.tools : Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.card-border;
+                    background: root.card-alt-bg;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 2px;
+                        Text {
+                            text: t.qualified-name;
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: root.text-primary;
+                        }
+                        if t.description != "" : Text {
+                            text: t.description;
+                            font-size: 11px;
+                            color: root.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
         }
     }
@@ -588,12 +690,17 @@ export component WaystoneWindow inherits Window {
     in-out property <string> selected-plugin-name: "";
     in-out property <string> selected-plugin-instructions: "";
     in-out property <string> selected-plugin-setup-url: "";
+    in-out property <[string]> selected-plugin-secret-keys: [];
+    in-out property <string> selected-plugin-secret-key: "";
     in-out property <string> selected-plugin-secret-label: "";
     in-out property <bool> selected-plugin-has-secret: false;
     in-out property <bool> selected-plugin-is-filesystem: false;
     in-out property <string> selected-plugin-secret-input: "";
     in-out property <string> selected-plugin-dirs-input: "";
     in-out property <bool> show-plugin-config: false;
+    in-out property <bool> show-plugin-tools: false;
+    in-out property <string> inspected-plugin-name: "";
+    in-out property <[ToolInspectorRow]> inspected-plugin-tools: [];
     in-out property <bool> show-add-custom-plugin: false;
     in-out property <string> custom-plugin-id: "";
     in-out property <string> custom-plugin-name: "";
@@ -628,6 +735,7 @@ export component WaystoneWindow inherits Window {
     in-out property <string> setting-port: "47200";
     in-out property <string> setting-idle-secs: "300";
     in-out property <bool> setting-minimize-to-tray: true;
+    in-out property <bool> setting-launch-on-startup: false;
     in-out property <string> setting-chrome-path: "";
     in-out property <string> detected-chrome-status: "";
 
@@ -647,7 +755,9 @@ export component WaystoneWindow inherits Window {
     callback start-plugin-oauth(string);
     callback sign-out-plugin-oauth(string);
     callback open-plugin-config(string);
-    callback save-plugin-config(string, string, string);
+    callback save-plugin-config(string, string, string, string);
+    callback delete-custom-plugin(string);
+    callback inspect-plugin-tools(string);
     callback add-custom-plugin(string, string, string, string, string, string, bool);
     callback add-custom-plugin-json(string, string, string);
 
@@ -661,7 +771,7 @@ export component WaystoneWindow inherits Window {
     callback add-skill-folder(string);
     callback import-skill-catalog(string);
 
-    callback save-settings(string, string, bool, string);
+    callback save-settings(string, string, bool, bool, string);
     callback test-chrome-launch();
     callback hide-to-tray();
     callback toggle-theme();
@@ -1053,6 +1163,8 @@ export component WaystoneWindow inherits Window {
                         plugin-name: root.selected-plugin-name;
                         instructions: root.selected-plugin-instructions;
                         setup-url: root.selected-plugin-setup-url;
+                        secret-keys: root.selected-plugin-secret-keys;
+                        selected-secret-key <=> root.selected-plugin-secret-key;
                         secret-label: root.selected-plugin-secret-label;
                         has-secret: root.selected-plugin-has-secret;
                         is-filesystem: root.selected-plugin-is-filesystem;
@@ -1066,8 +1178,21 @@ export component WaystoneWindow inherits Window {
                         text-muted: root.text-muted;
                         info-fg: root.info-fg;
                         open-url-clicked(u) => { root.open-skill-link(u); }
-                        save-clicked(pid, sec, dirs) => { root.save-plugin-config(pid, sec, dirs); }
+                        save-clicked(pid, skey, sec, dirs) => { root.save-plugin-config(pid, skey, sec, dirs); }
                         close-clicked => { root.show-plugin-config = false; }
+                    }
+
+                    // Collapsible Tools Inspector Drawer
+                    if root.show-plugin-tools : PluginToolsDrawer {
+                        plugin-name: root.inspected-plugin-name;
+                        tools: root.inspected-plugin-tools;
+                        card-bg: root.card-bg;
+                        card-alt-bg: root.card-alt-bg;
+                        card-border: root.card-border;
+                        accent-color: root.accent-blue;
+                        text-primary: root.text-primary;
+                        text-muted: root.text-muted;
+                        close-clicked => { root.show-plugin-tools = false; }
                     }
 
                     ScrollView {
@@ -1194,6 +1319,14 @@ export component WaystoneWindow inherits Window {
                                             clicked => { root.open-plugin-config(p.id); }
                                         }
                                         Button { text: "Refresh Tools"; clicked => { root.refresh-plugin-tools(p.id); } }
+                                        if p.indexed-tools > 0 : Button {
+                                            text: "View Tools";
+                                            clicked => { root.inspect-plugin-tools(p.id); }
+                                        }
+                                        if p.custom : Button {
+                                            text: "Delete";
+                                            clicked => { root.delete-custom-plugin(p.id); }
+                                        }
                                         if p.bundled-skills > 0 : Badge {
                                             text: p.bundled-skills + " skill";
                                             bg: root.card-alt-bg;
@@ -1244,6 +1377,8 @@ export component WaystoneWindow inherits Window {
                         plugin-name: root.selected-plugin-name;
                         instructions: root.selected-plugin-instructions;
                         setup-url: root.selected-plugin-setup-url;
+                        secret-keys: root.selected-plugin-secret-keys;
+                        selected-secret-key <=> root.selected-plugin-secret-key;
                         secret-label: root.selected-plugin-secret-label;
                         has-secret: root.selected-plugin-has-secret;
                         is-filesystem: root.selected-plugin-is-filesystem;
@@ -1257,8 +1392,19 @@ export component WaystoneWindow inherits Window {
                         text-muted: root.text-muted;
                         info-fg: root.info-fg;
                         open-url-clicked(u) => { root.open-skill-link(u); }
-                        save-clicked(pid, sec, dirs) => { root.save-plugin-config(pid, sec, dirs); }
+                        save-clicked(pid, key, sec, dirs) => { root.save-plugin-config(pid, key, sec, dirs); }
                         close-clicked => { root.show-plugin-config = false; }
+                    }
+                    if root.show-plugin-tools : PluginToolsDrawer {
+                        plugin-name: root.inspected-plugin-name;
+                        tools: root.inspected-plugin-tools;
+                        card-bg: root.card-bg;
+                        card-alt-bg: root.card-alt-bg;
+                        card-border: root.card-border;
+                        accent-color: root.info-fg;
+                        text-primary: root.text-primary;
+                        text-muted: root.text-muted;
+                        close-clicked => { root.show-plugin-tools = false; }
                     }
 
                     if root.active-plugins.length == 0 : Rectangle {
@@ -1408,6 +1554,14 @@ export component WaystoneWindow inherits Window {
                                             clicked => { root.sign-out-plugin-oauth(p.id); }
                                         }
                                         Button { text: "Refresh Tools"; clicked => { root.refresh-plugin-tools(p.id); } }
+                                        if p.indexed-tools > 0 : Button {
+                                            text: "View Tools";
+                                            clicked => { root.inspect-plugin-tools(p.id); }
+                                        }
+                                        if p.custom : Button {
+                                            text: "Delete";
+                                            clicked => { root.delete-custom-plugin(p.id); }
+                                        }
                                         if p.has-secret-key || p.is-filesystem || p.has-setup-instructions : Button {
                                             text: p.secret-required && !p.secret-configured ? "Configure Token" : (p.has-setup-instructions ? "Setup / Configure" : "Configure");
                                             primary: p.secret-required && !p.secret-configured;
@@ -1915,6 +2069,8 @@ export component WaystoneWindow inherits Window {
                                         }
                                         Badge { text: "search_tools"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         Badge { text: "call_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
+                                        Badge { text: "mcp-add"; bg: root.neutral-bg; fg: root.neutral-fg; }
+                                        Badge { text: "mcp-remove"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         Badge { text: "search_skills"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         Badge { text: "get_skill"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                     }
@@ -1977,6 +2133,7 @@ export component WaystoneWindow inherits Window {
                                         Text { text: "Idle Reap (sec):"; vertical-alignment: center; color: root.text-primary; }
                                         LineEdit { text <=> root.setting-idle-secs; width: 85px; }
                                         CheckBox { text: "Minimize to Tray on Close"; checked <=> root.setting-minimize-to-tray; }
+                                        CheckBox { text: "Start on Windows Login"; checked <=> root.setting-launch-on-startup; }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
                                     HorizontalLayout {
@@ -1997,6 +2154,7 @@ export component WaystoneWindow inherits Window {
                                                     root.setting-port,
                                                     root.setting-idle-secs,
                                                     root.setting-minimize-to-tray,
+                                                    root.setting-launch-on-startup,
                                                     root.setting-chrome-path
                                                 );
                                             }

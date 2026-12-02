@@ -20,7 +20,28 @@ pub fn router() -> Router<AppState> {
     )
 }
 
+fn is_allowed_origin(headers: &HeaderMap) -> bool {
+    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let trimmed = origin_raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+    )
+}
+
 async fn mcp_get_handler(headers: HeaderMap) -> Response {
+    if !is_allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
+
     let wants_sse = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -35,19 +56,27 @@ async fn mcp_get_handler(headers: HeaderMap) -> Response {
             .into_response();
     }
 
+    let tools: Vec<String> = waystone_mcp::gateway::gateway_meta_tools()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+
     (
         StatusCode::OK,
         Json(json!({
             "name": "Waystone",
             "protocol": "mcp-streamable-http",
             "version": "2025-03-26",
-            "tools": ["search_tools", "call_tool", "search_skills", "get_skill"]
+            "tools": tools
         })),
     )
         .into_response()
 }
 
-async fn mcp_delete_handler() -> StatusCode {
+async fn mcp_delete_handler(headers: HeaderMap) -> StatusCode {
+    if !is_allowed_origin(&headers) {
+        return StatusCode::FORBIDDEN;
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -66,6 +95,9 @@ async fn mcp_post_handler(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
+    if !is_allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
     let incoming_session = headers
         .get(MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -280,6 +312,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get_info.status(), StatusCode::OK);
+        let info_bytes = get_info.into_body().collect().await.unwrap().to_bytes();
+        let info_json: serde_json::Value = serde_json::from_slice(&info_bytes).unwrap();
+        assert_eq!(info_json["tools"].as_array().unwrap().len(), 6);
+
+        // 4b. Origin CSRF protection: allow localhost, reject non-localhost Origin with 403
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        let local_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":10,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_origin.status(), StatusCode::OK);
 
         // 5. DELETE /mcp -> 204 No Content
         let del_resp = app

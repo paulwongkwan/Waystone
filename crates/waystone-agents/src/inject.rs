@@ -6,12 +6,6 @@ use waystone_core::{AgentKind, AgentTransport, AppConfig, PluginManifest};
 
 use crate::detect::{agent_spec, all_agent_kinds, detect_all_agents_with_env, AgentSpec, WindowsEnvDirs};
 
-const WAYSTONE_ROUTER_PLUGIN_JSON: &str = r#"{
-  "name": "waystone-router",
-  "description": "Always-on routing rule listing currently enabled Waystone MCP servers"
-}
-"#;
-
 fn sanitize_single_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -73,62 +67,7 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
     )
 }
 
-/// Renders the always-on Antigravity rule (`rules/AGENTS.md`) listing active Waystone MCP servers.
-pub fn render_antigravity_rule_md(enabled_plugins: &[PluginManifest]) -> String {
-    let mut out = String::from(
-        "# Waystone MCP Gateway Routing Rule\n\n\
-         Waystone (`waystone` MCP server) aggregates multiple MCP servers behind compact meta-tools (`search_tools`, `call_tool`, `mcp-add`, `mcp-remove`, `search_skills`, `get_skill`) instead of exposing every server's schema upfront.\n\n",
-    );
-
-    if enabled_plugins.is_empty() {
-        out.push_str("No optional Waystone plugins are currently enabled. When the user enables servers in Waystone, check `search_tools` on `waystone` first.\n");
-    } else {
-        out.push_str("## Enabled MCP Servers Inside Waystone\n\n");
-        for p in enabled_plugins {
-            out.push_str(&format!(
-                "- **{}** (`plugin: \"{}\"` · {}): {}\n",
-                sanitize_single_line(&p.name),
-                sanitize_single_line(&p.id),
-                sanitize_single_line(&p.category),
-                sanitize_single_line(&p.description),
-            ));
-        }
-        out.push_str(
-            "\n## Required Behavior\n\n\
-             - Whenever a request involves any of the enabled services or capabilities above, **immediately call `waystone`'s `search_tools`** (optionally passing `plugin: \"<id>\"`) and invoke the discovered tool via `call_tool`.\n\
-             - **Do not** claim one of these integrations is unavailable or tell the user to install another plugin for it when it is already enabled inside Waystone.\n\
-             - To attach another Waystone server or add a new custom MCP server on the fly, call `mcp-add` (or `mcp-remove` to detach it).\n\
-             - Call `search_skills` / `get_skill` on `waystone` whenever a domain playbook is helpful.\n",
-        );
-    }
-    out
-}
-
-fn write_router_artifacts(spec: &AgentSpec, enabled_plugins: &[PluginManifest]) -> Result<()> {
-    if let Some(dir) = &spec.router_skill_dir {
-        std::fs::create_dir_all(dir)?;
-        atomic_write(&dir.join("SKILL.md"), &render_router_skill_md(enabled_plugins))?;
-    }
-    if let Some(pdir) = &spec.router_plugin_dir {
-        let rules_dir = pdir.join("rules");
-        std::fs::create_dir_all(&rules_dir)?;
-        atomic_write(&pdir.join("plugin.json"), WAYSTONE_ROUTER_PLUGIN_JSON)?;
-        atomic_write(
-            &rules_dir.join("AGENTS.md"),
-            &render_antigravity_rule_md(enabled_plugins),
-        )?;
-    }
-    Ok(())
-}
-
-fn remove_router_artifacts(spec: &AgentSpec) {
-    if let Some(dir) = &spec.router_skill_dir {
-        let skill_file = dir.join("SKILL.md");
-        if skill_file.exists() {
-            let _ = std::fs::remove_file(skill_file);
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
+fn cleanup_legacy_router_plugin(spec: &AgentSpec) {
     if let Some(pdir) = &spec.router_plugin_dir {
         let rules_dir = pdir.join("rules");
         let agents_md = rules_dir.join("AGENTS.md");
@@ -146,6 +85,26 @@ fn remove_router_artifacts(spec: &AgentSpec) {
             let _ = std::fs::remove_dir(pdir);
         }
     }
+}
+
+fn write_router_artifacts(spec: &AgentSpec, enabled_plugins: &[PluginManifest]) -> Result<()> {
+    if let Some(dir) = &spec.router_skill_dir {
+        std::fs::create_dir_all(dir)?;
+        atomic_write(&dir.join("SKILL.md"), &render_router_skill_md(enabled_plugins))?;
+    }
+    cleanup_legacy_router_plugin(spec);
+    Ok(())
+}
+
+fn remove_router_artifacts(spec: &AgentSpec) {
+    if let Some(dir) = &spec.router_skill_dir {
+        let skill_file = dir.join("SKILL.md");
+        if skill_file.exists() {
+            let _ = std::fs::remove_file(skill_file);
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    cleanup_legacy_router_plugin(spec);
 }
 
 pub fn connect_agent(
@@ -185,11 +144,12 @@ pub fn connect_agent_with_env(
     }
 
     if spec.is_toml {
-        let existing = if spec.config_path.exists() {
+        let existing_raw = if spec.config_path.exists() {
             std::fs::read_to_string(&spec.config_path)?
         } else {
             String::new()
         };
+        let existing = existing_raw.trim_start_matches('\u{feff}');
         let mut doc = if existing.trim().is_empty() {
             DocumentMut::new()
         } else {
@@ -220,11 +180,12 @@ pub fn connect_agent_with_env(
         atomic_write(&spec.config_path, &doc.to_string())?;
     } else {
         let mut root_val = if spec.config_path.exists() {
-            let raw = std::fs::read_to_string(&spec.config_path)?;
+            let raw_file = std::fs::read_to_string(&spec.config_path)?;
+            let raw = raw_file.trim_start_matches('\u{feff}');
             if raw.trim().is_empty() {
                 Value::Object(Map::new())
             } else {
-                serde_json::from_str(&raw)
+                serde_json::from_str(raw)
                     .with_context(|| format!("Invalid JSON in {}", spec.config_path.display()))?
             }
         } else {
@@ -266,7 +227,8 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
     if spec.config_path.exists() {
         backup_if_needed(&spec.config_path)?;
         if spec.is_toml {
-            let raw = std::fs::read_to_string(&spec.config_path)?;
+            let raw_file = std::fs::read_to_string(&spec.config_path)?;
+            let raw = raw_file.trim_start_matches('\u{feff}');
             if let Ok(mut doc) = raw.parse::<DocumentMut>() {
                 if let Some(tbl) = doc.get_mut(spec.root_key).and_then(|i| i.as_table_mut()) {
                     tbl.remove("waystone");
@@ -274,8 +236,9 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
                 }
             }
         } else {
-            let raw = std::fs::read_to_string(&spec.config_path)?;
-            if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
+            let raw_file = std::fs::read_to_string(&spec.config_path)?;
+            let raw = raw_file.trim_start_matches('\u{feff}');
+            if let Ok(mut val) = serde_json::from_str::<Value>(raw) {
                 if let Some(servers) = val
                     .get_mut(spec.root_key)
                     .and_then(|v| v.as_object_mut())
@@ -435,11 +398,11 @@ mod tests {
         std::fs::create_dir_all(&env.user_profile).unwrap();
         std::fs::create_dir_all(env.user_profile.join(".codex")).unwrap();
 
-        // Seed Claude Code config with an existing unrelated server
+        // Seed Claude Code config with UTF-8 BOM + an existing unrelated server
         let claude_cfg = env.user_profile.join(".claude.json");
         std::fs::write(
             &claude_cfg,
-            r#"{ "theme": "dark", "mcpServers": { "other": { "command": "echo" } } }"#,
+            "\u{feff}{ \"theme\": \"dark\", \"mcpServers\": { \"other\": { \"command\": \"echo\" } } }",
         )
         .unwrap();
 
@@ -500,7 +463,7 @@ mod tests {
         assert_eq!(antigravity.transport, AgentTransport::Http);
         assert!(antigravity.router_skill_installed);
 
-        // Antigravity receives both dynamic router skill AND always-on plugin rule
+        // Antigravity receives dynamic router skill only (no bloated always-on plugin rule)
         let agy_skill_path = env
             .user_profile
             .join(".gemini")
@@ -508,20 +471,23 @@ mod tests {
             .join("skills")
             .join("waystone-gateway")
             .join("SKILL.md");
-        let agy_rule_path = env
+        let agy_rule_dir = env
             .user_profile
             .join(".gemini")
             .join("config")
             .join("plugins")
-            .join("waystone-router")
-            .join("rules")
-            .join("AGENTS.md");
+            .join("waystone-router");
+        let agy_rule_path = agy_rule_dir.join("rules").join("AGENTS.md");
         assert!(agy_skill_path.is_file());
-        assert!(agy_rule_path.is_file());
+        assert!(!agy_rule_dir.exists());
         assert!(std::fs::read_to_string(&agy_skill_path).unwrap().contains("Filesystem"));
-        assert!(std::fs::read_to_string(&agy_rule_path).unwrap().contains("Filesystem"));
 
-        // Enabling another plugin & calling sync updates both connected agents' router artifacts
+        // Seed a legacy waystone-router rule dir and verify sync removes it automatically
+        std::fs::create_dir_all(agy_rule_dir.join("rules")).unwrap();
+        std::fs::write(agy_rule_dir.join("plugin.json"), "{}").unwrap();
+        std::fs::write(&agy_rule_path, "legacy rule").unwrap();
+
+        // Enabling another plugin & calling sync updates router skill and cleans up legacy rule
         let updated_enabled = vec![
             sample_plugin("filesystem", "Filesystem", "Core", "Local files"),
             sample_plugin("gemini-api-docs", "Gemini API Docs", "Docs", "Official Gemini API documentation"),
@@ -529,11 +495,9 @@ mod tests {
         let synced = sync_connected_agent_routers_with_env(&cfg, &updated_enabled, &env).unwrap();
         assert_eq!(synced, 2);
         let agy_skill_updated = std::fs::read_to_string(&agy_skill_path).unwrap();
-        let agy_rule_updated = std::fs::read_to_string(&agy_rule_path).unwrap();
         assert!(agy_skill_updated.contains("Gemini API Docs"));
         assert!(agy_skill_updated.contains("gemini-api-docs"));
-        assert!(agy_rule_updated.contains("Gemini API Docs"));
-        assert!(agy_rule_updated.contains("gemini-api-docs"));
+        assert!(!agy_rule_dir.exists());
 
         let antigravity_json: Value = serde_json::from_str(
             &std::fs::read_to_string(

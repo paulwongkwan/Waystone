@@ -345,7 +345,8 @@ fn detect_connected_transport(
     root_key: &str,
     is_toml: bool,
 ) -> Option<AgentTransport> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw_file = std::fs::read_to_string(path).ok()?;
+    let raw = raw_file.trim_start_matches('\u{feff}');
     if is_toml {
         let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
         let ws = doc
@@ -362,7 +363,7 @@ fn detect_connected_transport(
         }
         return Some(AgentTransport::Http);
     }
-    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
     let ws = val
         .get(root_key)
         .and_then(|v| v.as_object())

@@ -946,6 +946,34 @@ impl McpGateway {
             .await
     }
 
+    pub fn last_plugin_error(&self, plugin_id: &str) -> Option<String> {
+        self.plugin_errors.read().unwrap().get(plugin_id).cloned()
+    }
+
+    /// Completes the OAuth callback, refreshes and indexes tools for the authenticated plugin,
+    /// clears or records any refresh error, and notifies listeners.
+    pub async fn complete_oauth_callback(
+        &self,
+        code: &str,
+        oauth_state: &str,
+    ) -> Result<(String, std::result::Result<usize, String>)> {
+        let plugin_id = self.oauth.handle_callback(code, oauth_state).await?;
+        let refresh_res = match self.refresh_plugin_tools(&plugin_id).await {
+            Ok(count) => Ok(count),
+            Err(err) => {
+                let msg = err.to_string();
+                tracing::warn!("Tool refresh after OAuth callback `{plugin_id}`: {msg}");
+                self.plugin_errors
+                    .write()
+                    .unwrap()
+                    .insert(plugin_id.clone(), msg.clone());
+                Err(msg)
+            }
+        };
+        self.notify_plugins_changed();
+        Ok((plugin_id, refresh_res))
+    }
+
     /// Handles an incoming MCP JSON-RPC 2.0 request (Streamable HTTP `/mcp` & `waystone.exe stdio`).
     pub async fn handle_rpc(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         // Notifications have no id and expect no JSON-RPC response.
@@ -1334,11 +1362,27 @@ impl McpGateway {
             })
             .collect();
 
-        Ok(json!({
+        let unindexed: Vec<Value> = target_plugins
+            .iter()
+            .filter(|pid| !tools.iter().any(|t| t.plugin_id == **pid))
+            .map(|pid| {
+                let err = self.plugin_errors.read().unwrap().get(pid).cloned();
+                json!({
+                    "plugin_id": pid,
+                    "last_error": err
+                })
+            })
+            .collect();
+
+        let mut payload = json!({
             "query": query,
             "count": results.len(),
             "tools": results
-        }))
+        });
+        if !unindexed.is_empty() {
+            payload["unindexed_enabled_plugins"] = json!(unindexed);
+        }
+        Ok(payload)
     }
 
     pub async fn call_discovered_tool(&self, raw_name: &str, arguments: Value) -> McpCallToolResult {
@@ -1953,13 +1997,28 @@ mod tests {
         assert!(search_desc.contains("filesystem"));
         assert!(search_desc.contains("time"));
 
-        // search_tools discovers time__get_current_time
+        // search_tools discovers time__get_current_time and hints any unindexed enabled plugins
         let search_res = gw.search_tools("current time timezone", None, 5, true).unwrap();
         assert!(search_res["count"].as_u64().unwrap() >= 1);
         assert_eq!(
             search_res["tools"][0]["qualified_name"].as_str().unwrap(),
             "time__get_current_time"
         );
+        // Built-ins have tools cached; enabling an unindexed remote plugin surfaces it in `unindexed_enabled_plugins`
+        gw.update_config(|c| {
+            c.plugins.entry("github".into()).or_default().enabled = true;
+        })
+        .unwrap();
+        let search_with_unindexed = gw.search_tools("current time", None, 5, false).unwrap();
+        assert!(search_with_unindexed["unindexed_enabled_plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["plugin_id"] == "github"));
+        gw.update_config(|c| {
+            c.plugins.entry("github".into()).or_default().enabled = false;
+        })
+        .unwrap();
 
         // call_tool executes time__get_current_time
         let call_res = gw
@@ -1989,6 +2048,8 @@ mod tests {
         assert_eq!(gw.skills().get_stats().unwrap().total_invocations, 1);
     }
 
+    static DATA_DIR_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
     #[tokio::test]
     async fn mcp_add_and_remove_attach_detach_custom_and_reject_duplicates() {
         struct EnvReset(Option<std::ffi::OsString>);
@@ -2001,8 +2062,9 @@ mod tests {
                 }
             }
         }
-        let dir = tempfile::tempdir().unwrap();
+        let _lock = DATA_DIR_LOCK.lock().await;
         let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
         std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
 
         let db = Database::open_in_memory().unwrap();
@@ -2168,8 +2230,9 @@ mod tests {
                 }
             }
         }
-        let dir = tempfile::tempdir().unwrap();
+        let _lock = DATA_DIR_LOCK.lock().await;
         let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
         std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
 
         let db = Database::open_in_memory().unwrap();

@@ -74,6 +74,8 @@ pub struct McpContent {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +84,8 @@ pub struct McpCallToolResult {
     pub content: Vec<McpContent>,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl McpCallToolResult {
@@ -90,8 +94,10 @@ impl McpCallToolResult {
             content: vec![McpContent {
                 kind: "text".into(),
                 text: Some(s.into()),
+                extra: serde_json::Map::new(),
             }],
             is_error: false,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -105,8 +111,43 @@ impl McpCallToolResult {
             content: vec![McpContent {
                 kind: "text".into(),
                 text: Some(s.into()),
+                extra: serde_json::Map::new(),
             }],
             is_error: true,
+            extra: serde_json::Map::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_call_tool_result_preserves_image_resource_and_structured_content() {
+        let raw = json!({
+            "content": [
+                {
+                    "type": "image",
+                    "data": "iVBORw0KGgo=",
+                    "mimeType": "image/png"
+                },
+                {
+                    "type": "resource",
+                    "resource": { "uri": "file:///a.txt", "text": "hello" }
+                }
+            ],
+            "isError": false,
+            "structuredContent": { "count": 2, "ok": true }
+        });
+
+        let parsed: McpCallToolResult = serde_json::from_value(raw).unwrap();
+        let re_encoded = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(re_encoded["content"][0]["type"], "image");
+        assert_eq!(re_encoded["content"][0]["data"], "iVBORw0KGgo=");
+        assert_eq!(re_encoded["content"][0]["mimeType"], "image/png");
+        assert_eq!(re_encoded["content"][1]["resource"]["uri"], "file:///a.txt");
+        assert_eq!(re_encoded["structuredContent"]["count"], 2);
     }
 }

@@ -24,6 +24,8 @@ pub fn run_gui(
     gateway: Arc<McpGateway>,
     rt_handle: Handle,
     mut show_rx: broadcast::Receiver<()>,
+    mut oauth_rx: broadcast::Receiver<String>,
+    start_minimized: bool,
 ) -> anyhow::Result<()> {
     let ui = WaystoneWindow::new()?;
     let selected_tags: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
@@ -135,6 +137,7 @@ pub fn run_gui(
             w.set_setting_port(cfg.port.to_string().into());
             w.set_setting_idle_secs(cfg.idle_timeout_secs.to_string().into());
             w.set_setting_minimize_to_tray(cfg.minimize_to_tray);
+            w.set_setting_launch_on_startup(cfg.launch_on_startup);
             w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
 
             let logs = gw.db().recent_audit_logs(60).unwrap_or_default();
@@ -220,6 +223,7 @@ pub fn run_gui(
                     category: s.manifest.category.into(),
                     runtime_label: runtime_label.into(),
                     enabled: s.enabled,
+                    custom: s.manifest.custom,
                     keep_warm: s.keep_warm,
                     running: s.running,
                     runtime_found: s.runtime_found,
@@ -394,6 +398,59 @@ pub fn run_gui(
     refresh_agents();
     refresh_plugins();
     refresh_skills();
+
+    // Auto-refresh UI and focus window when an OAuth login completes via /oauth/callback
+    {
+        let ui_weak_oauth = ui.as_weak();
+        let gw_oauth = Arc::clone(&gateway);
+        let rp_oauth = refresh_plugins.clone();
+        let rd_oauth = refresh_dashboard.clone();
+        let rs_oauth = refresh_skills.clone();
+        rt_handle.spawn(async move {
+            loop {
+                match oauth_rx.recv().await {
+                    Ok(plugin_id) => {
+                        let count = gw_oauth
+                            .db()
+                            .count_tools_for_plugins(std::slice::from_ref(&plugin_id))
+                            .unwrap_or(0);
+                        let err_msg = gw_oauth.last_plugin_error(&plugin_id);
+                        let w_copy = ui_weak_oauth.clone();
+                        let rp_c = rp_oauth.clone();
+                        let rd_c = rd_oauth.clone();
+                        let rs_c = rs_oauth.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            rp_c();
+                            rd_c();
+                            rs_c();
+                            if let Some(w) = w_copy.upgrade() {
+                                if let Some(err) = err_msg {
+                                    w.set_banner_is_error(true);
+                                    w.set_status_banner(
+                                        format!(
+                                            "Signed in to `{plugin_id}`, but tool refresh failed: {err}"
+                                        )
+                                        .into(),
+                                    );
+                                } else {
+                                    w.set_banner_is_error(false);
+                                    w.set_status_banner(
+                                        format!(
+                                            "Signed in to `{plugin_id}` and refreshed {count} tool(s)"
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+                            restore_and_focus_window(&w_copy);
+                        });
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 
     // Wire Callbacks
     {
@@ -593,28 +650,53 @@ pub fn run_gui(
         let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
         ui.on_toggle_plugin_enabled(move |pid, enabled| {
-            let res = rt.block_on(gw.set_plugin_enabled(&pid, enabled));
-            if res.is_ok() && std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
-                let _ = sync_connected_agent_routers(&gw.config_snapshot(), &gw.enabled_manifests());
-            }
+            let pid_str = pid.to_string();
             if let Some(w) = ui_weak.upgrade() {
-                if let Err(e) = res {
-                    w.set_banner_is_error(true);
-                    w.set_status_banner(format!("Failed toggling plugin `{pid}`: {e}").into());
-                } else {
-                    w.set_banner_is_error(false);
-                    w.set_status_banner(
-                        format!(
-                            "Plugin `{pid}` {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        )
-                        .into(),
+                w.set_banner_is_error(false);
+                w.set_status_banner(
+                    format!(
+                        "{} `{pid_str}`...",
+                        if enabled { "Enabling" } else { "Disabling" }
+                    )
+                    .into(),
+                );
+            }
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rs_c = rs.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg.set_plugin_enabled(&pid_str, enabled).await;
+                if res.is_ok() && std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                    let _ = sync_connected_agent_routers(
+                        &gw_bg.config_snapshot(),
+                        &gw_bg.enabled_manifests(),
                     );
                 }
-            }
-            rp();
-            rs();
-            rd();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        if let Err(e) = res {
+                            w.set_banner_is_error(true);
+                            w.set_status_banner(
+                                format!("Failed toggling plugin `{pid_str}`: {e}").into(),
+                            );
+                        } else {
+                            w.set_banner_is_error(false);
+                            w.set_status_banner(
+                                format!(
+                                    "Plugin `{pid_str}` {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                    rp_c();
+                    rs_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -636,21 +718,38 @@ pub fn run_gui(
         let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
         ui.on_refresh_plugin_tools(move |pid| {
-            let res = rt.block_on(gw.refresh_plugin_tools(&pid));
+            let pid_str = pid.to_string();
             if let Some(w) = ui_weak.upgrade() {
-                match res {
-                    Ok(count) => {
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(format!("Indexed {count} tools from `{pid}`").into());
-                    }
-                    Err(e) => {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(format!("Refresh `{pid}` failed: {e}").into());
-                    }
-                }
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Refreshing tools for `{pid_str}`...").into());
             }
-            rp();
-            rd();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg.refresh_plugin_tools(&pid_str).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(count) => {
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Indexed {count} tools from `{pid_str}`").into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Refresh `{pid_str}` failed: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -660,23 +759,37 @@ pub fn run_gui(
         let rp = refresh_plugins.clone();
         let ui_weak = ui.as_weak();
         ui.on_start_plugin_oauth(move |pid| {
-            let res = rt.block_on(gw.start_plugin_oauth(&pid));
+            let pid_str = pid.to_string();
             if let Some(w) = ui_weak.upgrade() {
-                match res {
-                    Ok(_) => {
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(
-                            format!("Opened Google Chrome for `{pid}` OAuth login. Complete login in Chrome and click Refresh.")
-                                .into(),
-                        );
-                    }
-                    Err(e) => {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(format!("OAuth launch failed for `{pid}`: {e}").into());
-                    }
-                }
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Starting OAuth login for `{pid_str}`...").into());
             }
-            rp();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            rt.spawn(async move {
+                let res = gw_bg.start_plugin_oauth(&pid_str).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(_) => {
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Opened Google Chrome for `{pid_str}` OAuth login. Complete sign-in in Chrome — Waystone will automatically refresh tools.")
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("OAuth launch failed for `{pid_str}`: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                });
+            });
         });
     }
 
@@ -696,6 +809,81 @@ pub fn run_gui(
 
     {
         let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_delete_custom_plugin(move |pid| {
+            let pid_str = pid.to_string();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rs_c = rs.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg.detach_or_remove_plugin(&pid_str, true).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        if w.get_selected_plugin_id().as_str() == pid_str {
+                            w.set_show_plugin_config(false);
+                        }
+                        w.set_show_plugin_tools(false);
+                        match res {
+                            Ok(_) => {
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Deleted custom server `{pid_str}`").into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Failed deleting `{pid_str}`: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                    rs_c();
+                    rd_c();
+                });
+            });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_inspect_plugin_tools(move |pid| {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let pname = gw
+                .all_manifests()
+                .into_iter()
+                .find(|m| m.id == pid.as_str())
+                .map(|m| m.name)
+                .unwrap_or_else(|| pid.to_string());
+            let tools = gw
+                .db()
+                .list_tools_for_plugins(&[pid.to_string()])
+                .unwrap_or_default();
+            let rows: Vec<ToolInspectorRow> = tools
+                .into_iter()
+                .map(|t| ToolInspectorRow {
+                    qualified_name: t.qualified_name.into(),
+                    tool_name: t.tool_name.into(),
+                    description: t.description.into(),
+                })
+                .collect();
+            w.set_show_plugin_config(false);
+            w.set_inspected_plugin_name(pname.into());
+            w.set_inspected_plugin_tools(ModelRc::new(VecModel::from(rows)));
+            w.set_show_plugin_tools(true);
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
         let ui_weak = ui.as_weak();
         ui.on_open_plugin_config(move |pid| {
             let Some(w) = ui_weak.upgrade() else { return };
@@ -709,36 +897,63 @@ pub fn run_gui(
                 .all_manifests()
                 .into_iter()
                 .find(|m| m.id == pid.as_str());
-            let (pname, instructions, setup_url, secret_label, has_secret) = match manifest {
-                Some(m) => {
-                    let (sec_lbl, has_sec) = match &m.runtime {
-                        PluginRuntime::RemoteHttp {
-                            auth_mode: AuthMode::BearerSecret { secret_key, hint },
-                            ..
-                        } => (format!("{secret_key} — {hint}"), true),
-                        PluginRuntime::RemoteHttp {
-                            auth_mode: AuthMode::OAuth2 { .. },
-                            ..
-                        } => ("Optional Personal Access Token (fallback)".into(), true),
-                        PluginRuntime::Stdio { env_keys, .. } if !env_keys.is_empty() => {
-                            (env_keys[0].clone(), true)
-                        }
-                        _ => (String::new(), false),
-                    };
-                    (
-                        m.name,
-                        m.setup_instructions.unwrap_or_default(),
-                        m.setup_url.unwrap_or_default(),
-                        sec_lbl,
-                        has_sec,
-                    )
-                }
-                None => (pid.to_string(), String::new(), String::new(), String::new(), false),
-            };
+            let (pname, instructions, setup_url, secret_keys, selected_key, secret_label, has_secret) =
+                match manifest {
+                    Some(m) => {
+                        let (skeys, sel_k, sec_lbl, has_sec) = match &m.runtime {
+                            PluginRuntime::RemoteHttp {
+                                auth_mode: AuthMode::BearerSecret { secret_key, hint },
+                                ..
+                            } => (
+                                vec![SharedString::from(secret_key.as_str())],
+                                secret_key.clone(),
+                                format!("{secret_key} — {hint}"),
+                                true,
+                            ),
+                            PluginRuntime::RemoteHttp {
+                                auth_mode: AuthMode::OAuth2 { .. },
+                                ..
+                            } => (
+                                vec![SharedString::from("PAT")],
+                                "PAT".to_string(),
+                                "Optional Personal Access Token (fallback)".into(),
+                                true,
+                            ),
+                            PluginRuntime::Stdio { env_keys, .. } if !env_keys.is_empty() => {
+                                let keys: Vec<SharedString> =
+                                    env_keys.iter().map(|k| SharedString::from(k.as_str())).collect();
+                                let first = env_keys[0].clone();
+                                (keys, first.clone(), first, true)
+                            }
+                            _ => (Vec::new(), String::new(), String::new(), false),
+                        };
+                        (
+                            m.name,
+                            m.setup_instructions.unwrap_or_default(),
+                            m.setup_url.unwrap_or_default(),
+                            skeys,
+                            sel_k,
+                            sec_lbl,
+                            has_sec,
+                        )
+                    }
+                    None => (
+                        pid.to_string(),
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
+                };
+            w.set_show_plugin_tools(false);
             w.set_selected_plugin_id(pid.clone());
             w.set_selected_plugin_name(pname.into());
             w.set_selected_plugin_instructions(instructions.into());
             w.set_selected_plugin_setup_url(setup_url.into());
+            w.set_selected_plugin_secret_keys(ModelRc::new(VecModel::from(secret_keys)));
+            w.set_selected_plugin_secret_key(selected_key.into());
             w.set_selected_plugin_secret_label(secret_label.into());
             w.set_selected_plugin_has_secret(has_secret);
             w.set_selected_plugin_is_filesystem(pid == "filesystem");
@@ -752,8 +967,11 @@ pub fn run_gui(
         let gw = Arc::clone(&gateway);
         let rt = rt_handle.clone();
         let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
-        ui.on_save_plugin_config(move |pid, secret_val, dirs_val| {
+        ui.on_save_plugin_config(move |pid, secret_key_sel, secret_val, dirs_val| {
+            let pid_str = pid.to_string();
+            let chosen_key = secret_key_sel.trim().to_string();
             let dirs: Vec<String> = dirs_val
                 .split(';')
                 .map(str::trim)
@@ -762,7 +980,7 @@ pub fn run_gui(
                 .collect();
 
             let _ = gw.update_config(|cfg| {
-                let entry = cfg.plugins.entry(pid.to_string()).or_default();
+                let entry = cfg.plugins.entry(pid_str.clone()).or_default();
                 if !dirs.is_empty() {
                     entry.allowed_dirs = dirs;
                 }
@@ -770,23 +988,32 @@ pub fn run_gui(
 
             let trimmed_sec = secret_val.trim();
             if !trimmed_sec.is_empty() {
-                if let Some(manifest) = gw.all_manifests().into_iter().find(|m| m.id == pid.as_str()) {
+                if let Some(manifest) = gw.all_manifests().into_iter().find(|m| m.id == pid_str) {
                     match manifest.runtime {
                         PluginRuntime::RemoteHttp {
                             auth_mode: AuthMode::OAuth2 { .. },
                             ..
                         } => {
-                            let _ = gw.vault().set(format!("pat:{pid}"), trimmed_sec);
+                            let _ = gw.vault().set(format!("pat:{pid_str}"), trimmed_sec);
                         }
                         PluginRuntime::RemoteHttp {
                             auth_mode: AuthMode::BearerSecret { secret_key, .. },
                             ..
                         } => {
-                            let _ = gw.vault().set(format!("secret:{pid}:{secret_key}"), trimmed_sec);
+                            let _ = gw
+                                .vault()
+                                .set(format!("secret:{pid_str}:{secret_key}"), trimmed_sec);
                         }
                         PluginRuntime::Stdio { env_keys, .. } => {
-                            if let Some(k) = env_keys.first() {
-                                let _ = gw.vault().set(format!("secret:{pid}:{k}"), trimmed_sec);
+                            let target_key = if !chosen_key.is_empty()
+                                && env_keys.iter().any(|k| k == &chosen_key)
+                            {
+                                Some(chosen_key)
+                            } else {
+                                env_keys.first().cloned()
+                            };
+                            if let Some(k) = target_key {
+                                let _ = gw.vault().set(format!("secret:{pid_str}:{k}"), trimmed_sec);
                             }
                         }
                         _ => {}
@@ -794,16 +1021,52 @@ pub fn run_gui(
                 }
             }
 
-            let _ = rt.block_on(gw.refresh_plugin_tools(&pid));
-            if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
-                let _ = sync_connected_agent_routers(&gw.config_snapshot(), &gw.enabled_manifests());
-            }
             if let Some(w) = ui_weak.upgrade() {
                 w.set_show_plugin_config(false);
                 w.set_banner_is_error(false);
-                w.set_status_banner(format!("Saved configuration for `{pid}`").into());
+                w.set_status_banner(
+                    format!("Saved configuration for `{pid_str}` — refreshing tools...").into(),
+                );
             }
-            rp();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg.refresh_plugin_tools(&pid_str).await;
+                if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                    let _ = sync_connected_agent_routers(
+                        &gw_bg.config_snapshot(),
+                        &gw_bg.enabled_manifests(),
+                    );
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(cnt) => {
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!(
+                                        "Saved configuration for `{pid_str}` ({cnt} tools indexed)"
+                                    )
+                                    .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!(
+                                        "Saved configuration for `{pid_str}`, refresh warning: {e}"
+                                    )
+                                    .into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -868,23 +1131,38 @@ pub fn run_gui(
                 secret_required: false,
             };
 
-            match rt.block_on(gw.add_custom_plugin(manifest, true, vec![])) {
-                Ok(_) => {
-                    if let Some(w) = ui_weak.upgrade() {
-                        w.set_show_add_custom_plugin(false);
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(format!("Added custom plugin `{pid}`").into());
-                    }
-                }
-                Err(e) => {
-                    if let Some(w) = ui_weak.upgrade() {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(format!("Cannot add custom plugin `{pid}`: {e}").into());
-                    }
-                }
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Adding custom plugin `{pid}`...").into());
             }
-            rp();
-            rd();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg.add_custom_plugin(manifest, true, vec![]).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    match res {
+                        Ok(_) => {
+                            if let Some(w) = w_copy.upgrade() {
+                                w.set_show_add_custom_plugin(false);
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(format!("Added custom plugin `{pid}`").into());
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(w) = w_copy.upgrade() {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Cannot add custom plugin `{pid}`: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -895,49 +1173,68 @@ pub fn run_gui(
         let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
         ui.on_add_custom_plugin_json(move |raw_json, fallback_id, fallback_name| {
+            let raw_str = raw_json.to_string();
             let fb_id = fallback_id.trim().to_string();
             let fb_name = fallback_name.trim().to_string();
-            let opt_id = if fb_id.is_empty() { None } else { Some(fb_id.as_str()) };
-            let opt_name = if fb_name.is_empty() { None } else { Some(fb_name.as_str()) };
-
-            match rt.block_on(gw.add_custom_plugins_from_json(&raw_json, opt_id, opt_name, true)) {
-                Ok(val) => {
-                    let ids: Vec<String> = val
-                        .get("added")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.get("plugin_id").and_then(|p| p.as_str()).map(ToString::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let skipped = val
-                        .get("skipped_errors")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    if let Some(w) = ui_weak.upgrade() {
-                        w.set_custom_plugin_json("".into());
-                        w.set_custom_plugin_id("".into());
-                        w.set_custom_plugin_name("".into());
-                        w.set_show_add_custom_plugin(false);
-                        w.set_banner_is_error(false);
-                        let mut msg = format!("Imported custom MCP(s): {}", ids.join(", "));
-                        if skipped > 0 {
-                            msg.push_str(&format!(" ({skipped} skipped)"));
-                        }
-                        w.set_status_banner(msg.into());
-                    }
-                }
-                Err(e) => {
-                    if let Some(w) = ui_weak.upgrade() {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(format!("JSON import failed: {e}").into());
-                    }
-                }
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner("Importing custom MCP JSON...".into());
             }
-            rp();
-            rd();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let opt_id = if fb_id.is_empty() { None } else { Some(fb_id.as_str()) };
+                let opt_name = if fb_name.is_empty() { None } else { Some(fb_name.as_str()) };
+                let res = gw_bg
+                    .add_custom_plugins_from_json(&raw_str, opt_id, opt_name, true)
+                    .await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    match res {
+                        Ok(val) => {
+                            let ids: Vec<String> = val
+                                .get("added")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| {
+                                            x.get("plugin_id")
+                                                .and_then(|p| p.as_str())
+                                                .map(ToString::to_string)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let skipped = val
+                                .get("skipped_errors")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            if let Some(w) = w_copy.upgrade() {
+                                w.set_custom_plugin_json("".into());
+                                w.set_custom_plugin_id("".into());
+                                w.set_custom_plugin_name("".into());
+                                w.set_show_add_custom_plugin(false);
+                                w.set_banner_is_error(false);
+                                let mut msg = format!("Imported custom MCP(s): {}", ids.join(", "));
+                                if skipped > 0 {
+                                    msg.push_str(&format!(" ({skipped} skipped)"));
+                                }
+                                w.set_status_banner(msg.into());
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(w) = w_copy.upgrade() {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(format!("JSON import failed: {e}").into());
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -999,29 +1296,48 @@ pub fn run_gui(
             if url.is_empty() {
                 return;
             }
-            let res = rt.block_on(add_or_sync_skill_link(gw.db(), &url));
             if let Some(w) = ui_weak.upgrade() {
-                match res {
-                    Ok(report) => {
-                        let _ = gw.update_config(|c| {
-                            if !c.linked_skill_urls.iter().any(|u| u.eq_ignore_ascii_case(&url)) {
-                                c.linked_skill_urls.push(url.clone());
-                            }
-                        });
-                        w.set_add_skill_link_input("".into());
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(
-                            format!("Linked & synced {} skill(s) from {}", report.count, url).into(),
-                        );
-                    }
-                    Err(e) => {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(format!("Failed linking skill URL: {e}").into());
-                    }
-                }
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Syncing skill link `{url}`...").into());
             }
-            rs();
-            rd();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rs_c = rs.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = add_or_sync_skill_link(gw_bg.db(), &url).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(report) => {
+                                let _ = gw_bg.update_config(|c| {
+                                    if !c
+                                        .linked_skill_urls
+                                        .iter()
+                                        .any(|u| u.eq_ignore_ascii_case(&url))
+                                    {
+                                        c.linked_skill_urls.push(url.clone());
+                                    }
+                                });
+                                w.set_add_skill_link_input("".into());
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Linked & synced {} skill(s) from {}", report.count, url)
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Failed linking skill URL: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rs_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -1032,38 +1348,61 @@ pub fn run_gui(
         let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
         ui.on_update_skill(move |qname| {
-            let res = rt.block_on(update_single_skill(gw.db(), &qname));
+            let qname_str = qname.to_string();
             if let Some(w) = ui_weak.upgrade() {
-                match res {
-                    Ok(u) => {
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(format!("{}: {}", u.qualified_name, u.message).into());
-                        if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
-                            w.set_selected_skill_url(detail.source_url.unwrap_or_default().into());
-                            w.set_selected_skill_meta(
-                                format!(
-                                    "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
-                                    detail.owner,
-                                    detail.category.as_deref().unwrap_or("Uncategorized"),
-                                    detail.tags.join(", "),
-                                    detail.files.len(),
-                                    detail.usage_count,
-                                    detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
-                                    detail.freshness.catalog_revision
-                                )
-                                .into(),
-                            );
-                            w.set_selected_skill_content(detail.content.unwrap_or_default().into());
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Updating skill `{qname_str}`...").into());
+            }
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rs_c = rs.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = update_single_skill(gw_bg.db(), &qname_str).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(u) => {
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("{}: {}", u.qualified_name, u.message).into(),
+                                );
+                                if let Ok(Some(detail)) =
+                                    gw_bg.skills().get_skill(&qname_str, true, false)
+                                {
+                                    w.set_selected_skill_url(
+                                        detail.source_url.unwrap_or_default().into(),
+                                    );
+                                    w.set_selected_skill_meta(
+                                        format!(
+                                            "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
+                                            detail.owner,
+                                            detail.category.as_deref().unwrap_or("Uncategorized"),
+                                            detail.tags.join(", "),
+                                            detail.files.len(),
+                                            detail.usage_count,
+                                            detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
+                                            detail.freshness.catalog_revision
+                                        )
+                                        .into(),
+                                    );
+                                    w.set_selected_skill_content(
+                                        detail.content.unwrap_or_default().into(),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Update `{qname_str}` failed: {e}").into(),
+                                );
+                            }
                         }
                     }
-                    Err(e) => {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(format!("Update `{qname}` failed: {e}").into());
-                    }
-                }
-            }
-            rs();
-            rd();
+                    rs_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -1075,27 +1414,43 @@ pub fn run_gui(
         let ui_weak = ui.as_weak();
         ui.on_update_all_skills(move || {
             let links = gw.config_snapshot().linked_skill_urls;
-            let res = rt.block_on(update_all_linked_skills(gw.db(), &links));
             if let Some(w) = ui_weak.upgrade() {
-                match res {
-                    Ok(rep) => {
-                        w.set_banner_is_error(rep.failed > 0 && rep.updated == 0);
-                        w.set_status_banner(
-                            format!(
-                                "Skill update finished: {} updated, {} unchanged, {} failed",
-                                rep.updated, rep.unchanged, rep.failed
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(e) => {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(format!("Bulk skill update failed: {e}").into());
-                    }
-                }
+                w.set_banner_is_error(false);
+                w.set_status_banner(
+                    format!("Checking {} linked skill source(s)...", links.len()).into(),
+                );
             }
-            rs();
-            rd();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rs_c = rs.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = update_all_linked_skills(gw_bg.db(), &links).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(rep) => {
+                                w.set_banner_is_error(rep.failed > 0 && rep.updated == 0);
+                                w.set_status_banner(
+                                    format!(
+                                        "Skill update finished: {} updated, {} unchanged, {} failed",
+                                        rep.updated, rep.unchanged, rep.failed
+                                    )
+                                    .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Bulk skill update failed: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rs_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -1170,24 +1525,42 @@ pub fn run_gui(
         let gw = Arc::clone(&gateway);
         let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
-        ui.on_save_settings(move |port_str, idle_str, min_tray, chrome_str| {
-            let port = port_str.trim().parse::<u16>().unwrap_or(47200);
-            let idle = idle_str.trim().parse::<u64>().unwrap_or(300).max(30);
-            let chrome = chrome_str.trim().to_string();
-            let _ = gw.update_config(|c| {
-                c.port = port;
-                c.idle_timeout_secs = idle;
-                c.minimize_to_tray = min_tray;
-                c.chrome_path = if chrome.is_empty() { None } else { Some(chrome) };
-            });
-            if let Some(w) = ui_weak.upgrade() {
-                w.set_banner_is_error(false);
-                w.set_status_banner(
-                    "Settings saved (restart Waystone if you changed the HTTP port).".into(),
-                );
-            }
-            rd();
-        });
+        ui.on_save_settings(
+            move |port_str, idle_str, min_tray, launch_startup, chrome_str| {
+                let port = port_str.trim().parse::<u16>().unwrap_or(47200);
+                let idle = idle_str.trim().parse::<u64>().unwrap_or(300).max(30);
+                let chrome = chrome_str.trim().to_string();
+                let mut autostart_err: Option<String> = None;
+                if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                    if let Err(err) = set_windows_autostart(launch_startup) {
+                        autostart_err = Some(err.to_string());
+                    }
+                }
+                let _ = gw.update_config(|c| {
+                    c.port = port;
+                    c.idle_timeout_secs = idle;
+                    c.minimize_to_tray = min_tray;
+                    c.launch_on_startup = launch_startup;
+                    c.chrome_path = if chrome.is_empty() { None } else { Some(chrome) };
+                });
+                if let Some(w) = ui_weak.upgrade() {
+                    if let Some(err) = autostart_err {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(
+                            format!("Settings saved, but Windows startup registry update failed: {err}")
+                                .into(),
+                        );
+                    } else {
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(
+                            "Settings saved (restart Waystone if you changed the HTTP port)."
+                                .into(),
+                        );
+                    }
+                }
+                rd();
+            },
+        );
     }
 
     {
@@ -1212,7 +1585,9 @@ pub fn run_gui(
         });
     }
 
-    ui.show()?;
+    if !start_minimized {
+        ui.show()?;
+    }
     slint::run_event_loop_until_quit()?;
     tray_handle.remove();
     rt_handle.block_on(gateway.shutdown_all());
@@ -1313,4 +1688,75 @@ fn copy_to_windows_clipboard(text: &str) -> anyhow::Result<()> {
         let _ = CloseClipboard();
     }
     Ok(())
+}
+
+fn set_windows_autostart(enabled: bool) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = std::ffi::OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let value_name: Vec<u16> = std::ffi::OsStr::new("Waystone")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if status != ERROR_SUCCESS {
+            anyhow::bail!("RegOpenKeyExW failed with status {}", status.0);
+        }
+
+        let op_res = if enabled {
+            let exe = std::env::current_exe()?;
+            let cmd = format!("\"{}\" --minimized", exe.display());
+            let data: Vec<u16> = std::ffi::OsStr::new(&cmd)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+            let set_status = RegSetValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                0,
+                REG_SZ,
+                Some(bytes),
+            );
+            if set_status == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "RegSetValueExW failed with status {}",
+                    set_status.0
+                ))
+            }
+        } else {
+            let del_status = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
+            if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "RegDeleteValueW failed with status {}",
+                    del_status.0
+                ))
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        op_res
+    }
 }
