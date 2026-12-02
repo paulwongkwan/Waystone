@@ -8,23 +8,12 @@ use waystone_mcp::protocol::JsonRpcRequest;
 
 use crate::AppState;
 
+/// Internal loopback JSON-RPC endpoint used exclusively by the local `waystone.exe stdio` bridge.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/mcp", post(mcp_post_handler).get(mcp_get_handler))
+    Router::new().route("/internal/rpc", post(internal_rpc_handler))
 }
 
-async fn mcp_get_handler() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "name": "Waystone",
-            "protocol": "mcp-streamable-http",
-            "version": "2025-03-26",
-            "tools": ["search_tools", "call_tool", "search_skills", "get_skill"]
-        })),
-    )
-}
-
-async fn mcp_post_handler(
+async fn internal_rpc_handler(
     State(state): State<AppState>,
     Json(payload): Json<Value>,
 ) -> Response {
@@ -37,10 +26,11 @@ async fn mcp_post_handler(
                 }
             }
         }
-        if responses.is_empty() {
-            return StatusCode::ACCEPTED.into_response();
-        }
-        return (StatusCode::OK, Json(responses)).into_response();
+        return if responses.is_empty() {
+            StatusCode::ACCEPTED.into_response()
+        } else {
+            (StatusCode::OK, Json(responses)).into_response()
+        };
     }
 
     match serde_json::from_value::<JsonRpcRequest>(payload) {
@@ -75,7 +65,7 @@ mod tests {
     use crate::build_router;
 
     #[tokio::test]
-    async fn mcp_http_route_serves_search_tools_and_call_tool() {
+    async fn internal_rpc_serves_mcp_and_no_http_mcp_endpoint_is_exposed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
@@ -88,15 +78,53 @@ mod tests {
             show_events: show_tx,
         });
 
+        // 1. initialize -> 200 OK + protocolVersion 2025-03-26
+        let init_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/rpc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let init_body = init_resp.into_body().collect().await.unwrap().to_bytes();
+        let init_json: serde_json::Value = serde_json::from_slice(&init_body).unwrap();
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+        // 2. notifications/initialized -> 202 Accepted
+        let notif_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/rpc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+
+        // 3. tools/call search_tools -> finds time__get_current_time
         let search_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/mcp")
+                    .uri("/internal/rpc")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"timezone"}}}"#,
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"timezone"}}}"#,
                     ))
                     .unwrap(),
             )
@@ -109,5 +137,32 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("time__get_current_time"));
+
+        // 4. Public /mcp endpoint is NOT exposed (404)
+        let mcp_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_post.status(), StatusCode::NOT_FOUND);
+
+        let mcp_get = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_get.status(), StatusCode::NOT_FOUND);
     }
 }

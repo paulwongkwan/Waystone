@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use waystone_core::{AgentKind, AgentStatus, AgentTransport, AppConfig};
+use waystone_core::{AgentKind, AgentStatus, AppConfig};
 
 #[derive(Debug, Clone)]
 pub struct WindowsEnvDirs {
@@ -32,7 +32,6 @@ pub(crate) struct AgentSpec {
     pub config_path: PathBuf,
     pub root_key: &'static str,
     pub is_toml: bool,
-    pub supports_http: bool,
     pub router_skill_dir: Option<PathBuf>,
 }
 
@@ -42,7 +41,6 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             config_path: env.user_profile.join(".claude.json"),
             root_key: "mcpServers",
             is_toml: false,
-            supports_http: true,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".claude")
@@ -54,14 +52,12 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             config_path: env.app_data.join("Claude").join("claude_desktop_config.json"),
             root_key: "mcpServers",
             is_toml: false,
-            supports_http: false,
             router_skill_dir: None,
         },
         AgentKind::VsCode => AgentSpec {
             config_path: env.app_data.join("Code").join("User").join("mcp.json"),
             root_key: "servers",
             is_toml: false,
-            supports_http: true,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".agents")
@@ -73,7 +69,6 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             config_path: env.user_profile.join(".cursor").join("mcp.json"),
             root_key: "mcpServers",
             is_toml: false,
-            supports_http: true,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".cursor")
@@ -89,14 +84,12 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("mcp_config.json"),
             root_key: "mcpServers",
             is_toml: false,
-            supports_http: true,
             router_skill_dir: None,
         },
         AgentKind::GeminiCli => AgentSpec {
             config_path: env.user_profile.join(".gemini").join("settings.json"),
             root_key: "mcpServers",
             is_toml: false,
-            supports_http: true,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".gemini")
@@ -112,7 +105,6 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("mcp_config.json"),
             root_key: "mcpServers",
             is_toml: false,
-            supports_http: true,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".agents")
@@ -124,7 +116,6 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             config_path: env.user_profile.join(".codex").join("config.toml"),
             root_key: "mcp_servers",
             is_toml: true,
-            supports_http: true,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".agents")
@@ -143,14 +134,12 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("cline_mcp_settings.json"),
             root_key: "mcpServers",
             is_toml: false,
-            supports_http: false,
             router_skill_dir: None,
         },
         AgentKind::Zed => AgentSpec {
             config_path: env.app_data.join("Zed").join("settings.json"),
             root_key: "context_servers",
             is_toml: false,
-            supports_http: false,
             router_skill_dir: None,
         },
     }
@@ -188,7 +177,7 @@ pub fn detect_all_agents_with_env(
 
 fn detect_one(
     kind: AgentKind,
-    config: &AppConfig,
+    _config: &AppConfig,
     env: &WindowsEnvDirs,
     check_path: bool,
 ) -> AgentStatus {
@@ -296,8 +285,8 @@ fn detect_one(
     };
 
     let connected = is_waystone_connected(&spec.config_path, spec.root_key, spec.is_toml);
-    let pref = config.agent_prefs.get(kind.as_str());
-    let transport = pref.map(|p| p.transport).unwrap_or(AgentTransport::Stdio);
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+    let stdio_command = format!("{} stdio", exe.display());
     let router_skill_installed = spec
         .router_skill_dir
         .as_ref()
@@ -311,8 +300,7 @@ fn detect_one(
         connected,
         config_path: spec.config_path.to_string_lossy().into_owned(),
         config_exists,
-        transport,
-        supports_http: spec.supports_http,
+        stdio_command,
         router_skill_installed,
         router_skill_supported: spec.router_skill_dir.is_some(),
         detection_reason: reason,

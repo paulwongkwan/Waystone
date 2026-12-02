@@ -14,16 +14,19 @@ use waystone_skills::{start_skill_watcher, sync_skill_directories};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("gui");
+    let port_override = args
+        .iter()
+        .position(|a| a == "--port")
+        .and_then(|pos| args.get(pos + 1))
+        .and_then(|s| s.parse::<u16>().ok());
 
     if mode == "stdio" {
-        return stdio_bridge::run_stdio_bridge();
+        return stdio_bridge::run_stdio_bridge(port_override);
     }
 
     let mut config = AppConfig::load_or_default();
-    if let Some(pos) = args.iter().position(|a| a == "--port") {
-        if let Some(p) = args.get(pos + 1).and_then(|s| s.parse::<u16>().ok()) {
-            config.port = p;
-        }
+    if let Some(p) = port_override {
+        config.port = p;
     }
     let port = config.port;
 

@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 use waystone_agents::{connect_agent, detect_all_agents, disconnect_agent};
-use waystone_core::{AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime};
+use waystone_core::{AgentKind, AuthMode, PluginManifest, PluginRuntime};
 use waystone_mcp::{detect_chrome_path, launch_in_chrome, McpGateway};
 use waystone_skills::{
     add_or_sync_skill_link, import_json_catalog, sync_skill_directories,
@@ -115,7 +115,9 @@ pub fn run_gui(
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Not found (will use default browser)".into());
 
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
             w.set_gateway_url(format!("http://127.0.0.1:{}", cfg.port).into());
+            w.set_mcp_stdio_command(format!("{} stdio", exe.display()).into());
             w.set_ram_usage_mb(format!("{ram_mb:.1} MB").into());
             w.set_installed_agents_count(installed_agents);
             w.set_connected_agents_count(connected_agents);
@@ -165,11 +167,7 @@ pub fn run_gui(
                     installed: a.installed,
                     connected: a.connected,
                     config_path: a.config_path.into(),
-                    transport: match a.transport {
-                        AgentTransport::Stdio => "stdio".into(),
-                        AgentTransport::Http => "http".into(),
-                    },
-                    supports_http: a.supports_http,
+                    stdio_command: a.stdio_command.into(),
                     router_skill_installed: a.router_skill_installed,
                     router_skill_supported: a.router_skill_supported,
                     detection_reason: a.detection_reason.into(),
@@ -444,7 +442,7 @@ pub fn run_gui(
             let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
             let res = if connect {
-                connect_agent(kind, &exe, cfg.port, pref.transport, pref.install_router_skill)
+                connect_agent(kind, &exe, pref.install_router_skill)
             } else {
                 disconnect_agent(kind)
             };
@@ -454,7 +452,7 @@ pub fn run_gui(
                         w.set_banner_is_error(false);
                         w.set_status_banner(
                             if connect {
-                                format!("Connected Waystone to {}", kind.display_name())
+                                format!("Connected Waystone (stdio) to {}", kind.display_name())
                             } else {
                                 format!("Removed Waystone from {}", kind.display_name())
                             }
@@ -475,32 +473,6 @@ pub fn run_gui(
     {
         let gw = Arc::clone(&gateway);
         let ra = refresh_agents.clone();
-        ui.on_set_agent_transport(move |agent_id, mode| {
-            let transport = if mode == "http" {
-                AgentTransport::Http
-            } else {
-                AgentTransport::Stdio
-            };
-            let _ = gw.update_config(|cfg| {
-                cfg.agent_prefs.entry(agent_id.to_string()).or_default().transport = transport;
-            });
-            // If currently connected, re-inject with the new transport
-            if let Some(kind) = parse_agent_kind(&agent_id) {
-                let cfg = gw.config_snapshot();
-                let agents = detect_all_agents(&cfg);
-                if agents.iter().any(|a| a.kind == kind && a.connected) {
-                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
-                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
-                    let _ = connect_agent(kind, &exe, cfg.port, transport, pref.install_router_skill);
-                }
-            }
-            ra();
-        });
-    }
-
-    {
-        let gw = Arc::clone(&gateway);
-        let ra = refresh_agents.clone();
         ui.on_toggle_agent_router_skill(move |agent_id, install| {
             let _ = gw.update_config(|cfg| {
                 cfg.agent_prefs
@@ -512,9 +484,8 @@ pub fn run_gui(
                 let cfg = gw.config_snapshot();
                 let agents = detect_all_agents(&cfg);
                 if agents.iter().any(|a| a.kind == kind && a.connected) {
-                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
-                    let _ = connect_agent(kind, &exe, cfg.port, pref.transport, install);
+                    let _ = connect_agent(kind, &exe, install);
                 }
             }
             ra();

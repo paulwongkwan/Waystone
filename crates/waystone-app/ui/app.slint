@@ -15,8 +15,7 @@ export struct AgentRow {
     installed: bool,
     connected: bool,
     config-path: string,
-    transport: string,
-    supports-http: bool,
+    stdio-command: string,
     router-skill-installed: bool,
     router-skill-supported: bool,
     detection-reason: string,
@@ -220,6 +219,7 @@ export component WaystoneWindow inherits Window {
 
     // Dashboard metrics
     in-out property <string> gateway-url: "http://127.0.0.1:47200";
+    in-out property <string> mcp-stdio-command: "waystone.exe stdio";
     in-out property <string> ram-usage-mb: "0.0 MB";
     in-out property <int> connected-agents-count: 0;
     in-out property <int> installed-agents-count: 0;
@@ -283,7 +283,6 @@ export component WaystoneWindow inherits Window {
     callback copy-text(string);
     callback rescan-agents();
     callback toggle-agent-connection(string, bool);
-    callback set-agent-transport(string, string);
     callback toggle-agent-router-skill(string, bool);
     callback set-show-undetected-agents(bool);
 
@@ -566,14 +565,14 @@ export component WaystoneWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Text {
-                                            text: "MCP Streamable HTTP:  " + root.gateway-url + "/mcp";
+                                            text: "MCP Stdio Command:    " + root.mcp-stdio-command;
                                             color: root.text-primary;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1;
                                             min-width: 0px;
                                             overflow: elide;
                                         }
-                                        Button { text: "Copy MCP URL"; clicked => { root.copy-text(root.gateway-url + "/mcp"); } }
+                                        Button { text: "Copy MCP Command"; clicked => { root.copy-text(root.mcp-stdio-command); } }
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
@@ -654,7 +653,7 @@ export component WaystoneWindow inherits Window {
                     }
 
                     Text {
-                        text: "Toggle ON to inject Waystone into an agent's config (creates a .waystone.bak backup first). Toggle OFF to cleanly remove only Waystone.";
+                        text: "Toggle ON to inject Waystone's local stdio MCP server (" + root.mcp-stdio-command + ") into an agent's config (creates a .waystone.bak backup first). Toggle OFF to cleanly remove only Waystone.";
                         wrap: word-wrap;
                         font-size: 12px;
                         color: root.text-muted;
@@ -703,6 +702,11 @@ export component WaystoneWindow inherits Window {
                                             bg: agent.connected ? root.info-bg : root.neutral-bg;
                                             fg: agent.connected ? root.info-fg : root.neutral-fg;
                                         }
+                                        Badge {
+                                            text: "stdio";
+                                            bg: agent.connected ? root.info-bg : root.neutral-bg;
+                                            fg: agent.connected ? root.info-fg : root.text-muted;
+                                        }
                                         Rectangle { horizontal-stretch: 1; }
                                         Switch {
                                             checked: agent.connected;
@@ -711,9 +715,15 @@ export component WaystoneWindow inherits Window {
                                         }
                                     }
 
-                                    // Row 2: Config path & detection info
+                                    // Row 2: Command, Config path & detection info
                                     VerticalLayout {
                                         spacing: 2px;
+                                        Text {
+                                            text: "Command: " + agent.stdio-command;
+                                            font-size: 11px;
+                                            color: root.info-fg;
+                                            overflow: elide;
+                                        }
                                         Text {
                                             text: "Config: " + agent.config-path;
                                             font-size: 11px;
@@ -728,17 +738,11 @@ export component WaystoneWindow inherits Window {
                                         }
                                     }
 
-                                    // Row 3: Transport & Router Skill Controls
-                                    if agent.supports-http || agent.router-skill-supported : HorizontalLayout {
+                                    // Row 3: Router Skill Control
+                                    if agent.router-skill-supported : HorizontalLayout {
                                         spacing: 10px;
                                         alignment: start;
-                                        if agent.supports-http : Button {
-                                            text: agent.transport == "http" ? "Transport: HTTP (switch to stdio)" : "Transport: stdio (switch to HTTP)";
-                                            clicked => {
-                                                root.set-agent-transport(agent.id, agent.transport == "http" ? "stdio" : "http");
-                                            }
-                                        }
-                                        if agent.router-skill-supported : CheckBox {
+                                        CheckBox {
                                             text: "Install Waystone Router SKILL.md";
                                             checked: agent.router-skill-installed;
                                             toggled => { root.toggle-agent-router-skill(agent.id, self.checked); }

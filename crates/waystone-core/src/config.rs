@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::models::{AgentTransport, PluginManifest};
+use crate::models::PluginManifest;
 
 pub const DEFAULT_PORT: u16 = 47200;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -26,8 +26,6 @@ pub struct PluginUserConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentPreference {
-    #[serde(default)]
-    pub transport: AgentTransport,
     #[serde(default)]
     pub install_router_skill: bool,
 }
@@ -188,5 +186,31 @@ impl AppConfig {
             .get(id)
             .map(|c| c.enabled)
             .unwrap_or(default_enabled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_agent_transport_in_config_toml_loads_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+port = 47200
+
+[agent_prefs.claude-code]
+transport = "stdio"
+install_router_skill = true
+"#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(cfg.port, 47200);
+        assert!(cfg.agent_prefs["claude-code"].install_router_skill);
     }
 }

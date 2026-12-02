@@ -19,3 +19,5 @@ waystone-mcp = { path = "../waystone-mcp" }
 tempfile.workspace = true
 tower = "0.5"
 http-body-util = "0.1"
+waystone-agents = { path = "../waystone-agents" }
+reqwest.workspace = true

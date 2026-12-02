@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,6 +17,7 @@ pub struct StdioClient {
     stdin: Mutex<ChildStdin>,
     stdout: Mutex<BufReader<ChildStdout>>,
     next_id: AtomicU64,
+    broken: AtomicBool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -52,6 +53,7 @@ impl StdioClient {
             stdin: Mutex::new(stdin),
             stdout: Mutex::new(BufReader::new(stdout)),
             next_id: AtomicU64::new(1),
+            broken: AtomicBool::new(false),
             stderr_tail,
         };
 
@@ -95,11 +97,15 @@ impl StdioClient {
     }
 
     pub async fn is_alive(&self) -> bool {
+        if self.broken.load(Ordering::Acquire) {
+            return false;
+        }
         let mut child = self.child.lock().await;
         matches!(child.try_wait(), Ok(None))
     }
 
     pub async fn shutdown(&self) {
+        self.broken.store(true, Ordering::Release);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
     }
@@ -114,8 +120,14 @@ impl StdioClient {
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
+        if let Err(err) = stdin.write_all(line.as_bytes()).await {
+            self.broken.store(true, Ordering::Release);
+            return Err(err.into());
+        }
+        if let Err(err) = stdin.flush().await {
+            self.broken.store(true, Ordering::Release);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -132,8 +144,14 @@ impl StdioClient {
 
         {
             let mut stdin = self.stdin.lock().await;
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.flush().await?;
+            if let Err(err) = stdin.write_all(line.as_bytes()).await {
+                self.broken.store(true, Ordering::Release);
+                return Err(err.into());
+            }
+            if let Err(err) = stdin.flush().await {
+                self.broken.store(true, Ordering::Release);
+                return Err(err.into());
+            }
         }
 
         let mut stdout = self.stdout.lock().await;
@@ -141,8 +159,15 @@ impl StdioClient {
             let mut buf = String::new();
             loop {
                 buf.clear();
-                let n = stdout.read_line(&mut buf).await?;
+                let n = match stdout.read_line(&mut buf).await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        self.broken.store(true, Ordering::Release);
+                        return Err(err.into());
+                    }
+                };
                 if n == 0 {
+                    self.broken.store(true, Ordering::Release);
                     let tail = self.stderr_tail.lock().await;
                     let err_ctx = tail.iter().cloned().collect::<Vec<_>>().join(" | ");
                     anyhow::bail!("MCP server closed stdout unexpectedly ({err_ctx})");
@@ -162,8 +187,12 @@ impl StdioClient {
             }
         };
 
-        tokio::time::timeout(Duration::from_secs(45), resp_fut)
-            .await
-            .context("Timed out waiting for stdio MCP response")?
+        match tokio::time::timeout(Duration::from_secs(45), resp_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                anyhow::bail!("Timed out waiting for stdio MCP response")
+            }
+        }
     }
 }

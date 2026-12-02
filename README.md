@@ -14,7 +14,7 @@ Waystone gives Windows AI agents a single, ultra-lightweight discovery gateway f
   - **Remote Streamable HTTP + OAuth 2.1 plugins** (including Antigravity official/partner MCPs): `cloudflare-docs`, `github`, `linear`, `notion`, `sentry`, `cloudflare`, `stripe`, `figma`, `canva`, `supabase`, `netlify`, `gemini-api-docs`
   - Each default plugin ships with bundled `SKILL.md` playbooks (`waystone/*` & `antigravity/*`).
 - **Chrome OAuth 2.1 + Windows DPAPI Vault**: Supports RFC 9728 / RFC 8414 / RFC 7591 + PKCE `S256` with one-click **"Sign in with Chrome"** from the GUI and DPAPI (`CryptProtectData`) encrypted token storage.
-- **MCP Gateway Discovery Meta-Tools (`/mcp` & `waystone.exe stdio`)**:
+- **MCP Gateway Discovery Meta-Tools (Local Stdio Only — `waystone.exe stdio`)**:
   - `search_tools` — Hybrid BM25 + prefix + trigram discovery across cached tool schemas without loading all tools into context.
   - `call_tool` — Routes `<plugin>__<tool>` (with collision shielding) to built-in, lazy-spawned stdio, or remote OAuth MCP servers.
   - `search_skills` & `get_skill` — Progressive-disclosure skill discovery and on-demand `SKILL.md` retrieval.
@@ -35,6 +35,6 @@ cargo build --release
 ```
 
 CLI modes:
-- `waystone.exe` — Launches the native Windows GUI + System Tray + localhost gateway (`127.0.0.1:47200`).
-- `waystone.exe daemon` — Runs the localhost gateway headlessly.
-- `waystone.exe stdio` — Ultra-slim stdio JSON-RPC bridge used by AI agents (auto-starts daemon if needed).
+- `waystone.exe` — Launches the native Windows GUI + System Tray + Skill Gateway (`127.0.0.1:47200`).
+- `waystone.exe daemon` — Runs the shared background gateway & internal IPC headlessly.
+- `waystone.exe stdio` — Ultra-slim stdio JSON-RPC bridge used by local AI agents (auto-starts daemon if needed).

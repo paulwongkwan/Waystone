@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
@@ -308,21 +309,65 @@ pub async fn update_all_linked_skills(
     let mut failed = 0usize;
     let mut results = Vec::new();
 
+    let existing_linked = db.list_linked_skills()?;
+    let existing_urls: HashSet<String> = existing_linked
+        .iter()
+        .map(|s| s.source_url.trim().to_ascii_lowercase())
+        .collect();
+    let mut handled_qnames: HashSet<String> = HashSet::new();
+
     for link in configured_links {
-        if let Err(err) = add_or_sync_skill_link(db, link).await {
-            failed += 1;
-            results.push(SkillUpdateResult {
-                qualified_name: link.clone(),
-                status: "failed".into(),
-                source_url: Some(link.clone()),
-                message: err.to_string(),
-                freshness: db.get_freshness()?,
-            });
+        // Skip unconditional re-fetch when a single-file link is already tracked in SQLite;
+        // the `update_single_skill` loop below will update it using conditional `If-None-Match`.
+        let already_tracked_single = match normalize_github_url(link) {
+            Ok(SkillLinkTarget::RawMarkdown {
+                raw_url,
+                display_url,
+            }) => {
+                existing_urls.contains(&raw_url.to_ascii_lowercase())
+                    || existing_urls.contains(&display_url.to_ascii_lowercase())
+            }
+            Ok(SkillLinkTarget::DirectUrl { url }) => {
+                existing_urls.contains(&url.to_ascii_lowercase())
+            }
+            _ => false,
+        };
+        if already_tracked_single {
+            continue;
+        }
+
+        match add_or_sync_skill_link(db, link).await {
+            Ok(report) => {
+                for qname in report.synced_skills {
+                    if handled_qnames.insert(qname.clone()) {
+                        updated += 1;
+                        results.push(SkillUpdateResult {
+                            qualified_name: qname,
+                            status: "updated".into(),
+                            source_url: Some(link.clone()),
+                            message: "Synced from configured skill link".into(),
+                            freshness: report.freshness.clone(),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(SkillUpdateResult {
+                    qualified_name: link.clone(),
+                    status: "failed".into(),
+                    source_url: Some(link.clone()),
+                    message: err.to_string(),
+                    freshness: db.get_freshness()?,
+                });
+            }
         }
     }
 
-    let linked = db.list_linked_skills()?;
-    for item in linked {
+    for item in existing_linked {
+        if handled_qnames.contains(&item.qualified_name) {
+            continue;
+        }
         match update_single_skill(db, &item.qualified_name).await {
             Ok(res) => {
                 if res.status == "updated" {

@@ -446,7 +446,7 @@ impl McpGateway {
             .await
     }
 
-    /// Handles an incoming MCP JSON-RPC 2.0 request (used by both `/mcp` and `stdio`).
+    /// Handles an incoming MCP JSON-RPC 2.0 request (bridged from `waystone.exe stdio`).
     pub async fn handle_rpc(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         // Notifications have no id and expect no JSON-RPC response.
         let is_notification = req.id.is_none() || req.method.starts_with("notifications/");
@@ -827,7 +827,15 @@ impl McpGateway {
         let res: Result<McpCallToolResult> = match &manifest.runtime {
             PluginRuntime::Builtin => call_builtin(&manifest.id, &tool_name, arguments, &user_cfg).await,
             PluginRuntime::Stdio { .. } => match self.get_or_spawn_stdio(&manifest, &user_cfg).await {
-                Ok(client) => client.call_tool(&tool_name, arguments).await,
+                Ok(client) => match client.call_tool(&tool_name, arguments).await {
+                    Ok(out) => Ok(out),
+                    Err(e) => {
+                        if !client.is_alive().await {
+                            self.stop_stdio_plugin(&manifest.id).await;
+                        }
+                        Err(e)
+                    }
+                },
                 Err(e) => Err(e),
             },
             PluginRuntime::RemoteHttp { url, auth_mode } => {

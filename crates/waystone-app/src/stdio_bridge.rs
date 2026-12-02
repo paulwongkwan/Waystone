@@ -9,10 +9,10 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// Ultra-slim (<3 MB RAM) stdin/stdout JSON-RPC bridge to the running Waystone daemon.
 /// Does NOT initialize Slint, SQLite, or any plugin runtime.
-pub fn run_stdio_bridge() -> Result<()> {
-    let port = load_port_fast();
+pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
+    let port = port_override.unwrap_or_else(load_port_fast);
     let base_url = format!("http://127.0.0.1:{port}");
-    let mcp_url = format!("{base_url}/mcp");
+    let rpc_url = format!("{base_url}/internal/rpc");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -55,7 +55,7 @@ pub fn run_stdio_bridge() -> Result<()> {
                 }
             };
 
-            let resp = client.post(&mcp_url).json(&val).send().await;
+            let resp = client.post(&rpc_url).json(&val).send().await;
             match resp {
                 Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
                     // Notification, no response expected on stdout

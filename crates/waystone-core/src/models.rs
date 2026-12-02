@@ -250,15 +250,6 @@ impl AgentKind {
     }
 }
 
-/// Transport mode used when injecting Waystone into an AI agent config.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTransport {
-    #[default]
-    Stdio,
-    Http,
-}
-
 /// Detected status of an AI agent on the local Windows PC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStatus {
@@ -268,8 +259,7 @@ pub struct AgentStatus {
     pub connected: bool,
     pub config_path: String,
     pub config_exists: bool,
-    pub transport: AgentTransport,
-    pub supports_http: bool,
+    pub stdio_command: String,
     pub router_skill_installed: bool,
     pub router_skill_supported: bool,
     pub detection_reason: String,
