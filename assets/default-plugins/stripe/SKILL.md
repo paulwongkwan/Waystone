@@ -1,7 +1,7 @@
 ---
 name: stripe-payments-ops
-qualifiedName: antigravity/stripe-payments-ops
-owner: antigravity
+qualifiedName: waystone/stripe-payments-ops
+owner: waystone
 category: payments
 tags: [stripe, payments, billing, invoices, oauth]
 version: "1.0"

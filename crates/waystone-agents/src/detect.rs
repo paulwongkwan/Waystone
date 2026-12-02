@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use waystone_core::{AgentKind, AgentStatus, AppConfig};
+use waystone_core::{AgentKind, AgentStatus, AgentTransport, AppConfig};
 
 #[derive(Debug, Clone)]
 pub struct WindowsEnvDirs {
@@ -101,13 +101,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             config_path: env
                 .user_profile
                 .join(".gemini")
-                .join("antigravity")
+                .join("config")
                 .join("mcp_config.json"),
             root_key: "mcpServers",
             is_toml: false,
             router_skill_dir: Some(
                 env.user_profile
-                    .join(".agents")
+                    .join(".gemini")
+                    .join("config")
                     .join("skills")
                     .join("waystone-gateway"),
             ),
@@ -177,7 +178,7 @@ pub fn detect_all_agents_with_env(
 
 fn detect_one(
     kind: AgentKind,
-    _config: &AppConfig,
+    config: &AppConfig,
     env: &WindowsEnvDirs,
     check_path: bool,
 ) -> AgentStatus {
@@ -244,11 +245,13 @@ fn detect_one(
             }
         }
         AgentKind::Antigravity => {
-            if (check_path && which::which("antigravity").is_ok())
+            if config_exists
+                || (check_path && which::which("antigravity").is_ok())
+                || env.user_profile.join(".gemini").join("config").is_dir()
                 || env.user_profile.join(".gemini").join("antigravity").is_dir()
                 || env.user_profile.join(".agents").is_dir()
             {
-                (true, "Found Antigravity / .agents".into())
+                (true, "Found Antigravity (~/.gemini/config)".into())
             } else {
                 (false, "Not detected".into())
             }
@@ -284,7 +287,17 @@ fn detect_one(
         }
     };
 
-    let connected = is_waystone_connected(&spec.config_path, spec.root_key, spec.is_toml);
+    let detected_transport =
+        detect_connected_transport(&spec.config_path, spec.root_key, spec.is_toml);
+    let connected = detected_transport.is_some();
+    let transport = detected_transport.unwrap_or_else(|| {
+        config
+            .agent_prefs
+            .get(kind.as_str())
+            .map(|p| p.transport)
+            .unwrap_or(AgentTransport::Http)
+    });
+    let endpoint_url = format!("http://127.0.0.1:{}/mcp", config.port);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
     let stdio_command = format!("{} stdio", exe.display());
     let router_skill_installed = spec
@@ -300,6 +313,8 @@ fn detect_one(
         connected,
         config_path: spec.config_path.to_string_lossy().into_owned(),
         config_exists,
+        transport,
+        endpoint_url,
         stdio_command,
         router_skill_installed,
         router_skill_supported: spec.router_skill_dir.is_some(),
@@ -308,25 +323,43 @@ fn detect_one(
     }
 }
 
-fn is_waystone_connected(path: &Path, root_key: &str, is_toml: bool) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
+fn detect_connected_transport(
+    path: &Path,
+    root_key: &str,
+    is_toml: bool,
+) -> Option<AgentTransport> {
+    let raw = std::fs::read_to_string(path).ok()?;
     if is_toml {
-        let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
-            return false;
-        };
-        return doc
+        let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
+        let ws = doc
             .get(root_key)
             .and_then(|t| t.as_table_like())
-            .map(|t| t.contains_key("waystone"))
-            .unwrap_or(false);
+            .and_then(|t| t.get("waystone"))?;
+        if let Some(tbl) = ws.as_table_like() {
+            if tbl.contains_key("command") {
+                return Some(AgentTransport::Stdio);
+            }
+            if tbl.contains_key("url") {
+                return Some(AgentTransport::Http);
+            }
+        }
+        return Some(AgentTransport::Http);
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-    val.get(root_key)
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let ws = val
+        .get(root_key)
         .and_then(|v| v.as_object())
-        .map(|m| m.contains_key("waystone"))
-        .unwrap_or(false)
+        .and_then(|m| m.get("waystone"))?;
+    if let Some(obj) = ws.as_object() {
+        if obj.contains_key("command") {
+            return Some(AgentTransport::Stdio);
+        }
+        if obj.contains_key("url")
+            || obj.contains_key("serverUrl")
+            || obj.contains_key("httpUrl")
+        {
+            return Some(AgentTransport::Http);
+        }
+    }
+    Some(AgentTransport::Http)
 }

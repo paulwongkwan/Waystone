@@ -305,26 +305,61 @@ impl OAuthManager {
             parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
         );
 
-        // 1. Try RFC 9728 Protected Resource Metadata
+        // 1. Try RFC 9728 Protected Resource Metadata (path-aware first, then origin root)
         let mut issuer_candidates = Vec::new();
-        let prm_url = format!("{origin}/.well-known/oauth-protected-resource");
-        if let Ok(resp) = self.http.get(&prm_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(prm) = resp.json::<ProtectedResourceMeta>().await {
-                    issuer_candidates.extend(prm.authorization_servers);
+        let trimmed_path = parsed.path().trim_end_matches('/');
+        let mut prm_urls = Vec::new();
+        if !trimmed_path.is_empty() {
+            prm_urls.push(format!("{origin}/.well-known/oauth-protected-resource{trimmed_path}"));
+        }
+        prm_urls.push(format!("{origin}/.well-known/oauth-protected-resource"));
+
+        for prm_url in prm_urls {
+            if let Ok(resp) = self.http.get(&prm_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(prm) = resp.json::<ProtectedResourceMeta>().await {
+                        if !prm.authorization_servers.is_empty() {
+                            issuer_candidates.extend(prm.authorization_servers);
+                            break;
+                        }
+                    }
                 }
             }
         }
         issuer_candidates.push(origin.clone());
 
-        // 2. Try RFC 8414 Authorization Server Metadata
+        // 2. Try RFC 8414 Authorization Server Metadata (path-inserted & root + OIDC fallback)
         for issuer in issuer_candidates {
             let issuer_trimmed = issuer.trim_end_matches('/');
-            let as_url = format!("{issuer_trimmed}/.well-known/oauth-authorization-server");
-            if let Ok(resp) = self.http.get(&as_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(meta) = resp.json::<AuthServerMeta>().await {
-                        return Ok(meta);
+            let mut as_urls = Vec::new();
+            if let Ok(iss_parsed) = Url::parse(issuer_trimmed) {
+                let iss_origin = format!(
+                    "{}://{}{}",
+                    iss_parsed.scheme(),
+                    iss_parsed.host_str().unwrap_or_default(),
+                    iss_parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
+                );
+                let iss_path = iss_parsed.path().trim_end_matches('/');
+                if !iss_path.is_empty() {
+                    as_urls.push(format!(
+                        "{iss_origin}/.well-known/oauth-authorization-server{iss_path}"
+                    ));
+                    as_urls.push(format!(
+                        "{iss_origin}/.well-known/openid-configuration{iss_path}"
+                    ));
+                }
+            }
+            as_urls.push(format!(
+                "{issuer_trimmed}/.well-known/oauth-authorization-server"
+            ));
+            as_urls.push(format!("{issuer_trimmed}/.well-known/openid-configuration"));
+
+            for as_url in as_urls {
+                if let Ok(resp) = self.http.get(&as_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(meta) = resp.json::<AuthServerMeta>().await {
+                            return Ok(meta);
+                        }
                     }
                 }
             }

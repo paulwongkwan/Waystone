@@ -1,5 +1,5 @@
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -8,16 +8,86 @@ use waystone_mcp::protocol::JsonRpcRequest;
 
 use crate::AppState;
 
-/// Internal loopback JSON-RPC endpoint used exclusively by the local `waystone.exe stdio` bridge.
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// MCP Streamable HTTP (`2025-03-26`) endpoint exposed at `/mcp`.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/internal/rpc", post(internal_rpc_handler))
+    Router::new().route(
+        "/mcp",
+        post(mcp_post_handler)
+            .get(mcp_get_handler)
+            .delete(mcp_delete_handler),
+    )
 }
 
-async fn internal_rpc_handler(
+async fn mcp_get_handler(headers: HeaderMap) -> Response {
+    let wants_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+
+    if wants_sse {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST, DELETE")],
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "name": "Waystone",
+            "protocol": "mcp-streamable-http",
+            "version": "2025-03-26",
+            "tools": ["search_tools", "call_tool", "search_skills", "get_skill"]
+        })),
+    )
+        .into_response()
+}
+
+async fn mcp_delete_handler() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+fn with_session_header(mut resp: Response, session_id: Option<&str>) -> Response {
+    if let Some(id) = session_id {
+        if let Ok(val) = HeaderValue::from_str(id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static(MCP_SESSION_ID_HEADER), val);
+        }
+    }
+    resp
+}
+
+async fn mcp_post_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
+    let incoming_session = headers
+        .get(MCP_SESSION_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     if let Some(arr) = payload.as_array() {
+        let has_initialize = arr.iter().any(|item| {
+            item.get("method")
+                .and_then(|m| m.as_str())
+                .map(|m| m == "initialize")
+                .unwrap_or(false)
+        });
+        let session_id = incoming_session.or_else(|| {
+            if has_initialize {
+                Some(uuid::Uuid::new_v4().to_string())
+            } else {
+                None
+            }
+        });
+
         let mut responses = Vec::new();
         for item in arr {
             if let Ok(req) = serde_json::from_value::<JsonRpcRequest>(item.clone()) {
@@ -26,27 +96,42 @@ async fn internal_rpc_handler(
                 }
             }
         }
-        return if responses.is_empty() {
+        let resp = if responses.is_empty() {
             StatusCode::ACCEPTED.into_response()
         } else {
             (StatusCode::OK, Json(responses)).into_response()
         };
+        return with_session_header(resp, session_id.as_deref());
     }
 
     match serde_json::from_value::<JsonRpcRequest>(payload) {
-        Ok(req) => match state.gateway.handle_rpc(req).await {
-            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
-            None => StatusCode::ACCEPTED.into_response(),
-        },
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32700, "message": format!("Parse error: {err}") }
-            })),
-        )
-            .into_response(),
+        Ok(req) => {
+            let is_initialize = req.method == "initialize";
+            let session_id = incoming_session.or_else(|| {
+                if is_initialize {
+                    Some(uuid::Uuid::new_v4().to_string())
+                } else {
+                    None
+                }
+            });
+            let resp = match state.gateway.handle_rpc(req).await {
+                Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+                None => StatusCode::ACCEPTED.into_response(),
+            };
+            with_session_header(resp, session_id.as_deref())
+        }
+        Err(err) => {
+            let resp = (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                })),
+            )
+                .into_response();
+            with_session_header(resp, incoming_session.as_deref())
+        }
     }
 }
 
@@ -65,7 +150,7 @@ mod tests {
     use crate::build_router;
 
     #[tokio::test]
-    async fn internal_rpc_serves_mcp_and_no_http_mcp_endpoint_is_exposed() {
+    async fn mcp_http_route_serves_streamable_http_and_internal_rpc_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
@@ -78,13 +163,13 @@ mod tests {
             show_events: show_tx,
         });
 
-        // 1. initialize -> 200 OK + protocolVersion 2025-03-26
+        // 1. POST /mcp initialize -> 200 OK + Mcp-Session-Id + protocolVersion 2025-03-26
         let init_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/internal/rpc")
+                    .uri("/mcp")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
@@ -94,18 +179,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(init_resp.status(), StatusCode::OK);
+        let session_id = init_resp
+            .headers()
+            .get(MCP_SESSION_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(!session_id.is_empty());
         let init_body = init_resp.into_body().collect().await.unwrap().to_bytes();
         let init_json: serde_json::Value = serde_json::from_slice(&init_body).unwrap();
         assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
 
-        // 2. notifications/initialized -> 202 Accepted
+        // 2. POST /mcp notifications/initialized -> 202 Accepted + echoed Mcp-Session-Id
         let notif_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/internal/rpc")
+                    .uri("/mcp")
                     .header("content-type", "application/json")
+                    .header(MCP_SESSION_ID_HEADER, session_id.as_str())
                     .body(Body::from(
                         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
                     ))
@@ -114,15 +207,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            notif_resp
+                .headers()
+                .get(MCP_SESSION_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(session_id.as_str())
+        );
 
-        // 3. tools/call search_tools -> finds time__get_current_time
+        // 3. POST /mcp tools/call search_tools -> finds time__get_current_time
         let search_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/internal/rpc")
+                    .uri("/mcp")
                     .header("content-type", "application/json")
+                    .header(MCP_SESSION_ID_HEADER, session_id.as_str())
                     .body(Body::from(
                         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"timezone"}}}"#,
                     ))
@@ -131,6 +232,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(search_resp.status(), StatusCode::OK);
+        assert_eq!(
+            search_resp
+                .headers()
+                .get(MCP_SESSION_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(session_id.as_str())
+        );
         let body = search_resp.into_body().collect().await.unwrap().to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(v["result"]["content"][0]["text"]
@@ -138,22 +246,30 @@ mod tests {
             .unwrap()
             .contains("time__get_current_time"));
 
-        // 4. Public /mcp endpoint is NOT exposed (404)
-        let mcp_post = app
+        // 4. GET /mcp: 405 with Allow header for SSE Accept, 200 JSON otherwise
+        let get_sse = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
+                    .method("GET")
                     .uri("/mcp")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#))
+                    .header("accept", "text/event-stream")
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(mcp_post.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get_sse.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            get_sse
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("POST, DELETE")
+        );
 
-        let mcp_get = app
+        let get_info = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -163,6 +279,35 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(mcp_get.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get_info.status(), StatusCode::OK);
+
+        // 5. DELETE /mcp -> 204 No Content
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/mcp")
+                    .header(MCP_SESSION_ID_HEADER, session_id.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+        // 6. Legacy /internal/rpc is removed (404 Not Found)
+        let old_rpc = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/rpc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_rpc.status(), StatusCode::NOT_FOUND);
     }
 }

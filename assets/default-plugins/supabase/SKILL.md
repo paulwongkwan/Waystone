@@ -1,7 +1,7 @@
 ---
 name: supabase-postgres-workflow
-qualifiedName: antigravity/supabase-postgres-workflow
-owner: antigravity
+qualifiedName: waystone/supabase-postgres-workflow
+owner: waystone
 category: database
 tags: [supabase, postgres, sql, auth, oauth]
 version: "1.0"

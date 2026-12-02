@@ -1,7 +1,7 @@
 ---
 name: cloudflare-platform-ops
-qualifiedName: antigravity/cloudflare-platform-ops
-owner: antigravity
+qualifiedName: waystone/cloudflare-platform-ops
+owner: waystone
 category: cloud
 tags: [cloudflare, workers, r2, d1, oauth]
 version: "1.0"

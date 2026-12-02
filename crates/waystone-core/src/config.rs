@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::models::PluginManifest;
+use crate::models::{AgentTransport, PluginManifest};
 
 pub const DEFAULT_PORT: u16 = 47200;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -26,6 +26,8 @@ pub struct PluginUserConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentPreference {
+    #[serde(default)]
+    pub transport: AgentTransport,
     #[serde(default)]
     pub install_router_skill: bool,
 }
@@ -114,6 +116,13 @@ pub fn default_skill_dirs() -> Vec<String> {
         let home = PathBuf::from(profile);
         dirs.push(home.join(".agents").join("skills").to_string_lossy().into_owned());
         dirs.push(home.join(".claude").join("skills").to_string_lossy().into_owned());
+        dirs.push(
+            home.join(".gemini")
+                .join("config")
+                .join("skills")
+                .to_string_lossy()
+                .into_owned(),
+        );
     }
     dirs
 }
@@ -194,7 +203,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_agent_transport_in_config_toml_loads_cleanly() {
+    fn agent_transport_prefs_in_config_toml_load_with_http_default() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
         std::fs::write(
@@ -205,12 +214,17 @@ port = 47200
 [agent_prefs.claude-code]
 transport = "stdio"
 install_router_skill = true
+
+[agent_prefs.antigravity]
+install_router_skill = false
 "#,
         )
         .unwrap();
 
         let cfg = AppConfig::load_from_path(&cfg_path).unwrap();
         assert_eq!(cfg.port, 47200);
+        assert_eq!(cfg.agent_prefs["claude-code"].transport, AgentTransport::Stdio);
         assert!(cfg.agent_prefs["claude-code"].install_router_skill);
+        assert_eq!(cfg.agent_prefs["antigravity"].transport, AgentTransport::Http);
     }
 }

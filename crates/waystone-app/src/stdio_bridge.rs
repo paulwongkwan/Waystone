@@ -7,12 +7,12 @@ use waystone_core::AppConfig;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-/// Ultra-slim (<3 MB RAM) stdin/stdout JSON-RPC bridge to the running Waystone daemon.
+/// Ultra-slim (<3 MB RAM) stdin/stdout JSON-RPC bridge to Waystone's local Streamable HTTP `/mcp` server.
 /// Does NOT initialize Slint, SQLite, or any plugin runtime.
 pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
     let port = port_override.unwrap_or_else(load_port_fast);
     let base_url = format!("http://127.0.0.1:{port}");
-    let rpc_url = format!("{base_url}/internal/rpc");
+    let mcp_url = format!("{base_url}/mcp");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -29,6 +29,7 @@ pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
         let mut stdout = std::io::stdout();
         let mut line = String::new();
         let mut handle = stdin.lock();
+        let mut session_id: Option<String> = None;
 
         loop {
             line.clear();
@@ -55,12 +56,26 @@ pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
                 }
             };
 
-            let resp = client.post(&rpc_url).json(&val).send().await;
-            match resp {
-                Ok(r) if r.status() == reqwest::StatusCode::ACCEPTED => {
-                    // Notification, no response expected on stdout
-                }
+            let mut req = client.post(&mcp_url).json(&val);
+            if let Some(ref sid) = session_id {
+                req = req.header("Mcp-Session-Id", sid.as_str());
+            }
+
+            match req.send().await {
                 Ok(r) => {
+                    if let Some(hdr) = r
+                        .headers()
+                        .get("mcp-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        session_id = Some(hdr.to_string());
+                    }
+                    if r.status() == reqwest::StatusCode::ACCEPTED {
+                        // Notification, no response expected on stdout
+                        continue;
+                    }
                     let text = r.text().await.unwrap_or_default();
                     let compact = text.trim();
                     if !compact.is_empty() {

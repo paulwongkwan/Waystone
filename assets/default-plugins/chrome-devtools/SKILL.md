@@ -1,7 +1,7 @@
 ---
 name: chrome-devtools-debugging
-qualifiedName: antigravity/chrome-devtools-debugging
-owner: antigravity
+qualifiedName: waystone/chrome-devtools-debugging
+owner: waystone
 category: browser
 tags: [chrome, devtools, performance, lighthouse, debugging]
 version: "1.0"

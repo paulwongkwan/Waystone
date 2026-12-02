@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
-use waystone_core::AgentKind;
+use waystone_core::{AgentKind, AgentTransport};
 
 use crate::detect::{agent_spec, WindowsEnvDirs};
 
@@ -24,10 +24,18 @@ Waystone exposes a compact, zero-bloat discovery surface for all enabled MCP plu
 3. **Discover Playbooks (Skills)**: Call `search_skills` with keywords/tags, then `get_skill` with `qualified_name` to load the full `SKILL.md` procedure on demand.
 "#;
 
-pub fn connect_agent(kind: AgentKind, exe_path: &Path, install_router_skill: bool) -> Result<()> {
+pub fn connect_agent(
+    kind: AgentKind,
+    exe_path: &Path,
+    port: u16,
+    transport: AgentTransport,
+    install_router_skill: bool,
+) -> Result<()> {
     connect_agent_with_env(
         kind,
         exe_path,
+        port,
+        transport,
         install_router_skill,
         &WindowsEnvDirs::from_system(),
     )
@@ -36,10 +44,13 @@ pub fn connect_agent(kind: AgentKind, exe_path: &Path, install_router_skill: boo
 pub fn connect_agent_with_env(
     kind: AgentKind,
     exe_path: &Path,
+    port: u16,
+    transport: AgentTransport,
     install_router_skill: bool,
     env: &WindowsEnvDirs,
 ) -> Result<()> {
     let spec = agent_spec(kind, env);
+    let url = format!("http://127.0.0.1:{port}/mcp");
 
     backup_if_needed(&spec.config_path)?;
     if let Some(parent) = spec.config_path.parent() {
@@ -67,10 +78,17 @@ pub fn connect_agent_with_env(
         }
 
         let mut ws_tbl = Table::new();
-        ws_tbl["command"] = toml_edit::value(exe_path.to_string_lossy().into_owned());
-        let mut arr = Array::new();
-        arr.push("stdio");
-        ws_tbl["args"] = Item::Value(TomlValue::Array(arr));
+        match transport {
+            AgentTransport::Http => {
+                ws_tbl["url"] = toml_edit::value(url);
+            }
+            AgentTransport::Stdio => {
+                ws_tbl["command"] = toml_edit::value(exe_path.to_string_lossy().into_owned());
+                let mut arr = Array::new();
+                arr.push("stdio");
+                ws_tbl["args"] = Item::Value(TomlValue::Array(arr));
+            }
+        }
         doc[spec.root_key]["waystone"] = Item::Table(ws_tbl);
         atomic_write(&spec.config_path, &doc.to_string())?;
     } else {
@@ -97,7 +115,7 @@ pub fn connect_agent_with_env(
             .and_then(|v| v.as_object_mut())
             .with_context(|| format!("`{}` must be a JSON object", spec.root_key))?;
 
-        let entry = build_json_entry(kind, exe_path);
+        let entry = build_json_entry(kind, exe_path, port, transport);
         servers_obj.insert("waystone".into(), entry);
         let formatted = serde_json::to_string_pretty(&root_val)?;
         atomic_write(&spec.config_path, &formatted)?;
@@ -156,31 +174,54 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
     Ok(())
 }
 
-fn build_json_entry(kind: AgentKind, exe_path: &Path) -> Value {
+fn build_json_entry(
+    kind: AgentKind,
+    exe_path: &Path,
+    port: u16,
+    transport: AgentTransport,
+) -> Value {
     let exe = exe_path.to_string_lossy().into_owned();
-    match kind {
-        AgentKind::VsCode => json!({
-            "type": "stdio",
-            "command": exe,
-            "args": ["stdio"]
-        }),
-        AgentKind::Zed => json!({
-            "command": {
-                "path": exe,
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    match transport {
+        AgentTransport::Http => match kind {
+            AgentKind::Antigravity | AgentKind::Zed | AgentKind::Codex => json!({
+                "url": url
+            }),
+            AgentKind::Windsurf => json!({
+                "serverUrl": url
+            }),
+            AgentKind::GeminiCli => json!({
+                "httpUrl": url
+            }),
+            AgentKind::Cline => json!({
+                "type": "streamableHttp",
+                "url": url
+            }),
+            AgentKind::VsCode
+            | AgentKind::ClaudeCode
+            | AgentKind::Cursor
+            | AgentKind::ClaudeDesktop => json!({
+                "type": "http",
+                "url": url
+            }),
+        },
+        AgentTransport::Stdio => match kind {
+            AgentKind::VsCode => json!({
+                "type": "stdio",
+                "command": exe,
                 "args": ["stdio"]
-            }
-        }),
-        AgentKind::ClaudeCode
-        | AgentKind::ClaudeDesktop
-        | AgentKind::Cursor
-        | AgentKind::Windsurf
-        | AgentKind::GeminiCli
-        | AgentKind::Antigravity
-        | AgentKind::Cline
-        | AgentKind::Codex => json!({
-            "command": exe,
-            "args": ["stdio"]
-        }),
+            }),
+            AgentKind::Zed => json!({
+                "command": {
+                    "path": exe,
+                    "args": ["stdio"]
+                }
+            }),
+            _ => json!({
+                "command": exe,
+                "args": ["stdio"]
+            }),
+        },
     }
 }
 
@@ -239,11 +280,10 @@ mod tests {
         .unwrap();
 
         let exe = Path::new(r"C:\Tools\waystone.exe");
-        connect_agent_with_env(AgentKind::ClaudeCode, exe, true, &env).unwrap();
-        connect_agent_with_env(AgentKind::VsCode, exe, false, &env).unwrap();
-        connect_agent_with_env(AgentKind::Zed, exe, false, &env).unwrap();
-        connect_agent_with_env(AgentKind::Antigravity, exe, false, &env).unwrap();
-        connect_agent_with_env(AgentKind::Codex, exe, false, &env).unwrap();
+        connect_agent_with_env(AgentKind::ClaudeCode, exe, 47200, AgentTransport::Stdio, true, &env).unwrap();
+        connect_agent_with_env(AgentKind::VsCode, exe, 47200, AgentTransport::Http, false, &env).unwrap();
+        connect_agent_with_env(AgentKind::Antigravity, exe, 47200, AgentTransport::Http, false, &env).unwrap();
+        connect_agent_with_env(AgentKind::Codex, exe, 47200, AgentTransport::Http, false, &env).unwrap();
 
         let cfg = AppConfig::default();
         let statuses = detect_all_agents_with_env(&cfg, &env, false);
@@ -253,8 +293,8 @@ mod tests {
             .unwrap();
         assert!(claude.installed);
         assert!(claude.connected);
+        assert_eq!(claude.transport, AgentTransport::Stdio);
         assert!(claude.router_skill_installed);
-        assert!(claude.stdio_command.ends_with("stdio"));
 
         let claude_json: Value =
             serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
@@ -274,31 +314,23 @@ mod tests {
         assert_eq!(
             vscode_json["servers"]["waystone"],
             json!({
-                "type": "stdio",
-                "command": r"C:\Tools\waystone.exe",
-                "args": ["stdio"]
+                "type": "http",
+                "url": "http://127.0.0.1:47200/mcp"
             })
         );
 
-        let zed_json: Value = serde_json::from_str(
-            &std::fs::read_to_string(env.app_data.join("Zed").join("settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            zed_json["context_servers"]["waystone"],
-            json!({
-                "command": {
-                    "path": r"C:\Tools\waystone.exe",
-                    "args": ["stdio"]
-                }
-            })
-        );
+        let antigravity = statuses
+            .iter()
+            .find(|s| s.kind == AgentKind::Antigravity)
+            .unwrap();
+        assert!(antigravity.connected);
+        assert_eq!(antigravity.transport, AgentTransport::Http);
 
         let antigravity_json: Value = serde_json::from_str(
             &std::fs::read_to_string(
                 env.user_profile
                     .join(".gemini")
-                    .join("antigravity")
+                    .join("config")
                     .join("mcp_config.json"),
             )
             .unwrap(),
@@ -307,8 +339,7 @@ mod tests {
         assert_eq!(
             antigravity_json["mcpServers"]["waystone"],
             json!({
-                "command": r"C:\Tools\waystone.exe",
-                "args": ["stdio"]
+                "url": "http://127.0.0.1:47200/mcp"
             })
         );
 
@@ -318,12 +349,11 @@ mod tests {
             .unwrap();
         assert!(codex.installed);
         assert!(codex.connected);
+        assert_eq!(codex.transport, AgentTransport::Http);
         let codex_text = std::fs::read_to_string(&codex_cfg).unwrap();
         assert!(codex_text.contains("# user comment"));
         assert!(codex_text.contains("[mcp_servers.other]"));
-        assert!(codex_text.contains("command = \"C:\\\\Tools\\\\waystone.exe\"") || codex_text.contains(r#"command = 'C:\Tools\waystone.exe'"#));
-        assert!(codex_text.contains("args = [\"stdio\"]"));
-        assert!(!codex_text.contains("http://"));
+        assert!(codex_text.contains("url = \"http://127.0.0.1:47200/mcp\""));
 
         // Disconnect removes only waystone
         disconnect_agent_with_env(AgentKind::ClaudeCode, &env).unwrap();

@@ -1,7 +1,7 @@
 ---
 name: netlify-deploy-ops
-qualifiedName: antigravity/netlify-deploy-ops
-owner: antigravity
+qualifiedName: waystone/netlify-deploy-ops
+owner: waystone
 category: cloud
 tags: [netlify, deploy, functions, hosting, oauth]
 version: "1.0"

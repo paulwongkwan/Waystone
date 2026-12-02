@@ -1,7 +1,7 @@
 ---
 name: figma-design-to-code
-qualifiedName: antigravity/figma-design-to-code
-owner: antigravity
+qualifiedName: waystone/figma-design-to-code
+owner: waystone
 category: design
 tags: [figma, design, ui, code-connect, oauth]
 version: "1.0"

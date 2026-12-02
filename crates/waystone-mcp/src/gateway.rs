@@ -36,6 +36,7 @@ pub struct PluginRuntimeState {
     pub runtime_found: bool,
     pub requires_oauth: bool,
     pub oauth_signed_in: bool,
+    pub secret_configured: bool,
     pub indexed_tools: usize,
     pub last_error: Option<String>,
 }
@@ -186,6 +187,30 @@ impl McpGateway {
             } else {
                 false
             };
+            let secret_configured = match &m.runtime {
+                PluginRuntime::RemoteHttp {
+                    auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                    ..
+                } => self
+                    .vault
+                    .get(&format!("secret:{}:{secret_key}", m.id))
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false),
+                PluginRuntime::RemoteHttp {
+                    auth_mode: AuthMode::OAuth2 { .. },
+                    ..
+                } => self
+                    .vault
+                    .get(&format!("pat:{}", m.id))
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false),
+                PluginRuntime::Stdio { env_keys, .. } => env_keys
+                    .first()
+                    .and_then(|k| self.vault.get(&format!("secret:{}:{k}", m.id)))
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false),
+                _ => false,
+            };
             let indexed_tools = self
                 .db
                 .count_tools_for_plugins(std::slice::from_ref(&m.id))
@@ -200,6 +225,7 @@ impl McpGateway {
                 runtime_found,
                 requires_oauth,
                 oauth_signed_in,
+                secret_configured,
                 indexed_tools,
             });
         }
@@ -446,7 +472,7 @@ impl McpGateway {
             .await
     }
 
-    /// Handles an incoming MCP JSON-RPC 2.0 request (bridged from `waystone.exe stdio`).
+    /// Handles an incoming MCP JSON-RPC 2.0 request (Streamable HTTP `/mcp` & `waystone.exe stdio`).
     pub async fn handle_rpc(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         // Notifications have no id and expect no JSON-RPC response.
         let is_notification = req.id.is_none() || req.method.starts_with("notifications/");

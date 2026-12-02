@@ -1,7 +1,7 @@
 ---
 name: mongodb-atlas-queries
-qualifiedName: antigravity/mongodb-atlas-queries
-owner: antigravity
+qualifiedName: waystone/mongodb-atlas-queries
+owner: waystone
 category: database
 tags: [mongodb, database, nosql, atlas]
 version: "1.0"

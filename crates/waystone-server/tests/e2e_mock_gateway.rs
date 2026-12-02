@@ -13,8 +13,8 @@ use waystone_agents::{
     connect_agent_with_env, detect_all_agents_with_env, disconnect_agent_with_env, WindowsEnvDirs,
 };
 use waystone_core::{
-    AgentKind, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime, PluginUserConfig,
-    SecretVault,
+    AgentKind, AgentTransport, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime,
+    PluginUserConfig, SecretVault,
 };
 use waystone_mcp::McpGateway;
 use waystone_server::{build_router, AppState};
@@ -353,11 +353,12 @@ async fn spawn_gateway_server(
     (addr, show_rx)
 }
 
-/// Mock AI Agent client communicating with Waystone's internal RPC + Skill REST routes.
+/// Mock AI Agent client communicating with Waystone's Streamable HTTP `/mcp` + Skill REST routes.
 struct MockAgentClient {
     http: reqwest::Client,
     base_url: String,
     next_id: u64,
+    session_id: Option<String>,
 }
 
 impl MockAgentClient {
@@ -366,41 +367,51 @@ impl MockAgentClient {
             http: reqwest::Client::new(),
             base_url: format!("http://{addr}"),
             next_id: 1,
+            session_id: None,
         }
     }
 
     async fn rpc(&mut self, method: &str, params: Value) -> (reqwest::StatusCode, Value) {
         let id = self.next_id;
         self.next_id += 1;
-        let resp = self
+        let mut req = self
             .http
-            .post(format!("{}/internal/rpc", self.base_url))
+            .post(format!("{}/mcp", self.base_url))
             .json(&json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": method,
                 "params": params
-            }))
-            .send()
-            .await
-            .unwrap();
+            }));
+        if let Some(ref sid) = self.session_id {
+            req = req.header("Mcp-Session-Id", sid.as_str());
+        }
+        let resp = req.send().await.unwrap();
         let status = resp.status();
+        if let Some(hdr) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            self.session_id = Some(hdr.to_string());
+        }
         let val: Value = resp.json().await.unwrap();
         (status, val)
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> reqwest::StatusCode {
-        self.http
-            .post(format!("{}/internal/rpc", self.base_url))
+        let mut req = self
+            .http
+            .post(format!("{}/mcp", self.base_url))
             .json(&json!({
                 "jsonrpc": "2.0",
                 "method": method,
                 "params": params
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status()
+            }));
+        if let Some(ref sid) = self.session_id {
+            req = req.header("Mcp-Session-Id", sid.as_str());
+        }
+        req.send().await.unwrap().status()
     }
 
     async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
@@ -497,7 +508,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         },
     );
     cfg.plugins.insert(
-        "github".into(),
+        "linear".into(),
         PluginUserConfig {
             enabled: true,
             ..Default::default()
@@ -519,6 +530,9 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         default_enabled: true,
         custom: true,
         bundled_skill_names: vec![],
+        setup_instructions: None,
+        setup_url: None,
+        secret_required: false,
     });
     cfg.custom_plugins.push(PluginManifest {
         id: "mock-http".into(),
@@ -535,6 +549,9 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         default_enabled: true,
         custom: true,
         bundled_skill_names: vec![],
+        setup_instructions: None,
+        setup_url: None,
+        secret_required: false,
     });
 
     let db = Database::open_in_memory().unwrap();
@@ -566,7 +583,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     let mut agent = MockAgentClient::new(gw_addr);
 
     // =========================================================================
-    // 1. Mock Agent Config Injection (Stdio-Only) Across JSON & TOML Agents
+    // 1. Mock Agent Config Injection (Both Stdio & Streamable HTTP)
     // =========================================================================
     let mock_home = temp.path().join("mock_agent_home");
     let agent_env = WindowsEnvDirs {
@@ -583,23 +600,43 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     )
     .unwrap();
     let fake_exe = PathBuf::from(r"C:\Waystone\waystone.exe");
-    for kind in [
+    connect_agent_with_env(
         AgentKind::ClaudeCode,
+        &fake_exe,
+        47200,
+        AgentTransport::Stdio,
+        true,
+        &agent_env,
+    )
+    .unwrap();
+    for kind in [
         AgentKind::VsCode,
+        AgentKind::Antigravity,
         AgentKind::Zed,
         AgentKind::Codex,
         AgentKind::Cline,
     ] {
-        connect_agent_with_env(kind, &fake_exe, kind == AgentKind::ClaudeCode, &agent_env)
+        connect_agent_with_env(kind, &fake_exe, 47200, AgentTransport::Http, false, &agent_env)
             .unwrap();
     }
     assert!(PathBuf::from(format!("{}.waystone.bak", claude_cfg.display())).is_file());
     let statuses = detect_all_agents_with_env(&cfg, &agent_env, false);
-    assert!(statuses
-        .iter()
-        .find(|s| s.kind == AgentKind::ClaudeCode)
-        .unwrap()
-        .connected);
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|s| s.kind == AgentKind::ClaudeCode)
+            .unwrap()
+            .transport,
+        AgentTransport::Stdio
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|s| s.kind == AgentKind::Antigravity)
+            .unwrap()
+            .transport,
+        AgentTransport::Http
+    );
     disconnect_agent_with_env(AgentKind::ClaudeCode, &agent_env).unwrap();
     let claude_after: Value =
         serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
@@ -607,7 +644,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     assert!(claude_after["mcpServers"].get("waystone").is_none());
 
     // =========================================================================
-    // 2. System Endpoints & Protocol Boundary Checks (/health, /app/show, 404 /mcp)
+    // 2. System Endpoints & Protocol Boundary Checks (/health, /app/show, /mcp GET/DELETE, 404 /internal/rpc)
     // =========================================================================
     let health: Value = agent
         .http
@@ -630,20 +667,51 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     assert_eq!(show_resp.status(), reqwest::StatusCode::OK);
     assert!(show_rx.try_recv().is_ok());
 
-    for method in ["GET", "POST", "DELETE"] {
-        let req = match method {
-            "GET" => agent.http.get(format!("http://{gw_addr}/mcp")),
-            "POST" => agent
-                .http
-                .post(format!("http://{gw_addr}/mcp"))
-                .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"})),
-            _ => agent.http.delete(format!("http://{gw_addr}/mcp")),
-        };
-        assert_eq!(req.send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
-    }
+    assert_eq!(
+        agent
+            .http
+            .get(format!("http://{gw_addr}/mcp"))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        agent
+            .http
+            .get(format!("http://{gw_addr}/mcp"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        agent
+            .http
+            .delete(format!("http://{gw_addr}/mcp"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        agent
+            .http
+            .post(format!("http://{gw_addr}/internal/rpc"))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
 
     // =========================================================================
-    // 3. JSON-RPC & MCP Protocol Edge Cases (/internal/rpc)
+    // 3. JSON-RPC & MCP Streamable HTTP Edge Cases (/mcp)
     // =========================================================================
     let (st, init_val) = agent
         .rpc(
@@ -652,6 +720,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         )
         .await;
     assert_eq!(st, reqwest::StatusCode::OK);
+    assert!(agent.session_id.is_some());
     assert_eq!(init_val["result"]["protocolVersion"], "2025-03-26");
 
     assert_eq!(
@@ -671,7 +740,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
 
     let bad_payload = agent
         .http
-        .post(format!("http://{gw_addr}/internal/rpc"))
+        .post(format!("http://{gw_addr}/mcp"))
         .json(&json!({"not_jsonrpc": true}))
         .send()
         .await
@@ -683,7 +752,8 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // Mixed batch: 2 requests + 1 notification -> 2 responses
     let batch_resp = agent
         .http
-        .post(format!("http://{gw_addr}/internal/rpc"))
+        .post(format!("http://{gw_addr}/mcp"))
+        .header("Mcp-Session-Id", agent.session_id.as_deref().unwrap())
         .json(&json!([
             {"jsonrpc":"2.0","id":10,"method":"ping"},
             {"jsonrpc":"2.0","method":"notifications/initialized"},
@@ -699,7 +769,8 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // Notification-only batch -> 202 Accepted
     let notif_batch = agent
         .http
-        .post(format!("http://{gw_addr}/internal/rpc"))
+        .post(format!("http://{gw_addr}/mcp"))
+        .header("Mcp-Session-Id", agent.session_id.as_deref().unwrap())
         .json(&json!([{"jsonrpc":"2.0","method":"notifications/initialized"}]))
         .send()
         .await
@@ -883,9 +954,9 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         agent.meta_call("unknown_meta_tool", json!({})).await["isError"],
         true
     );
-    let github_unauth = agent.call_tool("github__list_issues", json!({})).await;
-    assert_eq!(github_unauth["isError"], true);
-    assert!(github_unauth["content"][0]["text"]
+    let linear_unauth = agent.call_tool("linear__list_issues", json!({})).await;
+    assert_eq!(linear_unauth["isError"], true);
+    assert!(linear_unauth["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("Sign in with Chrome"));

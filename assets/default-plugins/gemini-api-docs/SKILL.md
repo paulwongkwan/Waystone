@@ -1,7 +1,7 @@
 ---
 name: gemini-api-development
-qualifiedName: antigravity/gemini-api-development
-owner: antigravity
+qualifiedName: waystone/gemini-api-development
+owner: waystone
 category: documentation
 tags: [gemini, google, ai, docs]
 version: "1.0"

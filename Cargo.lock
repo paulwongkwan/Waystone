@@ -5648,6 +5648,7 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+ "uuid",
  "waystone-agents",
  "waystone-core",
  "waystone-mcp",

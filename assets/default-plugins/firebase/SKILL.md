@@ -1,7 +1,7 @@
 ---
 name: firebase-app-development
-qualifiedName: antigravity/firebase-app-development
-owner: antigravity
+qualifiedName: waystone/firebase-app-development
+owner: waystone
 category: cloud
 tags: [firebase, firestore, auth, hosting]
 version: "1.0"

@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 use waystone_agents::{connect_agent, detect_all_agents, disconnect_agent};
-use waystone_core::{AgentKind, AuthMode, PluginManifest, PluginRuntime};
+use waystone_core::{AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime};
 use waystone_mcp::{detect_chrome_path, launch_in_chrome, McpGateway};
 use waystone_skills::{
     add_or_sync_skill_link, import_json_catalog, sync_skill_directories,
@@ -106,6 +106,7 @@ pub fn run_gui(
             let installed_agents = agents.iter().filter(|a| a.installed).count() as i32;
             let connected_agents = agents.iter().filter(|a| a.connected).count() as i32;
 
+            let all_manifests = gw.all_manifests();
             let enabled_ids = gw.enabled_plugin_ids();
             let tools_count = gw.db().count_tools_for_plugins(&enabled_ids).unwrap_or(0) as i32;
             let running_children = rt.block_on(gw.running_stdio_count()) as i32;
@@ -122,6 +123,7 @@ pub fn run_gui(
             w.set_installed_agents_count(installed_agents);
             w.set_connected_agents_count(connected_agents);
             w.set_enabled_plugins_count(enabled_ids.len() as i32);
+            w.set_total_plugins_count(all_manifests.len() as i32);
             w.set_running_children_count(running_children);
             w.set_indexed_tools_count(tools_count);
             w.set_indexed_skills_count(stats.as_ref().map(|s| s.total_skills as i32).unwrap_or(0));
@@ -167,6 +169,11 @@ pub fn run_gui(
                     installed: a.installed,
                     connected: a.connected,
                     config_path: a.config_path.into(),
+                    transport: match a.transport {
+                        AgentTransport::Http => "http".into(),
+                        AgentTransport::Stdio => "stdio".into(),
+                    },
+                    endpoint_url: a.endpoint_url.into(),
                     stdio_command: a.stdio_command.into(),
                     router_skill_installed: a.router_skill_installed,
                     router_skill_supported: a.router_skill_supported,
@@ -187,61 +194,75 @@ pub fn run_gui(
             let kind = w.get_plugin_filter_kind().to_string();
             let states = rt.block_on(gw.plugin_states());
 
-            let rows: Vec<PluginRow> = states
+            let to_row = |s: waystone_mcp::PluginRuntimeState| {
+                let runtime_label = match &s.manifest.runtime {
+                    PluginRuntime::Builtin => "Built-in",
+                    PluginRuntime::Stdio { command, .. } if command == "npx" || command == "uvx" => {
+                        "Stdio (npx/uvx)"
+                    }
+                    PluginRuntime::Stdio { .. } => "Stdio",
+                    PluginRuntime::RemoteHttp { .. } => "Remote",
+                };
+                let has_secret_key = matches!(
+                    &s.manifest.runtime,
+                    PluginRuntime::RemoteHttp {
+                        auth_mode: AuthMode::OAuth2 { .. } | AuthMode::BearerSecret { .. },
+                        ..
+                    }
+                ) || matches!(&s.manifest.runtime, PluginRuntime::Stdio { env_keys, .. } if !env_keys.is_empty());
+
+                PluginRow {
+                    id: s.manifest.id.clone().into(),
+                    name: s.manifest.name.into(),
+                    description: s.manifest.description.into(),
+                    category: s.manifest.category.into(),
+                    runtime_label: runtime_label.into(),
+                    enabled: s.enabled,
+                    keep_warm: s.keep_warm,
+                    running: s.running,
+                    runtime_found: s.runtime_found,
+                    requires_oauth: s.requires_oauth,
+                    oauth_signed_in: s.oauth_signed_in,
+                    has_secret_key,
+                    secret_required: s.manifest.secret_required,
+                    secret_configured: s.secret_configured,
+                    has_setup_instructions: s.manifest.setup_instructions.is_some(),
+                    is_filesystem: s.manifest.id == "filesystem",
+                    indexed_tools: s.indexed_tools as i32,
+                    bundled_skills: s.manifest.bundled_skill_names.len() as i32,
+                    last_error: s.last_error.unwrap_or_default().into(),
+                }
+            };
+
+            let all_rows: Vec<PluginRow> = states.into_iter().map(to_row).collect();
+            let active_rows: Vec<PluginRow> =
+                all_rows.iter().filter(|r| r.enabled).cloned().collect();
+            let filtered_rows: Vec<PluginRow> = all_rows
                 .into_iter()
-                .filter(|s| {
+                .filter(|r| {
                     let matches_search = search.is_empty()
-                        || s.manifest.id.to_lowercase().contains(&search)
-                        || s.manifest.name.to_lowercase().contains(&search)
-                        || s.manifest.description.to_lowercase().contains(&search);
+                        || r.id.to_lowercase().contains(&search)
+                        || r.name.to_lowercase().contains(&search)
+                        || r.description.to_lowercase().contains(&search);
                     let matches_kind = match kind.as_str() {
-                        "Built-in" => matches!(s.manifest.runtime, PluginRuntime::Builtin),
-                        "Local (npx/uvx)" => matches!(s.manifest.runtime, PluginRuntime::Stdio { .. }),
-                        "Remote / OAuth" => matches!(s.manifest.runtime, PluginRuntime::RemoteHttp { .. }),
-                        "Custom" => s.manifest.custom,
+                        "Built-in" => r.runtime_label == "Built-in",
+                        "Local (npx/uvx)" => {
+                            r.runtime_label == "Stdio (npx/uvx)" || r.runtime_label == "Stdio"
+                        }
+                        "Remote / OAuth" => r.runtime_label == "Remote",
+                        "Custom" => gw
+                            .config_snapshot()
+                            .custom_plugins
+                            .iter()
+                            .any(|m| m.id == r.id.as_str()),
                         _ => true,
                     };
                     matches_search && matches_kind
                 })
-                .map(|s| {
-                    let runtime_label = match &s.manifest.runtime {
-                        PluginRuntime::Builtin => "Built-in",
-                        PluginRuntime::Stdio { command, .. } if command == "npx" || command == "uvx" => {
-                            "Stdio (npx/uvx)"
-                        }
-                        PluginRuntime::Stdio { .. } => "Stdio",
-                        PluginRuntime::RemoteHttp { .. } => "Remote",
-                    };
-                    let has_secret_key = matches!(
-                        &s.manifest.runtime,
-                        PluginRuntime::RemoteHttp {
-                            auth_mode: AuthMode::OAuth2 { .. } | AuthMode::BearerSecret { .. },
-                            ..
-                        }
-                    ) || matches!(&s.manifest.runtime, PluginRuntime::Stdio { env_keys, .. } if !env_keys.is_empty());
-
-                    PluginRow {
-                        id: s.manifest.id.clone().into(),
-                        name: s.manifest.name.into(),
-                        description: s.manifest.description.into(),
-                        category: s.manifest.category.into(),
-                        runtime_label: runtime_label.into(),
-                        enabled: s.enabled,
-                        keep_warm: s.keep_warm,
-                        running: s.running,
-                        runtime_found: s.runtime_found,
-                        requires_oauth: s.requires_oauth,
-                        oauth_signed_in: s.oauth_signed_in,
-                        has_secret_key,
-                        is_filesystem: s.manifest.id == "filesystem",
-                        indexed_tools: s.indexed_tools as i32,
-                        bundled_skills: s.manifest.bundled_skill_names.len() as i32,
-                        last_error: s.last_error.unwrap_or_default().into(),
-                    }
-                })
                 .collect();
 
-            w.set_plugins(ModelRc::new(VecModel::from(rows)));
+            w.set_active_plugins(ModelRc::new(VecModel::from(active_rows)));
+            w.set_plugins(ModelRc::new(VecModel::from(filtered_rows)));
         }
     };
 
@@ -442,17 +463,21 @@ pub fn run_gui(
             let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
             let res = if connect {
-                connect_agent(kind, &exe, pref.install_router_skill)
+                connect_agent(kind, &exe, cfg.port, pref.transport, pref.install_router_skill)
             } else {
                 disconnect_agent(kind)
             };
             if let Some(w) = ui_weak.upgrade() {
                 match res {
                     Ok(()) => {
+                        let proto = match pref.transport {
+                            AgentTransport::Http => "Streamable HTTP",
+                            AgentTransport::Stdio => "Stdio",
+                        };
                         w.set_banner_is_error(false);
                         w.set_status_banner(
                             if connect {
-                                format!("Connected Waystone (stdio) to {}", kind.display_name())
+                                format!("Connected Waystone ({proto}) to {}", kind.display_name())
                             } else {
                                 format!("Removed Waystone from {}", kind.display_name())
                             }
@@ -473,6 +498,46 @@ pub fn run_gui(
     {
         let gw = Arc::clone(&gateway);
         let ra = refresh_agents.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_set_agent_transport(move |agent_id, mode| {
+            let transport = if mode == "stdio" {
+                AgentTransport::Stdio
+            } else {
+                AgentTransport::Http
+            };
+            let _ = gw.update_config(|cfg| {
+                cfg.agent_prefs.entry(agent_id.to_string()).or_default().transport = transport;
+            });
+            if let Some(kind) = parse_agent_kind(&agent_id) {
+                let cfg = gw.config_snapshot();
+                let agents = detect_all_agents(&cfg);
+                if agents.iter().any(|a| a.kind == kind && a.connected) {
+                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+                    if let Err(e) = connect_agent(kind, &exe, cfg.port, transport, pref.install_router_skill) {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_banner_is_error(true);
+                            w.set_status_banner(format!("Transport switch failed: {e}").into());
+                        }
+                    } else if let Some(w) = ui_weak.upgrade() {
+                        let proto = match transport {
+                            AgentTransport::Http => "Streamable HTTP",
+                            AgentTransport::Stdio => "Stdio",
+                        };
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(
+                            format!("Switched {} to {proto}", kind.display_name()).into(),
+                        );
+                    }
+                }
+            }
+            ra();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ra = refresh_agents.clone();
         ui.on_toggle_agent_router_skill(move |agent_id, install| {
             let _ = gw.update_config(|cfg| {
                 cfg.agent_prefs
@@ -484,8 +549,9 @@ pub fn run_gui(
                 let cfg = gw.config_snapshot();
                 let agents = detect_all_agents(&cfg);
                 if agents.iter().any(|a| a.kind == kind && a.connected) {
+                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
-                    let _ = connect_agent(kind, &exe, install);
+                    let _ = connect_agent(kind, &exe, cfg.port, pref.transport, install);
                 }
             }
             ra();
@@ -617,14 +683,43 @@ pub fn run_gui(
                 .get(pid.as_str())
                 .map(|c| c.allowed_dirs.join(";"))
                 .unwrap_or_default();
-            let pname = gw
+            let manifest = gw
                 .all_manifests()
                 .into_iter()
-                .find(|m| m.id == pid.as_str())
-                .map(|m| m.name)
-                .unwrap_or_else(|| pid.to_string());
-            w.set_selected_plugin_id(pid);
+                .find(|m| m.id == pid.as_str());
+            let (pname, instructions, setup_url, secret_label, has_secret) = match manifest {
+                Some(m) => {
+                    let (sec_lbl, has_sec) = match &m.runtime {
+                        PluginRuntime::RemoteHttp {
+                            auth_mode: AuthMode::BearerSecret { secret_key, hint },
+                            ..
+                        } => (format!("{secret_key} — {hint}"), true),
+                        PluginRuntime::RemoteHttp {
+                            auth_mode: AuthMode::OAuth2 { .. },
+                            ..
+                        } => ("Optional Personal Access Token (fallback)".into(), true),
+                        PluginRuntime::Stdio { env_keys, .. } if !env_keys.is_empty() => {
+                            (env_keys[0].clone(), true)
+                        }
+                        _ => (String::new(), false),
+                    };
+                    (
+                        m.name,
+                        m.setup_instructions.unwrap_or_default(),
+                        m.setup_url.unwrap_or_default(),
+                        sec_lbl,
+                        has_sec,
+                    )
+                }
+                None => (pid.to_string(), String::new(), String::new(), String::new(), false),
+            };
+            w.set_selected_plugin_id(pid.clone());
             w.set_selected_plugin_name(pname.into());
+            w.set_selected_plugin_instructions(instructions.into());
+            w.set_selected_plugin_setup_url(setup_url.into());
+            w.set_selected_plugin_secret_label(secret_label.into());
+            w.set_selected_plugin_has_secret(has_secret);
+            w.set_selected_plugin_is_filesystem(pid == "filesystem");
             w.set_selected_plugin_secret_input("".into());
             w.set_selected_plugin_dirs_input(dirs.into());
             w.set_show_plugin_config(true);
@@ -743,6 +838,9 @@ pub fn run_gui(
                 default_enabled: true,
                 custom: true,
                 bundled_skill_names: vec![],
+                setup_instructions: None,
+                setup_url: None,
+                secret_required: false,
             };
 
             let _ = gw.update_config(|cfg| {

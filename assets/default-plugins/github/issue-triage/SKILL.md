@@ -3,7 +3,7 @@ name: github-issue-triage
 qualifiedName: waystone/github-issue-triage
 owner: waystone
 category: vcs
-tags: [github, issues, triage, oauth]
+tags: [github, issues, triage, pat]
 version: "1.0"
 plugin: github
 description: Search, label, summarize, and cross-reference GitHub repository issues via the GitHub MCP server.
