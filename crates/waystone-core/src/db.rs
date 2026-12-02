@@ -502,6 +502,24 @@ impl Database {
         })
     }
 
+    /// Deletes a skill and its associated tags and file entries by `qualified_name`.
+    pub fn delete_skill(&self, qname: &str) -> Result<bool> {
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "DELETE FROM skill_tags WHERE qualified_name=?1",
+                params![qname],
+            )?;
+            tx.execute(
+                "DELETE FROM skill_files WHERE qualified_name=?1",
+                params![qname],
+            )?;
+            let rows = tx.execute("DELETE FROM skills WHERE qualified_name=?1", params![qname])?;
+            tx.commit()?;
+            Ok(rows > 0)
+        })
+    }
+
     pub fn set_plugin_skills_availability(&self, plugin_id: &str, available: bool) -> Result<()> {
         self.with_conn(|c| {
             c.execute(

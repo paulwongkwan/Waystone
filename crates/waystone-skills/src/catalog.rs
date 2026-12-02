@@ -156,6 +156,13 @@ pub struct SkillFacetsResponse {
     pub freshness: CatalogFreshness,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillResolution {
+    Found(String),
+    Ambiguous(Vec<String>),
+    NotFound,
+}
+
 #[derive(Clone)]
 pub struct SkillCatalog {
     db: Database,
@@ -405,10 +412,78 @@ impl SkillCatalog {
         })
     }
 
-    /// Reads an individual bundled file belonging to a skill on demand.
+    /// Resolves an exact qualified name or unambiguous short skill name.
+    pub fn resolve_qualified_name(&self, name_or_qname: &str) -> Result<SkillResolution> {
+        let q = name_or_qname.trim();
+        if q.is_empty() {
+            return Ok(SkillResolution::NotFound);
+        }
+
+        self.db.with_conn(|c| {
+            let exact: Option<String> = c
+                .query_row(
+                    "SELECT qualified_name FROM skills WHERE qualified_name=?1",
+                    params![q],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(found) = exact {
+                return Ok(SkillResolution::Found(found));
+            }
+
+            let mut stmt = c.prepare(
+                "SELECT qualified_name FROM skills
+                 WHERE LOWER(qualified_name)=LOWER(?1)
+                 ORDER BY available DESC, qualified_name ASC",
+            )?;
+            let ci_matches: Vec<String> = stmt
+                .query_map(params![q], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if ci_matches.len() == 1 {
+                return Ok(SkillResolution::Found(ci_matches[0].clone()));
+            } else if ci_matches.len() > 1 {
+                return Ok(SkillResolution::Ambiguous(ci_matches));
+            }
+
+            if !q.contains('/') {
+                let mut short_stmt = c.prepare(
+                    "SELECT qualified_name FROM skills
+                     WHERE name_lower=LOWER(?1)
+                     ORDER BY available DESC, qualified_name ASC",
+                )?;
+                let short_matches: Vec<String> = short_stmt
+                    .query_map(params![q], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if short_matches.len() == 1 {
+                    return Ok(SkillResolution::Found(short_matches[0].clone()));
+                } else if short_matches.len() > 1 {
+                    return Ok(SkillResolution::Ambiguous(short_matches));
+                }
+            }
+
+            Ok(SkillResolution::NotFound)
+        })
+    }
+
+    /// Reads an individual bundled file belonging to a skill on demand, confined strictly
+    /// within the skill's directory.
     pub fn read_skill_file(&self, qualified_name: &str, rel_path: &str) -> Result<Option<String>> {
-        let normalized_rel = rel_path.replace('\\', "/");
-        if normalized_rel.contains("..") {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let normalized_rel = trimmed.replace('\\', "/");
+        let candidate = std::path::Path::new(&normalized_rel);
+        if candidate.is_absolute()
+            || candidate.components().any(|comp| {
+                matches!(
+                    comp,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
             return Ok(None);
         }
         let skill_path: Option<String> = self.db.with_conn(|c| {
@@ -426,12 +501,17 @@ impl SkillCatalog {
         let Some(base_dir) = std::path::Path::new(&sp).parent() else {
             return Ok(None);
         };
-        let target = base_dir.join(&normalized_rel);
-        if target.is_file() {
-            Ok(Some(std::fs::read_to_string(target)?))
-        } else {
-            Ok(None)
+        let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+            return Ok(None);
+        };
+        let target = base_dir.join(candidate);
+        let Ok(canon_target) = std::fs::canonicalize(&target) else {
+            return Ok(None);
+        };
+        if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+            return Ok(None);
         }
+        Ok(Some(std::fs::read_to_string(canon_target)?))
     }
 
     /// Returns aggregate catalog statistics and top skills.
@@ -726,13 +806,15 @@ fn build_filter_where(filter: &SkillFilter) -> (String, Vec<SqlValue>) {
     let mut vals: Vec<SqlValue> = Vec::new();
 
     if let Some(q) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let pattern = format!("%{}%", q.to_lowercase());
-        clauses.push(
-            "(LOWER(s.qualified_name) LIKE ? OR s.name_lower LIKE ? OR LOWER(s.description) LIKE ? OR LOWER(s.owner) LIKE ? OR LOWER(COALESCE(s.category, '')) LIKE ? OR EXISTS (SELECT 1 FROM skill_tags qt WHERE qt.qualified_name = s.qualified_name AND qt.tag LIKE ?))"
-                .to_string(),
-        );
-        for _ in 0..6 {
-            vals.push(SqlValue::Text(pattern.clone()));
+        for tok in q.split_whitespace() {
+            let pattern = format!("%{}%", tok.to_lowercase());
+            clauses.push(
+                "(LOWER(s.qualified_name) LIKE ? OR s.name_lower LIKE ? OR LOWER(s.description) LIKE ? OR LOWER(s.owner) LIKE ? OR LOWER(COALESCE(s.category, '')) LIKE ? OR EXISTS (SELECT 1 FROM skill_tags qt WHERE qt.qualified_name = s.qualified_name AND qt.tag LIKE ?))"
+                    .to_string(),
+            );
+            for _ in 0..6 {
+                vals.push(SqlValue::Text(pattern.clone()));
+            }
         }
     }
 
@@ -1009,5 +1091,109 @@ mod tests {
         assert_eq!(stats.available_skills, 3);
         assert_eq!(stats.unavailable_skills, 1);
         assert_eq!(stats.total_invocations, 1);
+    }
+
+    #[test]
+    fn tokenized_search_matches_non_contiguous_words_across_fields_and_facets() {
+        let cat = seed_catalog();
+
+        let hits = cat
+            .list_skills(&SkillListQuery {
+                filter: SkillFilter {
+                    q: Some("rust playbook".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.total, 1);
+        assert_eq!(hits.items[0].qualified_name, "alice/alpha");
+
+        let tag_owner = cat
+            .list_skills(&SkillListQuery {
+                filter: SkillFilter {
+                    q: Some("alice debug".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tag_owner.total, 1);
+        assert_eq!(tag_owner.items[0].qualified_name, "alice/alpha");
+
+        let facets = cat
+            .get_facets(&SkillFilter {
+                q: Some("alice debug".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(facets.total_matching, 1);
+
+        let none = cat
+            .list_skills(&SkillListQuery {
+                filter: SkillFilter {
+                    q: Some("rust nonexistent".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(none.total, 0);
+    }
+
+    #[test]
+    fn resolve_qualified_name_handles_exact_short_ambiguous_and_missing() {
+        let cat = seed_catalog();
+        assert_eq!(
+            cat.resolve_qualified_name("alice/alpha").unwrap(),
+            SkillResolution::Found("alice/alpha".into())
+        );
+        assert_eq!(
+            cat.resolve_qualified_name("ALICE/GAMMA").unwrap(),
+            SkillResolution::Found("alice/gamma".into())
+        );
+        assert_eq!(
+            cat.resolve_qualified_name("zeta").unwrap(),
+            SkillResolution::Found("alice/gamma".into())
+        );
+        assert_eq!(
+            cat.resolve_qualified_name("shared").unwrap(),
+            SkillResolution::Ambiguous(vec!["alice/alpha".into(), "bob/beta".into()])
+        );
+        assert_eq!(
+            cat.resolve_qualified_name("missing-skill").unwrap(),
+            SkillResolution::NotFound
+        );
+    }
+
+    #[test]
+    fn read_skill_file_rejects_traversal_and_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("demo");
+        let refs_dir = skill_dir.join("references");
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo\n---\n# Demo\n").unwrap();
+        std::fs::write(refs_dir.join("guide.md"), "safe content").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "top secret").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let entry = crate::parse_skill_dir(&skill_dir, "local", "local").unwrap();
+        let qname = entry.qualified_name.clone();
+        db.upsert_skill(&entry).unwrap();
+
+        let cat = SkillCatalog::new(db);
+        assert_eq!(
+            cat.read_skill_file(&qname, "references/guide.md")
+                .unwrap()
+                .as_deref(),
+            Some("safe content")
+        );
+        assert_eq!(cat.read_skill_file(&qname, "../outside.txt").unwrap(), None);
+        assert_eq!(
+            cat.read_skill_file(&qname, "C:\\Windows\\win.ini").unwrap(),
+            None
+        );
+        assert_eq!(cat.read_skill_file(&qname, "/etc/passwd").unwrap(), None);
+        assert_eq!(cat.read_skill_file(&qname, "").unwrap(), None);
     }
 }

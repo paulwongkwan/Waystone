@@ -2,11 +2,61 @@ use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Duration;
 use waystone_core::{Database, SkillIndexEntry};
 
 use crate::parser::parse_skill_dir;
+
+/// Live handle for dynamically watching/unwatching skill directories at runtime.
+pub struct SkillWatcherHandle {
+    dirs: Arc<RwLock<Vec<String>>>,
+    watcher: Mutex<RecommendedWatcher>,
+}
+
+impl SkillWatcherHandle {
+    pub fn watch_dir(&self, dir: &str) {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut list = self.dirs.write().unwrap();
+            if !list.iter().any(|d| d.eq_ignore_ascii_case(trimmed)) {
+                list.push(trimmed.to_string());
+            }
+        }
+        let p = Path::new(trimmed);
+        if p.exists() {
+            if let Ok(mut w) = self.watcher.lock() {
+                let _ = w.watch(p, RecursiveMode::Recursive);
+            }
+        }
+    }
+
+    pub fn unwatch_dir(&self, dir: &str) {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut list = self.dirs.write().unwrap();
+            list.retain(|d| !d.eq_ignore_ascii_case(trimmed));
+        }
+        if let Ok(mut w) = self.watcher.lock() {
+            let _ = w.unwatch(Path::new(trimmed));
+        }
+    }
+}
+
+/// Removes all indexed skills belonging to a watched directory and bumps catalog freshness.
+pub fn remove_watched_directory(db: &Database, dir: &str) -> Result<()> {
+    let root = PathBuf::from(dir.trim());
+    let source_key = format!("dir:{}", root.to_string_lossy().to_lowercase());
+    db.remove_skills_by_source_not_in(&source_key, &[])?;
+    db.bump_catalog_revision(None)?;
+    Ok(())
+}
 
 /// Synchronizes all configured local skill directories into SQLite.
 pub fn sync_skill_directories(db: &Database, dirs: &[String]) -> Result<usize> {
@@ -152,18 +202,31 @@ pub fn import_json_catalog(db: &Database, path: &Path) -> Result<usize> {
     Ok(count)
 }
 
-/// Starts a low-overhead filesystem watcher thread that re-syncs watched skill directories on changes.
-pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<RecommendedWatcher> {
+/// Starts a low-overhead filesystem watcher thread that re-syncs watched skill directories on changes
+/// and returns a live handle to add or remove watched directories without restarting.
+pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<Arc<SkillWatcherHandle>> {
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(tx).ok()?;
 
+    let dirs_state = Arc::new(RwLock::new(Vec::<String>::new()));
     for d in &dirs {
-        let p = Path::new(d);
+        let trimmed = d.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        {
+            let mut list = dirs_state.write().unwrap();
+            if !list.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                list.push(trimmed.to_string());
+            }
+        }
+        let p = Path::new(trimmed);
         if p.exists() {
             let _ = watcher.watch(p, RecursiveMode::Recursive);
         }
     }
 
+    let dirs_bg = Arc::clone(&dirs_state);
     std::thread::Builder::new()
         .name("waystone-skill-watcher".into())
         .spawn(move || {
@@ -172,7 +235,8 @@ pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<Recommende
                     Ok(Ok(_ev)) => {
                         // Debounce rapid bursts of file events.
                         while rx.recv_timeout(Duration::from_millis(350)).is_ok() {}
-                        if let Err(err) = sync_skill_directories(&db, &dirs) {
+                        let snapshot = dirs_bg.read().unwrap().clone();
+                        if let Err(err) = sync_skill_directories(&db, &snapshot) {
                             tracing::warn!("Skill resync error: {err}");
                         }
                     }
@@ -185,5 +249,8 @@ pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<Recommende
         })
         .ok()?;
 
-    Some(watcher)
+    Some(Arc::new(SkillWatcherHandle {
+        dirs: dirs_state,
+        watcher: Mutex::new(watcher),
+    }))
 }

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use waystone_core::{AppConfig, Database, SecretVault};
 use waystone_mcp::McpGateway;
-use waystone_skills::{start_skill_watcher, sync_skill_directories};
+use waystone_skills::{
+    start_skill_watcher, sync_skill_directories, update_all_linked_skills_with_token,
+};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -60,7 +62,7 @@ fn main() -> Result<()> {
     let db = Database::open_default()?;
     let vault = SecretVault::open_default()?;
     let _ = sync_skill_directories(&db, &config.watched_skill_dirs);
-    let _watcher = start_skill_watcher(db.clone(), config.watched_skill_dirs.clone());
+    let skill_watcher = start_skill_watcher(db.clone(), config.watched_skill_dirs.clone());
     let startup_links = config.linked_skill_urls.clone();
 
     let gateway = McpGateway::new(db, config, vault)?;
@@ -89,14 +91,17 @@ fn main() -> Result<()> {
         gw_srv.spawn_idle_reaper();
         if !startup_links.is_empty() {
             let db_bg = gw_srv.db().clone();
+            let gh_tok = gw_srv.github_token();
             tokio::spawn(async move {
-                let _ = waystone_skills::update_all_linked_skills(&db_bg, &startup_links).await;
+                let _ = update_all_linked_skills_with_token(&db_bg, &startup_links, gh_tok.as_deref())
+                    .await;
             });
         }
         waystone_server::serve_localhost(gw_srv, port).await
     })?;
 
     if mode == "daemon" {
+        let _keep_watcher_alive = skill_watcher;
         tracing::info!("Waystone daemon listening on http://127.0.0.1:{port}");
         rt.block_on(async {
             loop {
@@ -109,7 +114,14 @@ fn main() -> Result<()> {
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let show_rx = handles.show_events.subscribe();
     let oauth_rx = handles.oauth_events.subscribe();
-    gui::run_gui(gateway, rt.handle().clone(), show_rx, oauth_rx, start_minimized)
+    gui::run_gui(
+        gateway,
+        rt.handle().clone(),
+        show_rx,
+        oauth_rx,
+        skill_watcher,
+        start_minimized,
+    )
 }
 
 fn try_activate_existing_instance(port: u16) -> bool {

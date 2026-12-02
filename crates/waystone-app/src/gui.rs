@@ -7,11 +7,15 @@ use tokio::sync::broadcast;
 use waystone_agents::{
     connect_agent, detect_all_agents, disconnect_agent, sync_connected_agent_routers,
 };
-use waystone_core::{AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime};
+use waystone_core::{
+    waystone_data_dir, AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime,
+    SkillDetail,
+};
 use waystone_mcp::{detect_chrome_path, launch_in_chrome, McpGateway};
 use waystone_skills::{
-    add_or_sync_skill_link, import_json_catalog, sync_skill_directories,
-    update_all_linked_skills, update_single_skill, SkillFilter, SkillListQuery, SortBy,
+    add_or_sync_skill_link_with_token, import_json_catalog, remove_watched_directory,
+    sync_skill_directories, update_all_linked_skills_with_token, update_single_skill_with_token,
+    SkillFilter, SkillListQuery, SkillWatcherHandle, SortBy,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -25,6 +29,7 @@ pub fn run_gui(
     rt_handle: Handle,
     mut show_rx: broadcast::Receiver<()>,
     mut oauth_rx: broadcast::Receiver<String>,
+    skill_watcher: Option<Arc<SkillWatcherHandle>>,
     start_minimized: bool,
 ) -> anyhow::Result<()> {
     let ui = WaystoneWindow::new()?;
@@ -337,26 +342,19 @@ pub fn run_gui(
                 if w.get_selected_skill_qname().is_empty() {
                     if let Some(qname) = first_qname {
                         if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
-                            w.set_selected_skill_qname(detail.qualified_name.into());
-                            w.set_selected_skill_url(detail.source_url.unwrap_or_default().into());
-                            w.set_selected_skill_meta(
-                                format!(
-                                    "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
-                                    detail.owner,
-                                    detail.category.as_deref().unwrap_or("Uncategorized"),
-                                    detail.tags.join(", "),
-                                    detail.files.len(),
-                                    detail.usage_count,
-                                    detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
-                                    detail.freshness.catalog_revision
-                                )
-                                .into(),
-                            );
-                            w.set_selected_skill_content(detail.content.unwrap_or_default().into());
+                            apply_selected_skill_detail(&w, &detail);
                         }
                     }
                 }
             }
+
+            let watched: Vec<SharedString> = gw
+                .config_snapshot()
+                .watched_skill_dirs
+                .into_iter()
+                .map(SharedString::from)
+                .collect();
+            w.set_watched_skill_dirs(ModelRc::new(VecModel::from(watched)));
 
             if let Ok(facets) = gw.skills().get_facets(&filter) {
                 w.set_skill_total_matching(facets.total_matching as i32);
@@ -1265,22 +1263,7 @@ pub fn run_gui(
         ui.on_select_skill(move |qname| {
             let Some(w) = ui_weak.upgrade() else { return };
             if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
-                w.set_selected_skill_qname(detail.qualified_name.into());
-                w.set_selected_skill_url(detail.source_url.unwrap_or_default().into());
-                w.set_selected_skill_meta(
-                    format!(
-                        "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
-                        detail.owner,
-                        detail.category.as_deref().unwrap_or("Uncategorized"),
-                        detail.tags.join(", "),
-                        detail.files.len(),
-                        detail.usage_count,
-                        detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
-                        detail.freshness.catalog_revision
-                    )
-                    .into(),
-                );
-                w.set_selected_skill_content(detail.content.unwrap_or_default().into());
+                apply_selected_skill_detail(&w, &detail);
             }
         });
     }
@@ -1305,7 +1288,9 @@ pub fn run_gui(
             let rs_c = rs.clone();
             let rd_c = rd.clone();
             rt.spawn(async move {
-                let res = add_or_sync_skill_link(gw_bg.db(), &url).await;
+                let gh_tok = gw_bg.github_token();
+                let res =
+                    add_or_sync_skill_link_with_token(gw_bg.db(), &url, gh_tok.as_deref()).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = w_copy.upgrade() {
                         match res {
@@ -1358,7 +1343,9 @@ pub fn run_gui(
             let rs_c = rs.clone();
             let rd_c = rd.clone();
             rt.spawn(async move {
-                let res = update_single_skill(gw_bg.db(), &qname_str).await;
+                let gh_tok = gw_bg.github_token();
+                let res =
+                    update_single_skill_with_token(gw_bg.db(), &qname_str, gh_tok.as_deref()).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = w_copy.upgrade() {
                         match res {
@@ -1370,25 +1357,7 @@ pub fn run_gui(
                                 if let Ok(Some(detail)) =
                                     gw_bg.skills().get_skill(&qname_str, true, false)
                                 {
-                                    w.set_selected_skill_url(
-                                        detail.source_url.unwrap_or_default().into(),
-                                    );
-                                    w.set_selected_skill_meta(
-                                        format!(
-                                            "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
-                                            detail.owner,
-                                            detail.category.as_deref().unwrap_or("Uncategorized"),
-                                            detail.tags.join(", "),
-                                            detail.files.len(),
-                                            detail.usage_count,
-                                            detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
-                                            detail.freshness.catalog_revision
-                                        )
-                                        .into(),
-                                    );
-                                    w.set_selected_skill_content(
-                                        detail.content.unwrap_or_default().into(),
-                                    );
+                                    apply_selected_skill_detail(&w, &detail);
                                 }
                             }
                             Err(e) => {
@@ -1425,7 +1394,9 @@ pub fn run_gui(
             let rs_c = rs.clone();
             let rd_c = rd.clone();
             rt.spawn(async move {
-                let res = update_all_linked_skills(gw_bg.db(), &links).await;
+                let gh_tok = gw_bg.github_token();
+                let res =
+                    update_all_linked_skills_with_token(gw_bg.db(), &links, gh_tok.as_deref()).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = w_copy.upgrade() {
                         match res {
@@ -1456,6 +1427,93 @@ pub fn run_gui(
 
     {
         let gw = Arc::clone(&gateway);
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_delete_skill(move |qname| {
+            let q = qname.trim().to_string();
+            if q.is_empty() {
+                return;
+            }
+            let detail = match gw.skills().get_skill(&q, false, false) {
+                Ok(Some(d)) => d,
+                Ok(None) => return,
+                Err(e) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Failed deleting `{q}`: {e}").into());
+                    }
+                    return;
+                }
+            };
+            if !(detail.source.starts_with("link") || detail.source.starts_with("import:")) {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(
+                        format!(
+                            "Bundled or watched skill `{}` cannot be deleted directly.",
+                            detail.qualified_name
+                        )
+                        .into(),
+                    );
+                }
+                return;
+            }
+            if let Some(ref sp) = detail.skill_path {
+                let linked_root = waystone_data_dir().join("linked-skills");
+                if let (Ok(canon_root), Some(parent)) = (
+                    std::fs::canonicalize(&linked_root),
+                    std::path::Path::new(sp).parent(),
+                ) {
+                    if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                        if canon_parent.starts_with(&canon_root) && canon_parent != canon_root {
+                            let _ = std::fs::remove_dir_all(canon_parent);
+                        }
+                    }
+                }
+            }
+            match gw.db().delete_skill(&detail.qualified_name) {
+                Ok(_) => {
+                    let _ = gw.db().bump_catalog_revision(None);
+                    if let Some(ref src_url) = detail.source_url {
+                        let still_used = gw
+                            .db()
+                            .list_linked_skills()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item.source_url.eq_ignore_ascii_case(src_url))
+                            })
+                            .unwrap_or(false);
+                        if !still_used {
+                            let _ = gw.update_config(|c| {
+                                c.linked_skill_urls
+                                    .retain(|u| !u.eq_ignore_ascii_case(src_url));
+                            });
+                        }
+                    }
+                    if let Some(w) = ui_weak.upgrade() {
+                        clear_selected_skill_detail(&w);
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(
+                            format!("Deleted skill `{}`.", detail.qualified_name).into(),
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Failed deleting `{q}`: {e}").into());
+                    }
+                }
+            }
+            rs();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
         let ui_weak = ui.as_weak();
         ui.on_open_skill_link(move |url| {
             let cfg = gw.config_snapshot();
@@ -1470,6 +1528,7 @@ pub fn run_gui(
 
     {
         let gw = Arc::clone(&gateway);
+        let watcher_add = skill_watcher.clone();
         let rs = refresh_skills.clone();
         let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
@@ -1485,10 +1544,44 @@ pub fn run_gui(
                     }
                 })
                 .unwrap_or_else(|_| gw.config_snapshot());
+            if let Some(ref watcher) = watcher_add {
+                watcher.watch_dir(&trimmed);
+            }
             let count = sync_skill_directories(gw.db(), &cfg.watched_skill_dirs).unwrap_or(0);
             if let Some(w) = ui_weak.upgrade() {
+                w.set_add_skill_folder_input("".into());
                 w.set_banner_is_error(false);
-                w.set_status_banner(format!("Synced watched folders ({count} skills indexed)").into());
+                w.set_status_banner(
+                    format!("Watching `{trimmed}` ({count} folder skill(s) indexed).").into(),
+                );
+            }
+            rs();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let watcher_rem = skill_watcher.clone();
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_remove_skill_folder(move |dir_str| {
+            let trimmed = dir_str.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            let _ = gw.update_config(|c| {
+                c.watched_skill_dirs
+                    .retain(|d| !d.eq_ignore_ascii_case(&trimmed));
+            });
+            if let Some(ref watcher) = watcher_rem {
+                watcher.unwatch_dir(&trimmed);
+            }
+            let _ = remove_watched_directory(gw.db(), &trimmed);
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Stopped watching `{trimmed}`.").into());
             }
             rs();
             rd();
@@ -1759,4 +1852,40 @@ fn set_windows_autostart(enabled: bool) -> anyhow::Result<()> {
         let _ = RegCloseKey(hkey);
         op_res
     }
+}
+
+fn apply_selected_skill_detail(w: &WaystoneWindow, detail: &SkillDetail) {
+    let deletable = detail.source.starts_with("link") || detail.source.starts_with("import:");
+    let file_rows: Vec<SharedString> = detail
+        .files
+        .iter()
+        .map(|f| SharedString::from(f.rel_path.clone()))
+        .collect();
+    w.set_selected_skill_qname(detail.qualified_name.clone().into());
+    w.set_selected_skill_url(detail.source_url.clone().unwrap_or_default().into());
+    w.set_selected_skill_meta(
+        format!(
+            "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
+            detail.owner,
+            detail.category.as_deref().unwrap_or("Uncategorized"),
+            detail.tags.join(", "),
+            detail.files.len(),
+            detail.usage_count,
+            detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
+            detail.freshness.catalog_revision
+        )
+        .into(),
+    );
+    w.set_selected_skill_content(detail.content.clone().unwrap_or_default().into());
+    w.set_selected_skill_deletable(deletable);
+    w.set_selected_skill_files(ModelRc::new(VecModel::from(file_rows)));
+}
+
+fn clear_selected_skill_detail(w: &WaystoneWindow) {
+    w.set_selected_skill_qname("".into());
+    w.set_selected_skill_url("".into());
+    w.set_selected_skill_meta("".into());
+    w.set_selected_skill_content("".into());
+    w.set_selected_skill_deletable(false);
+    w.set_selected_skill_files(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
 }

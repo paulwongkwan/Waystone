@@ -10,7 +10,7 @@ use waystone_core::{
     rank_documents, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime,
     PluginUserConfig, SearchCandidate, SecretVault, ToolRecord,
 };
-use waystone_skills::{SkillCatalog, SkillFilter, SkillListQuery, SortBy};
+use waystone_skills::{SkillCatalog, SkillFilter, SkillListQuery, SkillResolution, SortBy};
 
 use crate::builtins::{builtin_tools, call_builtin};
 use crate::catalog::{default_plugins, sync_bundled_plugin_skills};
@@ -112,6 +112,10 @@ impl McpGateway {
 
     pub fn vault(&self) -> &SecretVault {
         &self.vault
+    }
+
+    pub fn github_token(&self) -> Option<String> {
+        self.vault.get("secret:github:GITHUB_PAT")
     }
 
     pub fn config_snapshot(&self) -> AppConfig {
@@ -1048,16 +1052,28 @@ impl McpGateway {
                     .and_then(|p| p.get("uri"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let qname = uri.strip_prefix("skill://").unwrap_or(uri);
-                match self.skills.get_skill(qname, true, true) {
-                    Ok(Some(detail)) => Ok(json!({
-                        "contents": [{
-                            "uri": format!("skill://{}", detail.qualified_name),
-                            "mimeType": "text/markdown",
-                            "text": detail.content.unwrap_or_default()
-                        }]
-                    })),
-                    Ok(None) => Err(anyhow::anyhow!("Skill resource not found: {qname}")),
+                let raw_qname = uri.strip_prefix("skill://").unwrap_or(uri);
+                match self.skills.resolve_qualified_name(raw_qname) {
+                    Ok(SkillResolution::Found(resolved)) => {
+                        match self.skills.get_skill(&resolved, true, true) {
+                            Ok(Some(detail)) => Ok(json!({
+                                "contents": [{
+                                    "uri": format!("skill://{}", detail.qualified_name),
+                                    "mimeType": "text/markdown",
+                                    "text": detail.content.unwrap_or_default()
+                                }]
+                            })),
+                            Ok(None) => Err(anyhow::anyhow!("Skill resource not found: {raw_qname}")),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Ok(SkillResolution::Ambiguous(cands)) => Err(anyhow::anyhow!(
+                        "Skill resource `{raw_qname}` is ambiguous: {}",
+                        cands.join(", ")
+                    )),
+                    Ok(SkillResolution::NotFound) => {
+                        Err(anyhow::anyhow!("Skill resource not found: {raw_qname}"))
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -1210,9 +1226,10 @@ impl McpGateway {
                 }
             }
             "get_skill" => {
-                let qname = args
+                let raw_qname = args
                     .get("qualified_name")
                     .or_else(|| args.get("qualifiedName"))
+                    .or_else(|| args.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let include_files = args
@@ -1221,38 +1238,91 @@ impl McpGateway {
                     .unwrap_or(false);
                 let ms = start.elapsed().as_millis() as i64;
 
-                match self.skills.get_skill(qname, true, true) {
-                    Ok(Some(detail)) => {
-                        let _ = self.db.log_audit(
-                            "get_skill",
-                            qname,
-                            detail.plugin_id.as_deref(),
-                            ms,
-                            true,
-                            "ok",
-                        );
-                        let mut val = serde_json::to_value(&detail).unwrap_or(Value::Null);
-                        if include_files && !detail.files.is_empty() {
-                            let mut file_contents = serde_json::Map::new();
-                            for f in &detail.files {
-                                if let Ok(Some(text)) =
-                                    self.skills.read_skill_file(qname, &f.rel_path)
-                                {
-                                    file_contents.insert(f.rel_path.clone(), json!(text));
+                match self.skills.resolve_qualified_name(raw_qname) {
+                    Ok(SkillResolution::Found(resolved_qname)) => {
+                        match self.skills.get_skill(&resolved_qname, true, true) {
+                            Ok(Some(detail)) => {
+                                let _ = self.db.log_audit(
+                                    "get_skill",
+                                    &resolved_qname,
+                                    detail.plugin_id.as_deref(),
+                                    ms,
+                                    true,
+                                    "ok",
+                                );
+                                let mut val = serde_json::to_value(&detail).unwrap_or(Value::Null);
+                                if include_files && !detail.files.is_empty() {
+                                    let mut file_contents = serde_json::Map::new();
+                                    for f in &detail.files {
+                                        if let Ok(Some(text)) =
+                                            self.skills.read_skill_file(&resolved_qname, &f.rel_path)
+                                        {
+                                            file_contents.insert(f.rel_path.clone(), json!(text));
+                                        }
+                                    }
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert(
+                                            "file_contents".into(),
+                                            Value::Object(file_contents),
+                                        );
+                                    }
                                 }
+                                McpCallToolResult::json_text(&val)
                             }
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("file_contents".into(), Value::Object(file_contents));
+                            Ok(None) => {
+                                let _ = self.db.log_audit(
+                                    "get_skill",
+                                    raw_qname,
+                                    None,
+                                    ms,
+                                    false,
+                                    "not found",
+                                );
+                                McpCallToolResult::error(format!("Skill `{raw_qname}` not found"))
+                            }
+                            Err(e) => {
+                                let _ = self.db.log_audit(
+                                    "get_skill",
+                                    raw_qname,
+                                    None,
+                                    ms,
+                                    false,
+                                    &e.to_string(),
+                                );
+                                McpCallToolResult::error(e.to_string())
                             }
                         }
-                        McpCallToolResult::json_text(&val)
                     }
-                    Ok(None) => {
-                        let _ = self.db.log_audit("get_skill", qname, None, ms, false, "not found");
-                        McpCallToolResult::error(format!("Skill `{qname}` not found"))
+                    Ok(SkillResolution::Ambiguous(candidates)) => {
+                        let msg = format!(
+                            "Skill `{raw_qname}` is ambiguous; specify one of: {}",
+                            candidates.join(", ")
+                        );
+                        let _ = self.db.log_audit("get_skill", raw_qname, None, ms, false, &msg);
+                        McpCallToolResult::error(msg)
+                    }
+                    Ok(SkillResolution::NotFound) => {
+                        let _ = self.db.log_audit(
+                            "get_skill",
+                            raw_qname,
+                            None,
+                            ms,
+                            false,
+                            "not found",
+                        );
+                        McpCallToolResult::error(format!(
+                            "Skill `{raw_qname}` not found. Call `search_skills` first."
+                        ))
                     }
                     Err(e) => {
-                        let _ = self.db.log_audit("get_skill", qname, None, ms, false, &e.to_string());
+                        let _ = self.db.log_audit(
+                            "get_skill",
+                            raw_qname,
+                            None,
+                            ms,
+                            false,
+                            &e.to_string(),
+                        );
                         McpCallToolResult::error(e.to_string())
                     }
                 }
@@ -1632,13 +1702,13 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "get_skill".into(),
             description: Some(
-                "Load the full `SKILL.md` playbook and metadata for a qualified skill name (e.g. `waystone/safe-workspace-exploration`)."
+                "Load the full `SKILL.md` playbook and metadata for a qualified skill name (e.g. `waystone/safe-workspace-exploration`) or unambiguous short name."
                     .into(),
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "qualified_name": { "type": "string", "description": "Exact qualified skill name (`owner/name`)" },
+                    "qualified_name": { "type": "string", "description": "Qualified skill name (`owner/name`) or unambiguous short skill name" },
                     "include_files": { "type": "boolean", "description": "Include contents of bundled scripts/references (default false)" }
                 },
                 "required": ["qualified_name"]
@@ -2027,7 +2097,7 @@ mod tests {
         assert!(!call_res.is_error);
         assert!(call_res.content[0].text.as_ref().unwrap().contains("UTC"));
 
-        // search_skills + get_skill increments usage
+        // search_skills + get_skill (both qualified and unambiguous short name) increments usage
         let skill_call = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
@@ -2045,7 +2115,25 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(text.contains("waystone/timezone-scheduling"));
-        assert_eq!(gw.skills().get_stats().unwrap().total_invocations, 1);
+
+        let short_skill_call = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(3)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "get_skill",
+                    "arguments": { "qualified_name": "timezone-scheduling" }
+                })),
+            })
+            .await
+            .unwrap();
+        let short_text = short_skill_call.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(short_text.contains("waystone/timezone-scheduling"));
+        assert_eq!(gw.skills().get_stats().unwrap().total_invocations, 2);
     }
 
     static DATA_DIR_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());

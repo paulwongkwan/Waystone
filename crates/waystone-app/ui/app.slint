@@ -726,6 +726,9 @@ export component WaystoneWindow inherits Window {
     in-out property <string> selected-skill-meta: "";
     in-out property <string> selected-skill-url: "";
     in-out property <string> selected-skill-content: "";
+    in-out property <bool> selected-skill-deletable: false;
+    in-out property <[string]> selected-skill-files: [];
+    in-out property <[string]> watched-skill-dirs: [];
     in-out property <string> add-skill-link-input: "";
     in-out property <string> add-skill-folder-input: "";
     in-out property <string> import-catalog-path-input: "";
@@ -767,8 +770,10 @@ export component WaystoneWindow inherits Window {
     callback add-skill-link(string);
     callback update-skill(string);
     callback update-all-skills();
+    callback delete-skill(string);
     callback open-skill-link(string);
     callback add-skill-folder(string);
+    callback remove-skill-folder(string);
     callback import-skill-catalog(string);
 
     callback save-settings(string, string, bool, bool, string);
@@ -1892,7 +1897,7 @@ export component WaystoneWindow inherits Window {
                                 padding: 13px;
                                 spacing: 8px;
                                 HorizontalLayout {
-                                    spacing: 8px;
+                                    spacing: 6px;
                                     Text {
                                         text: root.selected-skill-qname == "" ? "Select a skill to inspect" : root.selected-skill-qname;
                                         font-size: 15px;
@@ -1904,6 +1909,10 @@ export component WaystoneWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                     if root.selected-skill-qname != "" : Button {
+                                        text: "Copy ID";
+                                        clicked => { root.copy-text(root.selected-skill-qname); }
+                                    }
+                                    if root.selected-skill-qname != "" : Button {
                                         text: "Update Skill";
                                         primary: true;
                                         clicked => { root.update-skill(root.selected-skill-qname); }
@@ -1911,6 +1920,10 @@ export component WaystoneWindow inherits Window {
                                     if root.selected-skill-url != "" : Button {
                                         text: "Open Link";
                                         clicked => { root.open-skill-link(root.selected-skill-url); }
+                                    }
+                                    if root.selected-skill-deletable : Button {
+                                        text: "Delete";
+                                        clicked => { root.delete-skill(root.selected-skill-qname); }
                                     }
                                 }
                                 if root.selected-skill-url != "" : Text {
@@ -1924,6 +1937,29 @@ export component WaystoneWindow inherits Window {
                                     font-size: 11px;
                                     color: root.text-muted;
                                     wrap: word-wrap;
+                                }
+                                if root.selected-skill-files.length > 0 : ScrollView {
+                                    height: 28px;
+                                    content-height: self.visible-height;
+                                    content-width: files-row.preferred-width;
+                                    files-row := HorizontalLayout {
+                                        height: parent.visible-height;
+                                        alignment: start;
+                                        spacing: 6px;
+                                        Text {
+                                            text: "Bundled files:";
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: root.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                        for f in root.selected-skill-files : Badge {
+                                            text: f;
+                                            bg: root.neutral-bg;
+                                            fg: root.neutral-fg;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
                                 }
                                 TextEdit {
                                     text: root.selected-skill-content;
@@ -1941,27 +1977,52 @@ export component WaystoneWindow inherits Window {
                         border-width: 1px;
                         border-color: root.card-border;
                         background: root.card-bg;
-                        HorizontalLayout {
+                        VerticalLayout {
                             padding: 9px;
                             spacing: 8px;
-                            LineEdit {
-                                placeholder-text: "Add Skill Link (GitHub repo/tree/blob, raw SKILL.md, or JSON URL)";
-                                text <=> root.add-skill-link-input;
-                                horizontal-stretch: 2;
-                                min-width: 0px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    placeholder-text: "Add Skill Link (GitHub repo/tree/blob, raw SKILL.md, or JSON URL)";
+                                    text <=> root.add-skill-link-input;
+                                    horizontal-stretch: 2;
+                                    min-width: 0px;
+                                }
+                                Button {
+                                    text: "Add Link";
+                                    primary: true;
+                                    clicked => { root.add-skill-link(root.add-skill-link-input); }
+                                }
+                                LineEdit {
+                                    placeholder-text: "Watch local folder (C:\\...)";
+                                    text <=> root.add-skill-folder-input;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                }
+                                Button { text: "Watch Folder"; clicked => { root.add-skill-folder(root.add-skill-folder-input); } }
                             }
-                            Button {
-                                text: "Add Link";
-                                primary: true;
-                                clicked => { root.add-skill-link(root.add-skill-link-input); }
+                            if root.watched-skill-dirs.length > 0 : ScrollView {
+                                height: 28px;
+                                content-height: self.visible-height;
+                                content-width: watched-row.preferred-width;
+                                watched-row := HorizontalLayout {
+                                    height: parent.visible-height;
+                                    alignment: start;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "Watched folders (click to unwatch):";
+                                        font-size: 11px;
+                                        color: root.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    for wd in root.watched-skill-dirs : FilterChip {
+                                        label: wd + "  ✕";
+                                        selected: false;
+                                        is-dark: root.is-dark;
+                                        clicked => { root.remove-skill-folder(wd); }
+                                    }
+                                }
                             }
-                            LineEdit {
-                                placeholder-text: "Watch local folder (C:\\...)";
-                                text <=> root.add-skill-folder-input;
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                            }
-                            Button { text: "Watch Folder"; clicked => { root.add-skill-folder(root.add-skill-folder-input); } }
                         }
                     }
                 }

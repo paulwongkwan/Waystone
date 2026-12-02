@@ -134,13 +134,23 @@ fn build_http_client() -> Result<reqwest::Client> {
 
 /// Fetches and indexes a skill link (raw `SKILL.md`, GitHub `blob`/`tree`/repo, or JSON catalog).
 pub async fn add_or_sync_skill_link(db: &Database, raw_url: &str) -> Result<SkillSyncReport> {
+    add_or_sync_skill_link_with_token(db, raw_url, None).await
+}
+
+/// Token-aware variant of [`add_or_sync_skill_link`] supporting optional GitHub bearer auth.
+pub async fn add_or_sync_skill_link_with_token(
+    db: &Database,
+    raw_url: &str,
+    github_token: Option<&str>,
+) -> Result<SkillSyncReport> {
     let client = build_http_client()?;
     let target = normalize_github_url(raw_url)?;
     let mut synced = Vec::new();
 
     match target {
         SkillLinkTarget::RawMarkdown { raw_url, .. } => {
-            let qname = sync_markdown_url(&client, db, &raw_url, None, "link", true, None).await?;
+            let qname =
+                sync_markdown_url(&client, db, &raw_url, None, "link", true, None).await?;
             synced.push(qname);
         }
         SkillLinkTarget::GitHubTree {
@@ -150,7 +160,18 @@ pub async fn add_or_sync_skill_link(db: &Database, raw_url: &str) -> Result<Skil
             path,
             ..
         } => {
-            synced = sync_github_tree(&client, db, &owner, &repo, branch.as_deref(), &path).await?;
+            synced = sync_github_tree_with_bases(
+                &client,
+                db,
+                &owner,
+                &repo,
+                branch.as_deref(),
+                &path,
+                github_token,
+                "https://api.github.com",
+                "https://raw.githubusercontent.com",
+            )
+            .await?;
         }
         SkillLinkTarget::RemoteJsonCatalog { url } => {
             let resp = client.get(&url).send().await?;
@@ -181,8 +202,17 @@ pub async fn add_or_sync_skill_link(db: &Database, raw_url: &str) -> Result<Skil
             if ct.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
                 synced = import_json_str(db, &body, &url)?;
             } else {
-                let qname =
-                    save_and_upsert_markdown(db, &body, &url, etag, None, "link", true, None)?;
+                let qname = save_and_upsert_markdown_with_files(
+                    db,
+                    &body,
+                    &url,
+                    etag,
+                    None,
+                    "link",
+                    true,
+                    None,
+                    Vec::new(),
+                )?;
                 synced.push(qname);
             }
         }
@@ -200,6 +230,15 @@ pub async fn add_or_sync_skill_link(db: &Database, raw_url: &str) -> Result<Skil
 /// Updates a single skill from its `source_url` (using conditional `If-None-Match` ETag)
 /// or reloads it from its local `skill_path` if not URL-backed.
 pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<SkillUpdateResult> {
+    update_single_skill_with_token(db, qualified_name, None).await
+}
+
+/// Token-aware variant of [`update_single_skill`] forwarding optional GitHub bearer auth.
+pub async fn update_single_skill_with_token(
+    db: &Database,
+    qualified_name: &str,
+    github_token: Option<&str>,
+) -> Result<SkillUpdateResult> {
     let Some(info) = db.get_skill_link_info(qualified_name)? else {
         anyhow::bail!("Skill `{qualified_name}` not found");
     };
@@ -217,6 +256,11 @@ pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<
         };
 
         let mut req = client.get(&fetch_url);
+        if let Some(tok) = github_token.map(str::trim).filter(|s| !s.is_empty()) {
+            if is_github_url(&fetch_url) {
+                req = req.bearer_auth(tok);
+            }
+        }
         if let Some(ref tag) = etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, tag.as_str());
         }
@@ -244,7 +288,10 @@ pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
         let body = resp.text().await?;
-        let _ = save_and_upsert_markdown(
+        let existing_files = db
+            .with_conn(|c| Database::get_skill_files(c, qualified_name))
+            .unwrap_or_default();
+        let _ = save_and_upsert_markdown_with_existing_files(
             db,
             &body,
             &url,
@@ -253,6 +300,7 @@ pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<
             "link:updated",
             available,
             Some(qualified_name),
+            existing_files,
         )?;
         let freshness = db.bump_catalog_revision(None)?;
         return Ok(SkillUpdateResult {
@@ -268,7 +316,10 @@ pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<
         let path = PathBuf::from(&sp);
         if path.is_file() {
             let body = std::fs::read_to_string(&path)?;
-            let _ = save_and_upsert_markdown(
+            let existing_files = db
+                .with_conn(|c| Database::get_skill_files(c, qualified_name))
+                .unwrap_or_default();
+            let _ = save_and_upsert_markdown_with_existing_files(
                 db,
                 &body,
                 "",
@@ -277,6 +328,7 @@ pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<
                 "local:reloaded",
                 available,
                 Some(qualified_name),
+                existing_files,
             )?;
             let freshness = db.bump_catalog_revision(None)?;
             return Ok(SkillUpdateResult {
@@ -303,6 +355,15 @@ pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<
 pub async fn update_all_linked_skills(
     db: &Database,
     configured_links: &[String],
+) -> Result<BulkUpdateReport> {
+    update_all_linked_skills_with_token(db, configured_links, None).await
+}
+
+/// Token-aware variant of [`update_all_linked_skills`].
+pub async fn update_all_linked_skills_with_token(
+    db: &Database,
+    configured_links: &[String],
+    github_token: Option<&str>,
 ) -> Result<BulkUpdateReport> {
     let mut updated = 0usize;
     let mut unchanged = 0usize;
@@ -336,7 +397,7 @@ pub async fn update_all_linked_skills(
             continue;
         }
 
-        match add_or_sync_skill_link(db, link).await {
+        match add_or_sync_skill_link_with_token(db, link, github_token).await {
             Ok(report) => {
                 for qname in report.synced_skills {
                     if handled_qnames.insert(qname.clone()) {
@@ -368,7 +429,7 @@ pub async fn update_all_linked_skills(
         if handled_qnames.contains(&item.qualified_name) {
             continue;
         }
-        match update_single_skill(db, &item.qualified_name).await {
+        match update_single_skill_with_token(db, &item.qualified_name, github_token).await {
             Ok(res) => {
                 if res.status == "updated" {
                     updated += 1;
@@ -400,6 +461,13 @@ pub async fn update_all_linked_skills(
     })
 }
 
+fn is_github_url(raw_url: &str) -> bool {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.github.com") || h.eq_ignore_ascii_case("raw.githubusercontent.com") || h.eq_ignore_ascii_case("github.com")))
+        .unwrap_or(false)
+}
+
 async fn sync_markdown_url(
     client: &reqwest::Client,
     db: &Database,
@@ -420,11 +488,21 @@ async fn sync_markdown_url(
         .map(ToString::to_string);
     let body = resp.text().await?;
     let canonical = display_url.unwrap_or(fetch_url);
-    save_and_upsert_markdown(db, &body, canonical, etag, None, source, available, force_qname)
+    save_and_upsert_markdown_with_files(
+        db,
+        &body,
+        canonical,
+        etag,
+        None,
+        source,
+        available,
+        force_qname,
+        Vec::new(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn save_and_upsert_markdown(
+fn save_and_upsert_markdown_with_files(
     db: &Database,
     body: &str,
     source_url: &str,
@@ -433,6 +511,7 @@ fn save_and_upsert_markdown(
     source: &str,
     available: bool,
     force_qname: Option<&str>,
+    sibling_files: Vec<(String, Vec<u8>)>,
 ) -> Result<String> {
     let default_name = infer_name_from_url(source_url);
     let default_owner = infer_owner_from_url(source_url);
@@ -467,6 +546,93 @@ fn save_and_upsert_markdown(
     if std::fs::write(&skill_file, body).is_ok() {
         entry.skill_path = Some(skill_file.to_string_lossy().into_owned());
         entry.inline_content = None;
+
+        let mut file_entries = Vec::new();
+        for (rel_raw, bytes) in sibling_files {
+            let norm = rel_raw.replace('\\', "/");
+            let rel_path = std::path::Path::new(&norm);
+            if rel_path.is_absolute()
+                || rel_path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                continue;
+            }
+            let target = skill_dir.join(rel_path);
+            if let Some(parent) = target.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            if std::fs::write(&target, &bytes).is_ok() {
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                file_entries.push(SkillFileEntry {
+                    rel_path: norm,
+                    size_bytes: bytes.len() as u64,
+                    sha256: format!("{:x}", h.finalize()),
+                });
+            }
+        }
+        file_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        entry.files = file_entries;
+    }
+
+    let qname = entry.qualified_name.clone();
+    db.upsert_skill(&entry)?;
+    Ok(qname)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_and_upsert_markdown_with_existing_files(
+    db: &Database,
+    body: &str,
+    source_url: &str,
+    etag: Option<String>,
+    plugin_id: Option<String>,
+    source: &str,
+    available: bool,
+    force_qname: Option<&str>,
+    existing_files: Vec<SkillFileEntry>,
+) -> Result<String> {
+    let default_name = infer_name_from_url(source_url);
+    let default_owner = infer_owner_from_url(source_url);
+    let mut entry = parse_skill_markdown(
+        body,
+        &default_name,
+        &default_owner,
+        source,
+        None,
+        plugin_id,
+        available,
+        Some(body.to_string()),
+    )?;
+
+    if let Some(fq) = force_qname {
+        entry.qualified_name = fq.to_string();
+    }
+    if !source_url.trim().is_empty() {
+        entry.source_url = Some(source_url.to_string());
+    }
+    entry.etag = etag;
+    entry.files = existing_files;
+
+    let safe_owner = sanitize_segment(&entry.owner);
+    let safe_name = sanitize_segment(&entry.name);
+    let skill_dir = waystone_data_dir()
+        .join("linked-skills")
+        .join(safe_owner)
+        .join(safe_name);
+    let _ = std::fs::create_dir_all(&skill_dir);
+    let skill_file = skill_dir.join("SKILL.md");
+    if std::fs::write(&skill_file, body).is_ok() {
+        entry.skill_path = Some(skill_file.to_string_lossy().into_owned());
+        entry.inline_content = None;
     }
 
     let qname = entry.qualified_name.clone();
@@ -475,114 +641,196 @@ fn save_and_upsert_markdown(
 }
 
 #[derive(Debug, Deserialize)]
-struct GitHubContentItem {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    download_url: Option<String>,
-    url: String,
+struct GitRepoMeta {
+    default_branch: Option<String>,
 }
 
-async fn sync_github_tree(
+#[derive(Debug, Deserialize)]
+struct GitTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitTreeResponse {
+    tree: Vec<GitTreeEntry>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_github_tree_with_bases(
     client: &reqwest::Client,
     db: &Database,
     owner: &str,
     repo: &str,
     branch: Option<&str>,
     path: &str,
+    github_token: Option<&str>,
+    api_base: &str,
+    raw_base: &str,
 ) -> Result<Vec<String>> {
-    let mut api_url = format!("https://api.github.com/repos/{owner}/{repo}/contents");
-    if !path.is_empty() {
-        api_url.push('/');
-        api_url.push_str(path.trim_matches('/'));
-    }
-    if let Some(b) = branch {
-        api_url.push_str(&format!("?ref={b}"));
-    }
+    const MAX_SKILLS_PER_REPO: usize = 60;
+    const MAX_SIBLINGS_PER_SKILL: usize = 20;
+    const MAX_SIBLING_BYTES: u64 = 512 * 1024;
 
-    let resp = client
-        .get(&api_url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("GitHub API HTTP {} for {}", resp.status(), api_url);
+    let api_base = api_base.trim_end_matches('/');
+    let raw_base = raw_base.trim_end_matches('/');
+    let token = github_token.map(str::trim).filter(|s| !s.is_empty());
+
+    let resolved_branch = if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+        b.to_string()
+    } else {
+        let meta_url = format!("{api_base}/repos/{owner}/{repo}");
+        let mut req = client
+            .get(&meta_url)
+            .header("Accept", "application/vnd.github+json");
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        if resp.status().is_success() {
+            resp.json::<GitRepoMeta>()
+                .await
+                .ok()
+                .and_then(|m| m.default_branch)
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| "main".to_string())
+        } else {
+            "main".to_string()
+        }
+    };
+
+    let tree_url = format!(
+        "{api_base}/repos/{owner}/{repo}/git/trees/{resolved_branch}?recursive=1"
+    );
+    let mut tree_req = client
+        .get(&tree_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = token {
+        tree_req = tree_req.bearer_auth(tok);
     }
-    let items: Vec<GitHubContentItem> = resp.json().await?;
+    let tree_resp = tree_req.send().await?;
+    if !tree_resp.status().is_success() {
+        anyhow::bail!("GitHub Git Trees API HTTP {} for {}", tree_resp.status(), tree_url);
+    }
+    let tree_data: GitTreeResponse = tree_resp.json().await?;
+
+    let prefix = path.trim_matches('/');
+    let prefix_slash = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}/")
+    };
+
+    let skill_blobs: Vec<String> = tree_data
+        .tree
+        .iter()
+        .filter(|e| e.kind == "blob")
+        .filter(|e| prefix.is_empty() || e.path == prefix || e.path.starts_with(&prefix_slash))
+        .filter(|e| {
+            e.path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+        })
+        .take(MAX_SKILLS_PER_REPO)
+        .map(|e| e.path.clone())
+        .collect();
+
+    if skill_blobs.is_empty() {
+        anyhow::bail!("No SKILL.md files found at GitHub URL `{tree_url}`");
+    }
 
     let mut synced = Vec::new();
-    if let Some(skill_item) = items
-        .iter()
-        .find(|i| i.kind == "file" && i.name.eq_ignore_ascii_case("SKILL.md"))
-    {
-        if let Some(ref dl) = skill_item.download_url {
-            let qname = sync_markdown_url(client, db, dl, Some(dl), "link:github", true, None).await?;
-            synced.push(qname);
+    for skill_path_in_repo in skill_blobs {
+        let raw_skill_url =
+            format!("{raw_base}/{owner}/{repo}/{resolved_branch}/{skill_path_in_repo}");
+        let mut s_req = client.get(&raw_skill_url);
+        if let Some(tok) = token {
+            s_req = s_req.bearer_auth(tok);
         }
-        return Ok(synced);
-    }
-
-    // Check immediate subdirectories (and `skills/` folder) for SKILL.md
-    for item in items.iter().filter(|i| i.kind == "dir").take(40) {
-        let sub_resp = client
-            .get(&item.url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await;
-        let Ok(sr) = sub_resp else { continue };
-        if !sr.status().is_success() {
-            continue;
-        }
-        let Ok(sub_items) = sr.json::<Vec<GitHubContentItem>>().await else {
+        let Ok(resp) = s_req.send().await else {
             continue;
         };
-        if let Some(skill_item) = sub_items
-            .iter()
-            .find(|i| i.kind == "file" && i.name.eq_ignore_ascii_case("SKILL.md"))
-        {
-            if let Some(ref dl) = skill_item.download_url {
-                if let Ok(qname) =
-                    sync_markdown_url(client, db, dl, Some(dl), "link:github", true, None).await
-                {
-                    synced.push(qname);
-                }
-            }
+        if !resp.status().is_success() {
+            continue;
+        }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let Ok(body) = resp.text().await else {
+            continue;
+        };
+
+        let dir_prefix = skill_path_in_repo
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("");
+        let dir_slash = if dir_prefix.is_empty() {
+            String::new()
         } else {
-            // Also check one level deeper if directory was `skills/` or `default-plugins/`
-            for nested in sub_items.iter().filter(|i| i.kind == "dir").take(30) {
-                let Ok(nr) = client
-                    .get(&nested.url)
-                    .header("Accept", "application/vnd.github+json")
-                    .send()
-                    .await
-                else {
-                    continue;
-                };
-                if !nr.status().is_success() {
-                    continue;
-                }
-                let Ok(nested_items) = nr.json::<Vec<GitHubContentItem>>().await else {
-                    continue;
-                };
-                if let Some(skill_item) = nested_items
-                    .iter()
-                    .find(|i| i.kind == "file" && i.name.eq_ignore_ascii_case("SKILL.md"))
-                {
-                    if let Some(ref dl) = skill_item.download_url {
-                        if let Ok(qname) =
-                            sync_markdown_url(client, db, dl, Some(dl), "link:github", true, None)
-                                .await
-                        {
-                            synced.push(qname);
+            format!("{dir_prefix}/")
+        };
+
+        let mut sibling_files = Vec::new();
+        for blob in tree_data
+            .tree
+            .iter()
+            .filter(|e| e.kind == "blob" && e.size.unwrap_or(0) <= MAX_SIBLING_BYTES)
+        {
+            let rel = if dir_prefix.is_empty() {
+                blob.path.as_str()
+            } else if let Some(stripped) = blob.path.strip_prefix(&dir_slash) {
+                stripped
+            } else {
+                continue;
+            };
+            if !(rel.starts_with("references/")
+                || rel.starts_with("scripts/")
+                || rel.starts_with("assets/"))
+            {
+                continue;
+            }
+            if sibling_files.len() >= MAX_SIBLINGS_PER_SKILL {
+                break;
+            }
+            let raw_sib_url =
+                format!("{raw_base}/{owner}/{repo}/{resolved_branch}/{}", blob.path);
+            let mut f_req = client.get(&raw_sib_url);
+            if let Some(tok) = token {
+                f_req = f_req.bearer_auth(tok);
+            }
+            if let Ok(fr) = f_req.send().await {
+                if fr.status().is_success() {
+                    if let Ok(bytes) = fr.bytes().await {
+                        if bytes.len() as u64 <= MAX_SIBLING_BYTES {
+                            sibling_files.push((rel.to_string(), bytes.to_vec()));
                         }
                     }
                 }
             }
         }
+
+        if let Ok(qname) = save_and_upsert_markdown_with_files(
+            db,
+            &body,
+            &raw_skill_url,
+            etag,
+            None,
+            "link:github",
+            true,
+            None,
+            sibling_files,
+        ) {
+            synced.push(qname);
+        }
     }
 
     if synced.is_empty() {
-        anyhow::bail!("No SKILL.md files found at GitHub URL `{api_url}`");
+        anyhow::bail!("No readable SKILL.md files found at GitHub URL `{tree_url}`");
     }
     Ok(synced)
 }
@@ -718,9 +966,11 @@ mod tests {
     };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     };
     use tokio::net::TcpListener;
+
+    static DATA_DIR_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn normalizes_github_blob_and_tree_urls() {
@@ -748,7 +998,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn link_sync_and_conditional_etag_update_work() {
+        let _guard = DATA_DIR_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
 
@@ -808,5 +1060,104 @@ mod tests {
         assert_eq!(detail.version.as_deref(), Some("2.0"));
         assert_eq!(detail.source_url.as_deref(), Some(url.as_str()));
         assert!(detail.content.unwrap().contains("Body v2"));
+        std::env::remove_var("WAYSTONE_DATA_DIR");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn github_tree_api_syncs_skills_and_sibling_files_in_one_tree_call() {
+        let _guard = DATA_DIR_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let tree_hits = Arc::new(AtomicUsize::new(0));
+        let auth_seen = Arc::new(Mutex::new(None::<String>));
+        let th = Arc::clone(&tree_hits);
+        let au = Arc::clone(&auth_seen);
+
+        let app = Router::new()
+            .route(
+                "/api/repos/acme/skills",
+                get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/api/repos/acme/skills/git/trees/main",
+                get(move |headers: HeaderMap| {
+                    th.fetch_add(1, Ordering::Relaxed);
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    *au.lock().unwrap() = auth;
+                    async {
+                        axum::Json(serde_json::json!({
+                            "tree": [
+                                { "path": "skills/demo/SKILL.md", "type": "blob", "size": 120 },
+                                { "path": "skills/demo/references/cheatsheet.md", "type": "blob", "size": 40 },
+                                { "path": "skills/demo/scripts/check.ps1", "type": "blob", "size": 25 },
+                                { "path": "README.md", "type": "blob", "size": 50 }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/raw/acme/skills/main/skills/demo/SKILL.md",
+                get(|| async {
+                    "---\nname: demo\nqualifiedName: acme/demo\ndescription: Demo skill\n---\n# Demo\n"
+                }),
+            )
+            .route(
+                "/raw/acme/skills/main/skills/demo/references/cheatsheet.md",
+                get(|| async { "## Cheatsheet\nUse search_tools first.\n" }),
+            )
+            .route(
+                "/raw/acme/skills/main/skills/demo/scripts/check.ps1",
+                get(|| async { "Write-Output 'ok'\n" }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_http_client().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let synced = sync_github_tree_with_bases(
+            &client,
+            &db,
+            "acme",
+            "skills",
+            None,
+            "",
+            Some("ghp_test_secret"),
+            &format!("http://{addr}/api"),
+            &format!("http://{addr}/raw"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(synced, vec!["acme/demo"]);
+        assert_eq!(tree_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            auth_seen.lock().unwrap().as_deref(),
+            Some("Bearer ghp_test_secret")
+        );
+
+        let cat = crate::SkillCatalog::new(db);
+        let detail = cat.get_skill("acme/demo", true, false).unwrap().unwrap();
+        let rels: Vec<String> = detail.files.iter().map(|f| f.rel_path.clone()).collect();
+        assert_eq!(
+            rels,
+            vec!["references/cheatsheet.md", "scripts/check.ps1"]
+        );
+        assert_eq!(
+            cat.read_skill_file("acme/demo", "references/cheatsheet.md")
+                .unwrap()
+                .as_deref(),
+            Some("## Cheatsheet\nUse search_tools first.\n")
+        );
+        std::env::remove_var("WAYSTONE_DATA_DIR");
     }
 }
