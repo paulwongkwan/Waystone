@@ -787,7 +787,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .unwrap();
     assert_eq!(notif_batch.status(), reqwest::StatusCode::ACCEPTED);
 
-    // Exact 4 meta-tools exposed
+    // Exact 6 meta-tools exposed
     let (_, list_val) = agent.rpc("tools/list", json!({})).await;
     let tool_names: Vec<&str> = list_val["result"]["tools"]
         .as_array()
@@ -797,7 +797,14 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .collect();
     assert_eq!(
         tool_names,
-        vec!["search_tools", "call_tool", "search_skills", "get_skill"]
+        vec![
+            "search_tools",
+            "call_tool",
+            "mcp-add",
+            "mcp-remove",
+            "search_skills",
+            "get_skill"
+        ]
     );
 
     // =========================================================================
@@ -1036,6 +1043,74 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         )
         .await;
     assert_eq!(res_missing["error"]["code"], -32603);
+
+    // =========================================================================
+    // 5b. Dynamic MCP Session Management (`mcp-add` & `mcp-remove` + duplicate guard)
+    // =========================================================================
+    let attach_res = agent
+        .meta_call("mcp-add", json!({"name": "windows-diagnostics"}))
+        .await;
+    assert_eq!(attach_res["isError"], false);
+    assert!(attach_res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("attached"));
+
+    let custom_http_res = agent
+        .meta_call(
+            "mcp-add",
+            json!({
+                "name": "Dynamic Mock HTTP",
+                "url": format!("http://{mock_http_addr}/mcp"),
+                "auth_mode": "bearer",
+                "bearer_secret_key": "API_TOKEN",
+                "bearer_token": "test-http-secret"
+            }),
+        )
+        .await;
+    assert_eq!(custom_http_res["isError"], false);
+    assert!(custom_http_res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("added_and_attached"));
+
+    let dyn_call = agent
+        .call_tool("dynamic-mock-http__greet", json!({"name": "Waystone"}))
+        .await;
+    assert_eq!(dyn_call["isError"], false);
+    assert!(dyn_call["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("hello Waystone"));
+
+    let dup_builtin = agent
+        .meta_call(
+            "mcp-add",
+            json!({"name": "GitHub", "url": format!("http://{mock_http_addr}/mcp")}),
+        )
+        .await;
+    assert_eq!(dup_builtin["isError"], true);
+    assert!(dup_builtin["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("already exists"));
+
+    let detach_builtin = agent
+        .meta_call("mcp-remove", json!({"name": "windows-diagnostics"}))
+        .await;
+    assert_eq!(detach_builtin["isError"], false);
+
+    let remove_custom = agent
+        .meta_call(
+            "mcp-remove",
+            json!({"name": "Dynamic Mock HTTP", "delete_custom": true}),
+        )
+        .await;
+    assert_eq!(remove_custom["isError"], false);
+    assert!(remove_custom["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("deleted_custom"));
 
     // =========================================================================
     // 6. All Skill Gateway REST Endpoints & Link Update Edge Cases

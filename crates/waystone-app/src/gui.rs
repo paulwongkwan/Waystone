@@ -868,20 +868,20 @@ pub fn run_gui(
                 secret_required: false,
             };
 
-            let _ = gw.update_config(|cfg| {
-                cfg.custom_plugins.retain(|m| m.id != pid);
-                cfg.custom_plugins.push(manifest);
-                cfg.plugins.entry(pid.clone()).or_default().enabled = true;
-            });
-            let _ = rt.block_on(gw.refresh_plugin_tools(&pid));
-            if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
-                let _ = sync_connected_agent_routers(&gw.config_snapshot(), &gw.enabled_manifests());
-            }
-
-            if let Some(w) = ui_weak.upgrade() {
-                w.set_show_add_custom_plugin(false);
-                w.set_banner_is_error(false);
-                w.set_status_banner(format!("Added custom plugin `{pid}`").into());
+            match rt.block_on(gw.add_custom_plugin(manifest, true, vec![])) {
+                Ok(_) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_show_add_custom_plugin(false);
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(format!("Added custom plugin `{pid}`").into());
+                    }
+                }
+                Err(e) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Cannot add custom plugin `{pid}`: {e}").into());
+                    }
+                }
             }
             rp();
             rd();

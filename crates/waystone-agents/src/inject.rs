@@ -42,7 +42,8 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
          Waystone exposes a compact, zero-bloat discovery surface for all enabled MCP plugins and Skills:\n\n\
          1. **Discover Tools**: Call `search_tools` with keywords (or optional `plugin` ID filter) for the capability you need.\n\
          2. **Execute Tools**: Call `call_tool` with the returned `qualified_name` (`<plugin>__<tool>`) and JSON `arguments`.\n\
-         3. **Discover Playbooks (Skills)**: Call `search_skills` with keywords/tags, then `get_skill` with `qualified_name` to load the full `SKILL.md` procedure on demand.\n",
+         3. **Attach / Add / Remove MCPs**: Call `mcp-add` to attach another catalog plugin or add a custom MCP server (`command` or `url`), and `mcp-remove` to detach or remove one.\n\
+         4. **Discover Playbooks (Skills)**: Call `search_skills` with keywords/tags, then `get_skill` with `qualified_name` to load the full `SKILL.md` procedure on demand.\n",
     );
 
     if !enabled_plugins.is_empty() {
@@ -76,7 +77,7 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
 pub fn render_antigravity_rule_md(enabled_plugins: &[PluginManifest]) -> String {
     let mut out = String::from(
         "# Waystone MCP Gateway Routing Rule\n\n\
-         Waystone (`waystone` MCP server) aggregates multiple MCP servers behind 4 compact meta-tools (`search_tools`, `call_tool`, `search_skills`, `get_skill`) instead of exposing every server's schema upfront.\n\n",
+         Waystone (`waystone` MCP server) aggregates multiple MCP servers behind compact meta-tools (`search_tools`, `call_tool`, `mcp-add`, `mcp-remove`, `search_skills`, `get_skill`) instead of exposing every server's schema upfront.\n\n",
     );
 
     if enabled_plugins.is_empty() {
@@ -96,6 +97,7 @@ pub fn render_antigravity_rule_md(enabled_plugins: &[PluginManifest]) -> String 
             "\n## Required Behavior\n\n\
              - Whenever a request involves any of the enabled services or capabilities above, **immediately call `waystone`'s `search_tools`** (optionally passing `plugin: \"<id>\"`) and invoke the discovered tool via `call_tool`.\n\
              - **Do not** claim one of these integrations is unavailable or tell the user to install another plugin for it when it is already enabled inside Waystone.\n\
+             - To attach another Waystone server or add a new custom MCP server on the fly, call `mcp-add` (or `mcp-remove` to detach it).\n\
              - Call `search_skills` / `get_skill` on `waystone` whenever a domain playbook is helpful.\n",
         );
     }

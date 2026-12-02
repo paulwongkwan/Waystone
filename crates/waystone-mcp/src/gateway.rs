@@ -52,6 +52,7 @@ pub struct McpGateway {
     job: Option<WindowsJobObject>,
     stdio_pool: AsyncMutex<HashMap<String, RunningStdio>>,
     plugin_errors: RwLock<HashMap<String, String>>,
+    on_plugins_changed: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl McpGateway {
@@ -70,6 +71,7 @@ impl McpGateway {
             job,
             stdio_pool: AsyncMutex::new(HashMap::new()),
             plugin_errors: RwLock::new(HashMap::new()),
+            on_plugins_changed: RwLock::new(None),
         });
 
         gw.seed_builtin_tool_cache()?;
@@ -80,6 +82,20 @@ impl McpGateway {
         }
 
         Ok(gw)
+    }
+
+    pub fn set_on_plugins_changed<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self.on_plugins_changed.write().unwrap() = Some(Arc::new(cb));
+    }
+
+    fn notify_plugins_changed(&self) {
+        let cb = self.on_plugins_changed.read().unwrap().clone();
+        if let Some(f) = cb {
+            f();
+        }
     }
 
     pub fn db(&self) -> &Database {
@@ -143,18 +159,405 @@ impl McpGateway {
     pub fn build_mcp_instructions(&self) -> String {
         let enabled = self.enabled_manifests();
         if enabled.is_empty() {
-            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, search_skills, and get_skill.".into();
+            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, mcp-add, mcp-remove, search_skills, and get_skill.".into();
         }
         let mut out = String::from(
-            "Waystone aggregates enabled MCP servers behind compact discovery tools (`search_tools` -> `call_tool`) and playbooks (`search_skills` -> `get_skill`).\nCurrently enabled MCP servers:\n",
+            "Waystone aggregates enabled MCP servers behind compact discovery tools (`search_tools` -> `call_tool`), dynamic server control (`mcp-add` to attach catalog servers or add a new custom MCP server, `mcp-remove` to detach/remove), and playbooks (`search_skills` -> `get_skill`).\nCurrently enabled MCP servers:\n",
         );
         for m in &enabled {
             out.push_str(&format!("- {} ({}, {}): {}\n", m.name, m.id, m.category, m.description));
         }
         out.push_str(
-            "Always call `search_tools` (optionally filtered by `plugin` ID) before assuming any of these integrations is unavailable.",
+            "Always call `search_tools` (optionally filtered by `plugin` ID) before assuming any of these integrations is unavailable. To attach another catalog server or register a custom MCP server on the fly, call `mcp-add`.",
         );
         out
+    }
+
+    pub fn find_manifest_by_name_or_id(&self, query: &str) -> Option<PluginManifest> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let all = self.all_manifests();
+        if let Some(m) = all.iter().find(|m| m.id == q) {
+            return Some(m.clone());
+        }
+        if let Some(m) = all.iter().find(|m| m.id.eq_ignore_ascii_case(q)) {
+            return Some(m.clone());
+        }
+        if let Some(m) = all.iter().find(|m| m.name.eq_ignore_ascii_case(q)) {
+            return Some(m.clone());
+        }
+        let slug = slugify_plugin_id(q);
+        if !slug.is_empty() {
+            if let Some(m) = all.iter().find(|m| m.id.eq_ignore_ascii_case(&slug)) {
+                return Some(m.clone());
+            }
+        }
+        None
+    }
+
+    /// Registers a new custom MCP plugin, rejecting any duplicate `id` or `name` across
+    /// both default catalog plugins and existing custom plugins.
+    pub async fn add_custom_plugin(
+        &self,
+        manifest: PluginManifest,
+        attach: bool,
+        secrets: Vec<(String, String)>,
+    ) -> Result<Value> {
+        let id = manifest.id.trim().to_string();
+        let name = manifest.name.trim().to_string();
+        if id.is_empty() || name.is_empty() {
+            anyhow::bail!("Custom MCP plugin `id` and `name` cannot be empty");
+        }
+
+        match &manifest.runtime {
+            PluginRuntime::Stdio { command, .. } if command.trim().is_empty() => {
+                anyhow::bail!("Custom Stdio MCP server requires a non-empty `command`");
+            }
+            PluginRuntime::RemoteHttp { url, .. } => {
+                let u = url.trim();
+                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                    anyhow::bail!("Custom Remote HTTP MCP server URL must start with http:// or https://");
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(existing) = self.all_manifests().into_iter().find(|m| {
+            m.id.eq_ignore_ascii_case(&id)
+                || m.name.eq_ignore_ascii_case(&name)
+                || m.id.eq_ignore_ascii_case(&name)
+                || m.name.eq_ignore_ascii_case(&id)
+        }) {
+            anyhow::bail!(
+                "Plugin `{}` (id: `{}`) already exists in Waystone; refusing to add duplicate custom MCP. To attach the existing plugin, call `mcp-add` with only `name`, or remove a custom plugin first with `mcp-remove` (`delete_custom: true`).",
+                existing.name,
+                existing.id
+            );
+        }
+
+        for (vault_key, val) in secrets {
+            if !val.trim().is_empty() {
+                self.vault.set(vault_key, val.trim())?;
+            }
+        }
+
+        let mut normalized = manifest;
+        normalized.id = id.clone();
+        normalized.name = name.clone();
+        normalized.custom = true;
+
+        self.update_config(|cfg| {
+            cfg.custom_plugins.push(normalized);
+            cfg.plugins.entry(id.clone()).or_default().enabled = attach;
+        })?;
+
+        let mut warning: Option<String> = None;
+        let mut indexed_tools = 0usize;
+        if attach {
+            match self.refresh_plugin_tools(&id).await {
+                Ok(cnt) => {
+                    indexed_tools = cnt;
+                    self.plugin_errors.write().unwrap().remove(&id);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.plugin_errors.write().unwrap().insert(id.clone(), msg.clone());
+                    warning = Some(msg);
+                }
+            }
+        }
+
+        self.notify_plugins_changed();
+        Ok(json!({
+            "action": if attach { "added_and_attached" } else { "added" },
+            "plugin_id": id,
+            "name": name,
+            "custom": true,
+            "enabled": attach,
+            "indexed_tools": indexed_tools,
+            "warning": warning
+        }))
+    }
+
+    /// Dynamically attaches an existing catalog or custom plugin to the active gateway session.
+    pub async fn attach_existing_plugin(&self, name_or_id: &str) -> Result<Value> {
+        let Some(manifest) = self.find_manifest_by_name_or_id(name_or_id) else {
+            let available: Vec<String> = self.all_manifests().into_iter().map(|m| m.id).collect();
+            anyhow::bail!(
+                "Plugin `{}` not found in Waystone. Available plugins: {}. To add a new custom MCP server, pass `command` (Stdio) or `url` (Streamable HTTP) to `mcp-add`.",
+                name_or_id.trim(),
+                available.join(", ")
+            );
+        };
+
+        self.set_plugin_enabled(&manifest.id, true).await?;
+        let indexed_tools = self
+            .db
+            .count_tools_for_plugins(std::slice::from_ref(&manifest.id))
+            .unwrap_or(0);
+        let warning = self.plugin_errors.read().unwrap().get(&manifest.id).cloned();
+        self.notify_plugins_changed();
+
+        Ok(json!({
+            "action": "attached",
+            "plugin_id": manifest.id,
+            "name": manifest.name,
+            "custom": manifest.custom,
+            "enabled": true,
+            "indexed_tools": indexed_tools,
+            "warning": warning,
+            "setup_instructions": manifest.setup_instructions,
+            "setup_url": manifest.setup_url
+        }))
+    }
+
+    /// Detaches a plugin from the active session, and optionally deletes it if it is custom.
+    pub async fn detach_or_remove_plugin(
+        &self,
+        name_or_id: &str,
+        delete_custom: bool,
+    ) -> Result<Value> {
+        let Some(manifest) = self.find_manifest_by_name_or_id(name_or_id) else {
+            anyhow::bail!("Plugin `{}` not found in Waystone", name_or_id.trim());
+        };
+
+        self.set_plugin_enabled(&manifest.id, false).await?;
+
+        let (action, note) = if delete_custom && manifest.custom {
+            self.update_config(|cfg| {
+                cfg.custom_plugins.retain(|m| m.id != manifest.id);
+                cfg.plugins.remove(&manifest.id);
+            })?;
+            let _ = self.db.replace_plugin_tools(&manifest.id, &[]);
+            self.plugin_errors.write().unwrap().remove(&manifest.id);
+            let _ = self.vault.remove_oauth_token(&manifest.id);
+            let _ = self.vault.remove(&format!("pat:{}", manifest.id));
+            match &manifest.runtime {
+                PluginRuntime::RemoteHttp {
+                    auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                    ..
+                } => {
+                    let _ = self.vault.remove(&format!("secret:{}:{secret_key}", manifest.id));
+                }
+                PluginRuntime::Stdio { env_keys, .. } => {
+                    for k in env_keys {
+                        let _ = self.vault.remove(&format!("secret:{}:{k}", manifest.id));
+                    }
+                }
+                _ => {}
+            }
+            ("deleted_custom", None)
+        } else if delete_custom && !manifest.custom {
+            (
+                "detached",
+                Some("Built-in catalog plugins are detached (disabled) rather than permanently deleted."),
+            )
+        } else {
+            ("detached", None)
+        };
+
+        self.notify_plugins_changed();
+        Ok(json!({
+            "action": action,
+            "plugin_id": manifest.id,
+            "name": manifest.name,
+            "custom": manifest.custom,
+            "enabled": false,
+            "note": note
+        }))
+    }
+
+    async fn handle_mcp_add(&self, args: Value) -> Result<Value> {
+        let name = args
+            .get("name")
+            .or_else(|| args.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() {
+            anyhow::bail!("`name` is required for `mcp-add`");
+        }
+
+        let explicit_id = args
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let command = args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if command.is_some() && url.is_some() {
+            anyhow::bail!("Specify either `command` (Stdio) or `url` (Remote Streamable HTTP), not both");
+        }
+
+        // Attach mode: no command and no url -> attach existing plugin by name or ID.
+        if command.is_none() && url.is_none() {
+            return self.attach_existing_plugin(explicit_id.unwrap_or(name)).await;
+        }
+
+        // Custom server registration mode.
+        let id = explicit_id
+            .map(slugify_plugin_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slugify_plugin_id(name));
+        if id.is_empty() {
+            anyhow::bail!("Could not derive a valid plugin ID from `{name}`");
+        }
+
+        let description = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Custom MCP server added via mcp-add")
+            .to_string();
+        let category = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Custom")
+            .to_string();
+        let attach = args.get("attach").and_then(|v| v.as_bool()).unwrap_or(true);
+        let setup_instructions = args
+            .get("setup_instructions")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let setup_url = args
+            .get("setup_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut secrets: Vec<(String, String)> = Vec::new();
+        let mut secret_required = false;
+
+        let runtime = if let Some(cmd) = command {
+            let cmd_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut env_keys: Vec<String> = args
+                .get("env_keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if let Some(env_map) = args.get("env").and_then(|v| v.as_object()) {
+                for (k, v) in env_map {
+                    let k_trim = k.trim();
+                    if k_trim.is_empty() {
+                        continue;
+                    }
+                    if !env_keys.iter().any(|existing| existing == k_trim) {
+                        env_keys.push(k_trim.to_string());
+                    }
+                    if let Some(val_str) = v.as_str() {
+                        secrets.push((format!("secret:{id}:{k_trim}"), val_str.to_string()));
+                    }
+                }
+            }
+
+            PluginRuntime::Stdio {
+                command: cmd.to_string(),
+                args: cmd_args,
+                env_keys,
+            }
+        } else {
+            let endpoint = url.unwrap().to_string();
+            let auth_mode_str = args
+                .get("auth_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none")
+                .trim()
+                .to_ascii_lowercase();
+            let auth_mode = match auth_mode_str.as_str() {
+                "oauth" | "oauth2" => AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+                "bearer" => {
+                    let sk = args
+                        .get("bearer_secret_key")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("API_TOKEN")
+                        .to_string();
+                    secret_required = true;
+                    if let Some(tok) = args.get("bearer_token").and_then(|v| v.as_str()) {
+                        if !tok.trim().is_empty() {
+                            secrets.push((format!("secret:{id}:{sk}"), tok.trim().to_string()));
+                        }
+                    }
+                    AuthMode::BearerSecret {
+                        secret_key: sk.clone(),
+                        hint: format!("{sk} Bearer Token"),
+                    }
+                }
+                _ => AuthMode::None,
+            };
+            PluginRuntime::RemoteHttp {
+                url: endpoint,
+                auth_mode,
+            }
+        };
+
+        let manifest = PluginManifest {
+            id,
+            name: name.to_string(),
+            description,
+            category,
+            runtime,
+            default_enabled: attach,
+            custom: true,
+            bundled_skill_names: vec![],
+            setup_instructions,
+            setup_url,
+            secret_required,
+        };
+
+        self.add_custom_plugin(manifest, attach, secrets).await
+    }
+
+    async fn handle_mcp_remove(&self, args: Value) -> Result<Value> {
+        let name = args
+            .get("name")
+            .or_else(|| args.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() {
+            anyhow::bail!("`name` is required for `mcp-remove`");
+        }
+        let delete_custom = args
+            .get("delete_custom")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.detach_or_remove_plugin(name, delete_custom).await
     }
 
     pub fn seed_builtin_tool_cache(&self) -> Result<()> {
@@ -780,6 +1183,52 @@ impl McpGateway {
                     }
                 }
             }
+            "mcp-add" => {
+                let target = args
+                    .get("name")
+                    .or_else(|| args.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                match self.handle_mcp_add(args).await {
+                    Ok(val) => {
+                        let ms = start.elapsed().as_millis() as i64;
+                        let pid = val.get("plugin_id").and_then(|v| v.as_str());
+                        let _ = self.db.log_audit("mcp-add", &target, pid, ms, true, "ok");
+                        McpCallToolResult::json_text(&val)
+                    }
+                    Err(err) => {
+                        let ms = start.elapsed().as_millis() as i64;
+                        let _ = self
+                            .db
+                            .log_audit("mcp-add", &target, None, ms, false, &err.to_string());
+                        McpCallToolResult::error(err.to_string())
+                    }
+                }
+            }
+            "mcp-remove" => {
+                let target = args
+                    .get("name")
+                    .or_else(|| args.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                match self.handle_mcp_remove(args).await {
+                    Ok(val) => {
+                        let ms = start.elapsed().as_millis() as i64;
+                        let pid = val.get("plugin_id").and_then(|v| v.as_str());
+                        let _ = self.db.log_audit("mcp-remove", &target, pid, ms, true, "ok");
+                        McpCallToolResult::json_text(&val)
+                    }
+                    Err(err) => {
+                        let ms = start.elapsed().as_millis() as i64;
+                        let _ = self
+                            .db
+                            .log_audit("mcp-remove", &target, None, ms, false, &err.to_string());
+                        McpCallToolResult::error(err.to_string())
+                    }
+                }
+            }
             other => McpCallToolResult::error(format!(
                 "Unknown gateway tool `{other}`. Call `search_tools` to discover upstream MCP tools or `call_tool` to execute one."
             )),
@@ -1029,6 +1478,49 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
             }),
         },
         McpToolDef {
+            name: "mcp-add".into(),
+            description: Some(
+                "Dynamically attach an existing Waystone plugin to the active session (pass only `name`/`id`), or add and attach a new custom MCP server (pass `name` plus either `command`+`args` for Stdio or `url` for Streamable HTTP). Refuses adding a custom server if any plugin with the same name or ID already exists."
+                    .into(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Existing Waystone plugin ID/name to attach, or display name/ID for a new custom MCP server" },
+                    "id": { "type": "string", "description": "Optional explicit plugin ID slug when registering a new custom MCP server" },
+                    "description": { "type": "string", "description": "Optional description for a new custom MCP server" },
+                    "category": { "type": "string", "description": "Optional category (default `Custom`)" },
+                    "command": { "type": "string", "description": "Stdio executable for a new custom MCP server (mutually exclusive with `url`)" },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Optional command arguments for a new Stdio custom MCP server" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (stored encrypted in Windows DPAPI vault) for a new Stdio custom MCP server" },
+                    "env_keys": { "type": "array", "items": { "type": "string" }, "description": "Optional extra vault environment key names for a Stdio custom MCP server" },
+                    "url": { "type": "string", "description": "Streamable HTTP endpoint URL (`http://...` or `https://...`) for a new custom remote MCP server (mutually exclusive with `command`)" },
+                    "auth_mode": { "type": "string", "enum": ["none", "oauth2", "bearer"], "description": "Auth mode for a custom Remote HTTP MCP server (default `none`)" },
+                    "bearer_secret_key": { "type": "string", "description": "Secret key name when `auth_mode` is `bearer` (default `API_TOKEN`)" },
+                    "bearer_token": { "type": "string", "description": "Bearer token value when `auth_mode` is `bearer` (stored encrypted in Windows DPAPI vault)" },
+                    "setup_instructions": { "type": "string", "description": "Optional setup instructions shown in Waystone Configure drawer" },
+                    "setup_url": { "type": "string", "description": "Optional official docs/token URL" },
+                    "attach": { "type": "boolean", "description": "Attach/enable immediately after adding a custom server (default true)" }
+                },
+                "required": ["name"]
+            }),
+        },
+        McpToolDef {
+            name: "mcp-remove".into(),
+            description: Some(
+                "Dynamically detach a plugin from the agent's active Waystone session, and optionally delete a custom MCP server permanently (`delete_custom: true`)."
+                    .into(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Plugin ID or display name to detach/remove" },
+                    "delete_custom": { "type": "boolean", "description": "If true and the plugin is custom, remove it permanently from Waystone in addition to detaching (default false)" }
+                },
+                "required": ["name"]
+            }),
+        },
+        McpToolDef {
             name: "search_skills".into(),
             description: Some(
                 "Search available Agent Skills (`SKILL.md` playbooks) with optional tag (OR), category, owner, and sorting (`name` or `usage`)."
@@ -1063,6 +1555,24 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
             }),
         },
     ]
+}
+
+fn slugify_plugin_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1109,7 +1619,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 6);
         let search_desc = tools[0]["description"].as_str().unwrap();
         assert!(search_desc.contains("filesystem"));
         assert!(search_desc.contains("time"));
@@ -1148,5 +1658,172 @@ mod tests {
             .to_string();
         assert!(text.contains("waystone/timezone-scheduling"));
         assert_eq!(gw.skills().get_stats().unwrap().total_invocations, 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_add_and_remove_attach_detach_custom_and_reject_duplicates() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.plugins.entry("filesystem".into()).or_default().allowed_dirs =
+            vec![dir.path().to_string_lossy().into_owned()];
+        let gw = McpGateway::new(db, cfg, vault.clone()).unwrap();
+
+        // 1. Dynamically attach disabled built-in `windows-diagnostics` via mcp-add
+        let attach_resp = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(10)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-add",
+                    "arguments": { "name": "windows-diagnostics" }
+                })),
+            })
+            .await
+            .unwrap();
+        let attach_text = attach_resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(attach_text.contains("\"action\": \"attached\""));
+        let diag_hits = gw
+            .search_tools("system info", Some("windows-diagnostics"), 5, false)
+            .unwrap();
+        assert!(diag_hits["count"].as_u64().unwrap() >= 1);
+
+        // 2. Detach it via mcp-remove -> tools no longer searchable
+        let detach_resp = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(11)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-remove",
+                    "arguments": { "name": "windows-diagnostics" }
+                })),
+            })
+            .await
+            .unwrap();
+        let detach_text = detach_resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(detach_text.contains("\"action\": \"detached\""));
+        let diag_after = gw
+            .search_tools("system info", Some("windows-diagnostics"), 5, false)
+            .unwrap();
+        assert_eq!(diag_after["count"].as_u64().unwrap(), 0);
+
+        // 3. Reject adding a custom MCP colliding with an existing default plugin by ID or Name
+        let dup_default = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(12)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-add",
+                    "arguments": {
+                        "name": "GitHub",
+                        "command": "echo"
+                    }
+                })),
+            })
+            .await
+            .unwrap();
+        let dup_res = dup_default.result.unwrap();
+        assert_eq!(dup_res["isError"], true);
+        assert!(dup_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"));
+
+        // 4. Add a new custom Stdio MCP with env secret (stored in vault, not config)
+        let custom_add = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(13)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-add",
+                    "arguments": {
+                        "name": "My Custom Tool",
+                        "command": "nonexistent-custom-cmd-xyz",
+                        "args": ["--serve"],
+                        "env": { "CUSTOM_TOKEN": "super-secret-xyz" },
+                        "attach": false
+                    }
+                })),
+            })
+            .await
+            .unwrap();
+        let custom_res = custom_add.result.unwrap();
+        assert_eq!(custom_res["isError"], false);
+        assert_eq!(
+            vault.get("secret:my-custom-tool:CUSTOM_TOKEN").as_deref(),
+            Some("super-secret-xyz")
+        );
+        assert!(gw
+            .config_snapshot()
+            .custom_plugins
+            .iter()
+            .any(|m| m.id == "my-custom-tool"));
+
+        // 5. Reject duplicate custom plugin by display name
+        let dup_custom = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(14)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-add",
+                    "arguments": {
+                        "id": "another-id",
+                        "name": "my custom tool",
+                        "url": "https://example.com/mcp"
+                    }
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(dup_custom.result.unwrap()["isError"], true);
+
+        // 6. Remove custom plugin permanently via mcp-remove (delete_custom: true)
+        let del_resp = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(15)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-remove",
+                    "arguments": { "name": "My Custom Tool", "delete_custom": true }
+                })),
+            })
+            .await
+            .unwrap();
+        let del_text = del_resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(del_text.contains("deleted_custom"));
+        assert!(!gw
+            .config_snapshot()
+            .custom_plugins
+            .iter()
+            .any(|m| m.id == "my-custom-tool"));
     }
 }

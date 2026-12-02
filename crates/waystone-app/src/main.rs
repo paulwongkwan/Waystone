@@ -65,6 +65,13 @@ fn main() -> Result<()> {
 
     let gateway = McpGateway::new(db, config, vault)?;
     if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+        let gw_sync = Arc::clone(&gateway);
+        gateway.set_on_plugins_changed(move || {
+            let _ = waystone_agents::sync_connected_agent_routers(
+                &gw_sync.config_snapshot(),
+                &gw_sync.enabled_manifests(),
+            );
+        });
         let _ = waystone_agents::sync_connected_agent_routers(
             &gateway.config_snapshot(),
             &gateway.enabled_manifests(),
