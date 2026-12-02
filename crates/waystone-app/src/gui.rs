@@ -888,6 +888,59 @@ pub fn run_gui(
         });
     }
 
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_custom_plugin_json(move |raw_json, fallback_id, fallback_name| {
+            let fb_id = fallback_id.trim().to_string();
+            let fb_name = fallback_name.trim().to_string();
+            let opt_id = if fb_id.is_empty() { None } else { Some(fb_id.as_str()) };
+            let opt_name = if fb_name.is_empty() { None } else { Some(fb_name.as_str()) };
+
+            match rt.block_on(gw.add_custom_plugins_from_json(&raw_json, opt_id, opt_name, true)) {
+                Ok(val) => {
+                    let ids: Vec<String> = val
+                        .get("added")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.get("plugin_id").and_then(|p| p.as_str()).map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let skipped = val
+                        .get("skipped_errors")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_custom_plugin_json("".into());
+                        w.set_custom_plugin_id("".into());
+                        w.set_custom_plugin_name("".into());
+                        w.set_show_add_custom_plugin(false);
+                        w.set_banner_is_error(false);
+                        let mut msg = format!("Imported custom MCP(s): {}", ids.join(", "));
+                        if skipped > 0 {
+                            msg.push_str(&format!(" ({skipped} skipped)"));
+                        }
+                        w.set_status_banner(msg.into());
+                    }
+                }
+                Err(e) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("JSON import failed: {e}").into());
+                    }
+                }
+            }
+            rp();
+            rd();
+        });
+    }
+
     // Skill Catalog callbacks
     {
         let rs = refresh_skills.clone();

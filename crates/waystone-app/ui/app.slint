@@ -602,6 +602,7 @@ export component WaystoneWindow inherits Window {
     in-out property <string> custom-plugin-args: "";
     in-out property <string> custom-plugin-url: "";
     in-out property <bool> custom-plugin-oauth: false;
+    in-out property <string> custom-plugin-json: "";
 
     // Skills state
     in-out property <[SkillRow]> skills: [];
@@ -648,6 +649,7 @@ export component WaystoneWindow inherits Window {
     callback open-plugin-config(string);
     callback save-plugin-config(string, string, string);
     callback add-custom-plugin(string, string, string, string, string, string, bool);
+    callback add-custom-plugin-json(string, string, string);
 
     callback search-skills-changed();
     callback toggle-skill-tag(string);
@@ -733,7 +735,7 @@ export component WaystoneWindow inherits Window {
                     clicked => { root.active-tab = 0; }
                 }
                 NavItem {
-                    label: "My Servers";
+                    label: "My Catalog";
                     count-text: root.enabled-plugins-count + "";
                     active: root.active-tab == 1;
                     is-dark: root.is-dark;
@@ -977,9 +979,19 @@ export component WaystoneWindow inherits Window {
                             Text { text: "Register Custom Windows MCP Server"; font-weight: 700; color: root.text-primary; }
                             HorizontalLayout {
                                 spacing: 8px;
-                                LineEdit { placeholder-text: "Server ID (e.g. my-mcp)"; text <=> root.custom-plugin-id; horizontal-stretch: 1; min-width: 0px; }
-                                LineEdit { placeholder-text: "Display Name"; text <=> root.custom-plugin-name; horizontal-stretch: 1; min-width: 0px; }
-                                ComboBox { width: 140px; model: ["Stdio", "Remote HTTP"]; current-value <=> root.custom-plugin-mode; }
+                                LineEdit {
+                                    placeholder-text: root.custom-plugin-mode == "Paste JSON" ? "Optional Server ID (if unnamed in JSON)" : "Server ID (e.g. my-mcp)";
+                                    text <=> root.custom-plugin-id;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                }
+                                LineEdit {
+                                    placeholder-text: root.custom-plugin-mode == "Paste JSON" ? "Optional Display Name" : "Display Name";
+                                    text <=> root.custom-plugin-name;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                }
+                                ComboBox { width: 150px; model: ["Stdio", "Remote HTTP", "Paste JSON"]; current-value <=> root.custom-plugin-mode; }
                             }
                             if root.custom-plugin-mode == "Stdio" : HorizontalLayout {
                                 spacing: 8px;
@@ -991,22 +1003,43 @@ export component WaystoneWindow inherits Window {
                                 LineEdit { placeholder-text: "MCP Endpoint URL (https://...)"; text <=> root.custom-plugin-url; horizontal-stretch: 1; min-width: 0px; }
                                 CheckBox { text: "Requires OAuth 2.1 (Chrome)"; checked <=> root.custom-plugin-oauth; }
                             }
+                            if root.custom-plugin-mode == "Paste JSON" : VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via Windows DPAPI.";
+                                    font-size: 11px;
+                                    color: root.text-muted;
+                                    wrap: word-wrap;
+                                }
+                                TextEdit {
+                                    height: 140px;
+                                    text <=> root.custom-plugin-json;
+                                }
+                            }
                             HorizontalLayout {
                                 spacing: 8px;
                                 alignment: start;
                                 Button {
-                                    text: "Save Server";
+                                    text: root.custom-plugin-mode == "Paste JSON" ? "Import JSON" : "Save Server";
                                     primary: true;
                                     clicked => {
-                                        root.add-custom-plugin(
-                                            root.custom-plugin-id,
-                                            root.custom-plugin-name,
-                                            root.custom-plugin-mode,
-                                            root.custom-plugin-command,
-                                            root.custom-plugin-args,
-                                            root.custom-plugin-url,
-                                            root.custom-plugin-oauth
-                                        );
+                                        if root.custom-plugin-mode == "Paste JSON" {
+                                            root.add-custom-plugin-json(
+                                                root.custom-plugin-json,
+                                                root.custom-plugin-id,
+                                                root.custom-plugin-name
+                                            );
+                                        } else {
+                                            root.add-custom-plugin(
+                                                root.custom-plugin-id,
+                                                root.custom-plugin-name,
+                                                root.custom-plugin-mode,
+                                                root.custom-plugin-command,
+                                                root.custom-plugin-args,
+                                                root.custom-plugin-url,
+                                                root.custom-plugin-oauth
+                                            );
+                                        }
                                     }
                                 }
                                 Button { text: "Cancel"; clicked => { root.show-add-custom-plugin = false; } }
@@ -1155,7 +1188,7 @@ export component WaystoneWindow inherits Window {
                                             fg: root.ok-fg;
                                             y: (parent.height - self.height) / 2;
                                         }
-                                        Button {
+                                        if p.has-secret-key || p.is-filesystem || p.has-setup-instructions : Button {
                                             text: p.secret-required && !p.secret-configured ? "Configure Token" : (p.has-setup-instructions ? "Setup / Configure" : "Configure");
                                             primary: p.secret-required && !p.secret-configured;
                                             clicked => { root.open-plugin-config(p.id); }
@@ -1175,7 +1208,7 @@ export component WaystoneWindow inherits Window {
                 }
 
                 // =============================================================
-                // TAB 1: MY SERVERS (Enabled & Active Stack)
+                // TAB 1: MY CATALOG (Enabled & Active Stack)
                 // =============================================================
                 if root.active-tab == 1 : VerticalLayout {
                     vertical-stretch: 1;
@@ -1188,7 +1221,7 @@ export component WaystoneWindow inherits Window {
                             horizontal-stretch: 1;
                             spacing: 2px;
                             Text {
-                                text: "My Servers";
+                                text: "My Catalog";
                                 font-size: 20px;
                                 font-weight: 700;
                                 color: root.text-primary;
@@ -1375,7 +1408,7 @@ export component WaystoneWindow inherits Window {
                                             clicked => { root.sign-out-plugin-oauth(p.id); }
                                         }
                                         Button { text: "Refresh Tools"; clicked => { root.refresh-plugin-tools(p.id); } }
-                                        Button {
+                                        if p.has-secret-key || p.is-filesystem || p.has-setup-instructions : Button {
                                             text: p.secret-required && !p.secret-configured ? "Configure Token" : (p.has-setup-instructions ? "Setup / Configure" : "Configure");
                                             primary: p.secret-required && !p.secret-configured;
                                             clicked => { root.open-plugin-config(p.id); }

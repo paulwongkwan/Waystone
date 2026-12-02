@@ -369,22 +369,69 @@ impl McpGateway {
         }))
     }
 
-    async fn handle_mcp_add(&self, args: Value) -> Result<Value> {
-        let name = args
-            .get("name")
-            .or_else(|| args.get("id"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        if name.is_empty() {
-            anyhow::bail!("`name` is required for `mcp-add`");
+    /// Parses and imports one or more custom MCP servers from pasted JSON (supports
+    /// `{"mcpServers": {...}}`, `{"servers": {...}}`, `{"context_servers": {...}}`,
+    /// named maps, or single server objects with `command` or `url`/`serverUrl`/`httpUrl`).
+    pub async fn add_custom_plugins_from_json(
+        &self,
+        raw_json: &str,
+        fallback_id: Option<&str>,
+        fallback_name: Option<&str>,
+        attach: bool,
+    ) -> Result<Value> {
+        let entries = parse_custom_mcp_json(raw_json, fallback_id, fallback_name)?;
+        let mut added = Vec::new();
+        let mut errors = Vec::new();
+
+        for (manifest, secrets) in entries {
+            let pid = manifest.id.clone();
+            match self.add_custom_plugin(manifest, attach, secrets).await {
+                Ok(val) => added.push(val),
+                Err(err) => errors.push(format!("{pid}: {err}")),
+            }
         }
 
+        if added.is_empty() {
+            anyhow::bail!("{}", errors.join("; "));
+        }
+
+        Ok(json!({
+            "added": added,
+            "skipped_errors": errors
+        }))
+    }
+
+    async fn handle_mcp_add(&self, args: Value) -> Result<Value> {
         let explicit_id = args
             .get("id")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let fallback_name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let attach = args.get("attach").and_then(|v| v.as_bool()).unwrap_or(true);
+
+        if let Some(raw_val) = args.get("json") {
+            let raw_str = match raw_val {
+                Value::String(s) => s.trim().to_string(),
+                other if !other.is_null() => serde_json::to_string(other)?,
+                _ => String::new(),
+            };
+            if !raw_str.is_empty() {
+                return self
+                    .add_custom_plugins_from_json(&raw_str, explicit_id, fallback_name, attach)
+                    .await;
+            }
+        }
+
+        let name = fallback_name.or(explicit_id).unwrap_or("");
+        if name.is_empty() {
+            anyhow::bail!("`name` (or `json`) is required for `mcp-add`");
+        }
+
         let command = args
             .get("command")
             .and_then(|v| v.as_str())
@@ -428,7 +475,6 @@ impl McpGateway {
             .filter(|s| !s.is_empty())
             .unwrap_or("Custom")
             .to_string();
-        let attach = args.get("attach").and_then(|v| v.as_bool()).unwrap_or(true);
         let setup_instructions = args
             .get("setup_instructions")
             .and_then(|v| v.as_str())
@@ -1480,14 +1526,15 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "mcp-add".into(),
             description: Some(
-                "Dynamically attach an existing Waystone plugin to the active session (pass only `name`/`id`), or add and attach a new custom MCP server (pass `name` plus either `command`+`args` for Stdio or `url` for Streamable HTTP). Refuses adding a custom server if any plugin with the same name or ID already exists."
+                "Dynamically attach an existing Waystone plugin to the active session (pass only `name`/`id`), add a custom MCP server (`name` + `command`/`url`), or import directly from pasted MCP `json` (`{\"mcpServers\": {...}}` or `{\"url\": ...}`). Refuses adding a custom server if any plugin with the same name or ID already exists."
                     .into(),
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Existing Waystone plugin ID/name to attach, or display name/ID for a new custom MCP server" },
+                    "name": { "type": "string", "description": "Existing Waystone plugin ID/name to attach, or display name/ID for a new custom MCP server (optional when providing `json` with named entries)" },
                     "id": { "type": "string", "description": "Optional explicit plugin ID slug when registering a new custom MCP server" },
+                    "json": { "description": "Raw MCP JSON string or object (`{\"mcpServers\": {...}}`, `{\"servers\": {...}}`, or single server `{command/url}`) to import directly" },
                     "description": { "type": "string", "description": "Optional description for a new custom MCP server" },
                     "category": { "type": "string", "description": "Optional category (default `Custom`)" },
                     "command": { "type": "string", "description": "Stdio executable for a new custom MCP server (mutually exclusive with `url`)" },
@@ -1501,8 +1548,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                     "setup_instructions": { "type": "string", "description": "Optional setup instructions shown in Waystone Configure drawer" },
                     "setup_url": { "type": "string", "description": "Optional official docs/token URL" },
                     "attach": { "type": "boolean", "description": "Attach/enable immediately after adding a custom server (default true)" }
-                },
-                "required": ["name"]
+                }
             }),
         },
         McpToolDef {
@@ -1573,6 +1619,289 @@ fn slugify_plugin_id(raw: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// Parsed custom plugin manifest paired with `(vault_key, secret_value)` entries.
+pub type ParsedCustomPlugin = (PluginManifest, Vec<(String, String)>);
+
+/// Parses pasted MCP JSON configurations into Waystone `PluginManifest` + DPAPI secret pairs.
+pub fn parse_custom_mcp_json(
+    raw_json: &str,
+    fallback_id: Option<&str>,
+    fallback_name: Option<&str>,
+) -> Result<Vec<ParsedCustomPlugin>> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("JSON input cannot be empty");
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).with_context(|| "Invalid MCP JSON syntax")?;
+    let root = val
+        .as_object()
+        .context("MCP JSON root must be a JSON object (e.g. {\"mcpServers\": {...}} or {\"command\": ...})")?;
+
+    for wrapper_key in ["mcpServers", "servers", "context_servers"] {
+        if let Some(wrapper_val) = root.get(wrapper_key) {
+            let map = wrapper_val
+                .as_object()
+                .with_context(|| format!("`{wrapper_key}` must be a JSON object mapping server IDs to definitions"))?;
+            if map.is_empty() {
+                anyhow::bail!("`{wrapper_key}` does not contain any server entries");
+            }
+            let mut out = Vec::with_capacity(map.len());
+            for (k, entry_val) in map {
+                let entry_obj = entry_val
+                    .as_object()
+                    .with_context(|| format!("Server entry `{k}` must be a JSON object"))?;
+                out.push(parse_single_json_server(Some(k), entry_obj)?);
+            }
+            return Ok(out);
+        }
+    }
+
+    let is_single_server = root.contains_key("command")
+        || root.contains_key("url")
+        || root.contains_key("serverUrl")
+        || root.contains_key("httpUrl");
+
+    if is_single_server {
+        let fb = fallback_id
+            .or(fallback_name)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut parsed = parse_single_json_server(fb, root)?;
+        if parsed.0.name == parsed.0.id {
+            if let Some(n) = fallback_name.map(str::trim).filter(|s| !s.is_empty()) {
+                parsed.0.name = n.to_string();
+            }
+        }
+        return Ok(vec![parsed]);
+    }
+
+    if !root.is_empty() && root.values().all(|v| v.is_object()) {
+        let mut out = Vec::with_capacity(root.len());
+        for (k, entry_val) in root {
+            let entry_obj = entry_val.as_object().unwrap();
+            out.push(parse_single_json_server(Some(k), entry_obj)?);
+        }
+        return Ok(out);
+    }
+
+    Err(anyhow::Error::msg(
+        "Unrecognized MCP JSON structure. Provide {\"mcpServers\": {\"my-mcp\": {...}}}, {\"url\": \"https://...\"}, or {\"command\": \"npx\", \"args\": [...]}.",
+    ))
+}
+
+fn parse_single_json_server(
+    key_hint: Option<&str>,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<ParsedCustomPlugin> {
+    let raw_id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(key_hint)
+        .or_else(|| {
+            obj.get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .context("Missing server ID/name: wrap as {\"mcpServers\": {\"my-mcp\": {...}}} or provide Server ID")?;
+    let id = slugify_plugin_id(raw_id);
+    if id.is_empty() {
+        anyhow::bail!("Could not derive a valid server ID from `{raw_id}`");
+    }
+
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_id)
+        .to_string();
+    let description = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Custom MCP server imported from JSON")
+        .to_string();
+    let category = obj
+        .get("category")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Custom")
+        .to_string();
+
+    let mut secrets: Vec<(String, String)> = Vec::new();
+    let mut secret_required = false;
+
+    let has_url = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .or_else(|| obj.get("httpUrl"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let runtime = if let Some(cmd_val) = obj.get("command") {
+        let (command, mut cmd_args) = if let Some(cmd_str) = cmd_val.as_str() {
+            (cmd_str.trim().to_string(), Vec::new())
+        } else if let Some(cmd_obj) = cmd_val.as_object() {
+            let path = cmd_obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let args: Vec<String> = cmd_obj
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (path, args)
+        } else {
+            anyhow::bail!("`command` for `{id}` must be a string or {{\"path\", \"args\"}}");
+        };
+
+        if command.is_empty() {
+            anyhow::bail!("`command` for `{id}` cannot be empty");
+        }
+        if let Some(args_arr) = obj.get("args").and_then(|v| v.as_array()) {
+            cmd_args = args_arr
+                .iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect();
+        }
+
+        let mut env_keys = Vec::new();
+        if let Some(env_map) = obj.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_map {
+                let k_trim = k.trim();
+                if k_trim.is_empty() {
+                    continue;
+                }
+                env_keys.push(k_trim.to_string());
+                if let Some(val_str) = v.as_str() {
+                    if !val_str.is_empty() {
+                        secrets.push((format!("secret:{id}:{k_trim}"), val_str.to_string()));
+                    }
+                }
+            }
+        }
+
+        PluginRuntime::Stdio {
+            command,
+            args: cmd_args,
+            env_keys,
+        }
+    } else if let Some(url) = has_url {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            anyhow::bail!("URL for `{id}` must start with http:// or https://");
+        }
+
+        let auth_header_token = obj
+            .get("headers")
+            .and_then(|v| v.as_object())
+            .and_then(|hdrs| {
+                hdrs.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .and_then(|(_, v)| v.as_str())
+            })
+            .and_then(|raw| {
+                let t = raw.trim();
+                if t.len() >= 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+                    Some(t[7..].trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty());
+
+        let oauth_flag = obj.get("oauth").and_then(|v| v.as_bool()).unwrap_or(false)
+            || obj
+                .get("auth_mode")
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    let l = s.trim().to_ascii_lowercase();
+                    l == "oauth" || l == "oauth2"
+                })
+                .unwrap_or(false);
+
+        let explicit_bearer = obj
+            .get("bearer_token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(auth_header_token);
+
+        let auth_mode = if let Some(tok) = explicit_bearer {
+            let sk = obj
+                .get("bearer_secret_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("API_TOKEN")
+                .to_string();
+            secret_required = true;
+            secrets.push((format!("secret:{id}:{sk}"), tok));
+            AuthMode::BearerSecret {
+                secret_key: sk.clone(),
+                hint: format!("{sk} Bearer Token"),
+            }
+        } else if oauth_flag {
+            AuthMode::OAuth2 {
+                scopes: vec![],
+                client_id: None,
+                authorization_endpoint: None,
+                token_endpoint: None,
+            }
+        } else {
+            AuthMode::None
+        };
+
+        PluginRuntime::RemoteHttp {
+            url: url.to_string(),
+            auth_mode,
+        }
+    } else {
+        anyhow::bail!("Server `{id}` must specify either `command` (Stdio) or `url`/`serverUrl`/`httpUrl` (Remote HTTP)");
+    };
+
+    let setup_instructions = obj
+        .get("setup_instructions")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let setup_url = obj
+        .get("setup_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok((
+        PluginManifest {
+            id,
+            name,
+            description,
+            category,
+            runtime,
+            default_enabled: true,
+            custom: true,
+            bundled_skill_names: vec![],
+            setup_instructions,
+            setup_url,
+            secret_required,
+        },
+        secrets,
+    ))
 }
 
 #[cfg(test)]
@@ -1825,5 +2154,92 @@ mod tests {
             .custom_plugins
             .iter()
             .any(|m| m.id == "my-custom-tool"));
+    }
+
+    #[tokio::test]
+    async fn parse_and_import_custom_mcp_from_json_formats() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault.clone()).unwrap();
+
+        // 1. Wrapped mcpServers JSON with both Stdio (env -> vault) & Remote HTTP (Bearer header -> vault)
+        let wrapped = r#"{
+            "mcpServers": {
+                "json-stdio": {
+                    "command": "npx",
+                    "args": ["-y", "@example/mcp"],
+                    "env": { "JSON_ENV_KEY": "secret-val-1" }
+                },
+                "json-remote": {
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": { "Authorization": "Bearer secret-val-2" }
+                }
+            }
+        }"#;
+        let res = gw
+            .add_custom_plugins_from_json(wrapped, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(res["added"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            vault.get("secret:json-stdio:JSON_ENV_KEY").as_deref(),
+            Some("secret-val-1")
+        );
+        assert_eq!(
+            vault.get("secret:json-remote:API_TOKEN").as_deref(),
+            Some("secret-val-2")
+        );
+
+        // 2. Single server JSON via `mcp-add` tool call with fallback ID & display name
+        let single_resp = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(20)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-add",
+                    "arguments": {
+                        "id": "py-mcp",
+                        "name": "Python MCP",
+                        "attach": false,
+                        "json": r#"{ "command": "uvx", "args": ["my-py-mcp"] }"#
+                    }
+                })),
+            })
+            .await
+            .unwrap();
+        let single_res = single_resp.result.unwrap();
+        assert_eq!(single_res["isError"], false);
+        assert!(single_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("py-mcp"));
+
+        // 3. Reject collision with built-in catalog (`github`) or existing custom (`json-stdio`)
+        let dup_builtin = r#"{ "mcpServers": { "GitHub": { "url": "https://dup.example.com/mcp" } } }"#;
+        assert!(gw
+            .add_custom_plugins_from_json(dup_builtin, None, None, false)
+            .await
+            .is_err());
+
+        let dup_custom = r#"{ "mcpServers": { "json-stdio": { "command": "echo" } } }"#;
+        assert!(gw
+            .add_custom_plugins_from_json(dup_custom, None, None, false)
+            .await
+            .is_err());
     }
 }
