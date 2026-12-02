@@ -8,11 +8,11 @@ Waystone gives Windows AI agents a single, ultra-lightweight discovery gateway f
 
 - **Native Windows Fluent GUI (Slint Software Renderer + Win32 System Tray)**: Runs natively on Windows with a tiny memory footprint (~15–28 MB with GUI open, ~4–8 MB minimized to tray).
 - **AI Agent Auto-Detection & Toggle Injection**: Detects Claude Code, Claude Desktop, VS Code (Copilot MCP), Cursor, Windsurf, Gemini CLI, Antigravity, OpenAI Codex CLI, Cline, and Zed. Toggle ON to atomically inject Waystone (with `.waystone.bak` backup); toggle OFF to cleanly remove only Waystone.
-- **Docker-MCP-Toolkit-Style Plugins (Zero Docker)**:
+- **Docker-MCP-Toolkit-Style Plugins (Zero Docker, 24 Default Plugins)**:
   - **Built-in Rust plugins** (0 extra RAM): `filesystem`, `fetch`, `time`, `windows-diagnostics`
-  - **Local `npx` / `uvx` stdio plugins** (lazy-spawned on `call_tool` and auto-reaped when idle; hidden windows via `CREATE_NO_WINDOW` + Windows Job Object cleanup): `memory`, `sequential-thinking`, `context7`, `playwright`, `git`
-  - **Remote Streamable HTTP + OAuth 2.1 plugins**: `cloudflare-docs`, `github`, `linear`, `notion`, `sentry`
-  - Each default plugin ships with bundled `SKILL.md` playbooks.
+  - **Local `npx` / `uvx` stdio plugins** (lazy-spawned on `call_tool` and auto-reaped when idle; hidden windows via `CREATE_NO_WINDOW` + Windows Job Object cleanup): `memory`, `sequential-thinking`, `context7`, `playwright`, `git`, `chrome-devtools`, `firebase`, `mongodb-atlas`
+  - **Remote Streamable HTTP + OAuth 2.1 plugins** (including Antigravity official/partner MCPs): `cloudflare-docs`, `github`, `linear`, `notion`, `sentry`, `cloudflare`, `stripe`, `figma`, `canva`, `supabase`, `netlify`, `gemini-api-docs`
+  - Each default plugin ships with bundled `SKILL.md` playbooks (`waystone/*` & `antigravity/*`).
 - **Chrome OAuth 2.1 + Windows DPAPI Vault**: Supports RFC 9728 / RFC 8414 / RFC 7591 + PKCE `S256` with one-click **"Sign in with Chrome"** from the GUI and DPAPI (`CryptProtectData`) encrypted token storage.
 - **MCP Gateway Discovery Meta-Tools (`/mcp` & `waystone.exe stdio`)**:
   - `search_tools` — Hybrid BM25 + prefix + trigram discovery across cached tool schemas without loading all tools into context.

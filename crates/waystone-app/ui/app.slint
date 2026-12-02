@@ -3,6 +3,7 @@ import {
     CheckBox,
     ComboBox,
     LineEdit,
+    Palette,
     ScrollView,
     Switch,
     TextEdit,
@@ -67,12 +68,149 @@ export struct AuditRow {
     message: string,
 }
 
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> is-dark;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: active
+        ? (is-dark ? #2d333d : #e2e8f0)
+        : (touch.has-hover ? (is-dark ? #252932 : #edf2f7) : transparent);
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: start;
+
+        Rectangle {
+            width: 3px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 2px;
+            background: active ? #3b82f6 : transparent;
+        }
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: active ? 600 : 500;
+            color: active
+                ? (is-dark ? #ffffff : #0f172a)
+                : (is-dark ? #cbd5e1 : #334155);
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> bg;
+    in property <color> fg;
+
+    height: 22px;
+    border-radius: 11px;
+    background: bg;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component MetricCard inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <string> subtitle;
+    in property <color> card-bg;
+    in property <color> card-border;
+    in property <color> title-fg;
+    in property <color> value-fg;
+    in property <color> sub-fg;
+
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: card-border;
+    background: card-bg;
+    horizontal-stretch: 1;
+    min-width: 0px;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            font-size: 12px;
+            color: root.title-fg;
+            overflow: elide;
+        }
+        Text {
+            text: root.value;
+            font-size: 20px;
+            font-weight: 700;
+            color: root.value-fg;
+            overflow: elide;
+        }
+        if root.subtitle != "" : Text {
+            text: root.subtitle;
+            font-size: 11px;
+            color: root.sub-fg;
+            overflow: elide;
+        }
+    }
+}
+
 export component WaystoneWindow inherits Window {
     title: "Waystone — Skill & MCP Gateway";
     preferred-width: 1120px;
     preferred-height: 740px;
-    min-width: 880px;
-    min-height: 580px;
+    min-width: 780px;
+    min-height: 540px;
+
+    in-out property <bool> dark-mode: true;
+    property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    // Cohesive Fluent theme tokens
+    property <color> sidebar-bg: is-dark ? #181b20 : #f1f5f9;
+    property <color> sidebar-border: is-dark ? #2a2f3a : #cbd5e1;
+    property <color> card-bg: is-dark ? #20242c : #ffffff;
+    property <color> card-alt-bg: is-dark ? #191c23 : #f8fafc;
+    property <color> card-border: is-dark ? #303642 : #cbd5e1;
+    property <color> text-primary: is-dark ? #f4f4f5 : #0f172a;
+    property <color> text-muted: is-dark ? #9ca3af : #475569;
+    property <color> text-dim: is-dark ? #71717a : #64748b;
+    property <color> accent-blue: #3b82f6;
+    property <color> ok-bg: is-dark ? #14532d : #dcfce7;
+    property <color> ok-fg: is-dark ? #86efac : #166534;
+    property <color> info-bg: is-dark ? #1e3a8a : #dbeafe;
+    property <color> info-fg: is-dark ? #93c5fd : #1d4ed8;
+    property <color> warn-bg: is-dark ? #78350f : #fef3c7;
+    property <color> warn-fg: is-dark ? #fcd34d : #92400e;
+    property <color> err-bg: is-dark ? #7f1d1d : #fee2e2;
+    property <color> err-fg: is-dark ? #fca5a5 : #991b1b;
+    property <color> neutral-bg: is-dark ? #27272a : #e2e8f0;
+    property <color> neutral-fg: is-dark ? #a1a1aa : #475569;
+
+    background: Palette.background;
 
     in-out property <int> active-tab: 0;
     in-out property <string> status-banner: "";
@@ -164,71 +302,132 @@ export component WaystoneWindow inherits Window {
     callback save-settings(string, string, bool, string);
     callback test-chrome-launch();
     callback hide-to-tray();
+    callback toggle-theme();
 
     HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
         padding: 0px;
         spacing: 0px;
 
         // Left Sidebar Navigation
         Rectangle {
-            width: 205px;
-            background: #1c1e22;
+            width: 196px;
+            background: root.sidebar-bg;
+
+            // Right hairline divider
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                height: 100%;
+                background: root.sidebar-border;
+            }
 
             VerticalLayout {
-                padding: 16px;
-                spacing: 8px;
+                padding: 14px;
+                spacing: 6px;
 
-                Text {
-                    text: "WAYSTONE";
-                    font-size: 18px;
-                    font-weight: 700;
-                    color: #f4f4f5;
+                VerticalLayout {
+                    padding-left: 6px;
+                    spacing: 2px;
+                    Text {
+                        text: "WAYSTONE";
+                        font-size: 18px;
+                        font-weight: 800;
+                        letter-spacing: 0.8px;
+                        color: root.text-primary;
+                    }
+                    Text {
+                        text: "Skill & MCP Gateway";
+                        font-size: 11px;
+                        color: root.text-muted;
+                    }
                 }
-                Text {
-                    text: "Skill & MCP Gateway";
-                    font-size: 11px;
-                    color: #a1a1aa;
-                }
 
-                Rectangle { height: 12px; }
+                Rectangle { height: 10px; }
 
-                Button {
-                    text: "Dashboard";
-                    primary: root.active-tab == 0;
+                NavItem {
+                    label: "Dashboard";
+                    active: root.active-tab == 0;
+                    is-dark: root.is-dark;
                     clicked => { root.active-tab = 0; root.refresh-all(); }
                 }
-                Button {
-                    text: "AI Agents";
-                    primary: root.active-tab == 1;
+                NavItem {
+                    label: "AI Agents";
+                    active: root.active-tab == 1;
+                    is-dark: root.is-dark;
                     clicked => { root.active-tab = 1; root.rescan-agents(); }
                 }
-                Button {
-                    text: "MCP Plugins";
-                    primary: root.active-tab == 2;
+                NavItem {
+                    label: "MCP Plugins";
+                    active: root.active-tab == 2;
+                    is-dark: root.is-dark;
                     clicked => { root.active-tab = 2; }
                 }
-                Button {
-                    text: "Skills Catalog";
-                    primary: root.active-tab == 3;
+                NavItem {
+                    label: "Skills Catalog";
+                    active: root.active-tab == 3;
+                    is-dark: root.is-dark;
                     clicked => { root.active-tab = 3; root.search-skills-changed(); }
                 }
-                Button {
-                    text: "Logs & Settings";
-                    primary: root.active-tab == 4;
+                NavItem {
+                    label: "Logs & Settings";
+                    active: root.active-tab == 4;
+                    is-dark: root.is-dark;
                     clicked => { root.active-tab = 4; root.refresh-all(); }
                 }
 
                 Rectangle { vertical-stretch: 1; }
 
-                Text {
-                    text: "RAM: " + root.ram-usage-mb;
-                    font-size: 11px;
-                    color: #86efac;
+                // Sidebar Status Card
+                Rectangle {
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.card-border;
+                    background: root.card-bg;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: #22c55e;
+                            }
+                            Text {
+                                text: "Gateway Online";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.ok-fg;
+                            }
+                        }
+                        Text {
+                            text: root.gateway-url;
+                            font-size: 11px;
+                            color: root.info-fg;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "RAM: " + root.ram-usage-mb;
+                            font-size: 11px;
+                            color: root.text-muted;
+                            overflow: elide;
+                        }
+                    }
                 }
-                Text {
-                    text: root.gateway-url;
-                    font-size: 11px;
-                    color: #93c5fd;
+
+                Button {
+                    text: root.is-dark ? "Light Theme" : "Dark Theme";
+                    clicked => {
+                        root.dark-mode = !root.dark-mode;
+                        Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
+                        root.toggle-theme();
+                    }
                 }
                 Button {
                     text: "Minimize to Tray";
@@ -237,333 +436,533 @@ export component WaystoneWindow inherits Window {
             }
         }
 
-        // Main Content Pane
-        VerticalLayout {
-            padding: 18px;
-            spacing: 12px;
+        // Main Content Area
+        Rectangle {
             horizontal-stretch: 1;
+            vertical-stretch: 1;
+            min-width: 0px;
+            clip: true;
 
-            if root.status-banner != "" : Rectangle {
-                height: 36px;
-                border-radius: 6px;
-                background: root.banner-is-error ? #7f1d1d : #14532d;
-                HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 8px;
-                    Text {
-                        text: root.status-banner;
-                        color: #ffffff;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "Dismiss";
-                        clicked => { root.status-banner = ""; }
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                width: 100%;
+                height: 100%;
+
+                // Status Toast Banner
+                if root.status-banner != "" : Rectangle {
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.banner-is-error ? root.err-fg : root.ok-fg;
+                    background: root.banner-is-error ? root.err-bg : root.ok-bg;
+                    HorizontalLayout {
+                        padding: 8px;
+                        padding-left: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: root.status-banner;
+                            color: root.banner-is-error ? root.err-fg : root.ok-fg;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            wrap: word-wrap;
+                        }
+                        Button {
+                            text: "Dismiss";
+                            clicked => { root.status-banner = ""; }
+                        }
                     }
                 }
-            }
 
-            // TAB 0: DASHBOARD
-            if root.active-tab == 0 : ScrollView {
-                VerticalLayout {
-                    spacing: 14px;
+                // ============================================================
+                // TAB 0: DASHBOARD
+                // ============================================================
+                if root.active-tab == 0 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 12px;
+                    min-width: 0px;
+
                     HorizontalLayout {
                         spacing: 8px;
-                        Text { text: "Gateway Overview"; font-size: 20px; font-weight: 700; horizontal-stretch: 1; }
+                        Text {
+                            text: "Gateway Overview";
+                            font-size: 20px;
+                            font-weight: 700;
+                            color: root.text-primary;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
                         Button { text: "Refresh"; clicked => { root.refresh-all(); } }
                     }
 
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Rectangle {
-                            border-radius: 8px; border-width: 1px; border-color: #3f3f46;
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 4px;
-                                Text { text: "Connected AI Agents"; font-size: 12px; color: #a1a1aa; }
-                                Text { text: root.connected-agents-count + " / " + root.installed-agents-count + " installed"; font-size: 20px; font-weight: 700; }
-                            }
-                        }
-                        Rectangle {
-                            border-radius: 8px; border-width: 1px; border-color: #3f3f46;
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 4px;
-                                Text { text: "Enabled MCP Plugins"; font-size: 12px; color: #a1a1aa; }
-                                Text { text: root.enabled-plugins-count + " (" + root.running-children-count + " warm child)"; font-size: 20px; font-weight: 700; }
-                            }
-                        }
-                        Rectangle {
-                            border-radius: 8px; border-width: 1px; border-color: #3f3f46;
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 4px;
-                                Text { text: "Indexed Tools / Skills"; font-size: 12px; color: #a1a1aa; }
-                                Text { text: root.indexed-tools-count + " tools / " + root.indexed-skills-count + " skills"; font-size: 20px; font-weight: 700; }
-                            }
-                        }
-                    }
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: dash-inner.preferred-height;
 
-                    Rectangle {
-                        border-radius: 8px; border-width: 1px; border-color: #3f3f46;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 10px;
-                            Text { text: "Local Endpoints (Zero Bloat Discovery Surface)"; font-size: 15px; font-weight: 600; }
+                        dash-inner := VerticalLayout {
+                            width: parent.visible-width;
+                            alignment: start;
+                            padding-right: 14px;
+                            spacing: 12px;
+
                             HorizontalLayout {
-                                spacing: 8px;
-                                Text { text: "MCP Streamable HTTP:  " + root.gateway-url + "/mcp"; vertical-alignment: center; horizontal-stretch: 1; }
-                                Button { text: "Copy MCP URL"; clicked => { root.copy-text(root.gateway-url + "/mcp"); } }
+                                spacing: 12px;
+                                MetricCard {
+                                    title: "AI Agents Connected";
+                                    value: root.connected-agents-count + " / " + root.installed-agents-count;
+                                    subtitle: "Installed agents detected on PC";
+                                    card-bg: root.card-bg;
+                                    card-border: root.card-border;
+                                    title-fg: root.text-muted;
+                                    value-fg: root.text-primary;
+                                    sub-fg: root.text-dim;
+                                }
+                                MetricCard {
+                                    title: "Enabled MCP Plugins";
+                                    value: root.enabled-plugins-count + "";
+                                    subtitle: root.running-children-count + " warm child processes";
+                                    card-bg: root.card-bg;
+                                    card-border: root.card-border;
+                                    title-fg: root.text-muted;
+                                    value-fg: root.text-primary;
+                                    sub-fg: root.text-dim;
+                                }
+                                MetricCard {
+                                    title: "Indexed Catalog";
+                                    value: root.indexed-tools-count + " tools";
+                                    subtitle: root.indexed-skills-count + " skills across " + root.skill-owners-count + " owners";
+                                    card-bg: root.card-bg;
+                                    card-border: root.card-border;
+                                    title-fg: root.text-muted;
+                                    value-fg: root.text-primary;
+                                    sub-fg: root.text-dim;
+                                }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text { text: "Skill Gateway REST:    " + root.gateway-url + "/api/skills"; vertical-alignment: center; horizontal-stretch: 1; }
-                                Button { text: "Copy Skills URL"; clicked => { root.copy-text(root.gateway-url + "/api/skills"); } }
-                            }
-                            Text {
-                                text: "Exposed MCP Meta-Tools: search_tools, call_tool, search_skills, get_skill (keeps agent context clean; stdio plugins lazy-spawn & auto-reap when idle).";
-                                wrap: word-wrap;
-                                color: #a1a1aa;
-                            }
-                        }
-                    }
 
-                    Rectangle {
-                        border-radius: 8px; border-width: 1px; border-color: #3f3f46;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "Process Footprint"; font-size: 15px; font-weight: 600; }
-                            Text { text: "Current Working Set RAM: " + root.ram-usage-mb + "   |   Skill Owners: " + root.skill-owners-count; }
-                            Text { text: "Chrome Detected: " + root.detected-chrome-status; color: #a1a1aa; }
-                        }
-                    }
-                }
-            }
-
-            // TAB 1: AI AGENTS
-            if root.active-tab == 1 : VerticalLayout {
-                spacing: 10px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: "Detected Windows AI Agents"; font-size: 20px; font-weight: 700; horizontal-stretch: 1; }
-                    CheckBox {
-                        text: "Show undetected agents";
-                        checked: root.show-undetected-agents;
-                        toggled => { root.set-show-undetected-agents(self.checked); }
-                    }
-                    Button { text: "Rescan PC"; clicked => { root.rescan-agents(); } }
-                }
-                Text {
-                    text: "Toggle ON to inject Waystone into an agent's MCP config (with automatic .waystone.bak backup). Toggle OFF to cleanly remove only Waystone.";
-                    wrap: word-wrap;
-                    color: #a1a1aa;
-                }
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 8px;
-                        for agent in root.agents : Rectangle {
-                            if agent.installed || root.show-undetected-agents : Rectangle {
+                            Rectangle {
                                 border-radius: 8px;
                                 border-width: 1px;
-                                border-color: agent.connected ? #2563eb : #3f3f46;
-                                HorizontalLayout {
-                                    padding: 12px;
-                                    spacing: 12px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 4px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            Text { text: agent.display-name; font-size: 15px; font-weight: 600; }
-                                            Text {
-                                                text: agent.installed ? "[Installed]" : "[Not Installed]";
-                                                color: agent.installed ? #4ade80 : #71717a;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                text: agent.connected ? "[Connected]" : "[Disconnected]";
-                                                color: agent.connected ? #60a5fa : #a1a1aa;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        Text { text: "Config: " + agent.config-path; font-size: 11px; color: #a1a1aa; }
-                                        Text { text: agent.detection-reason; font-size: 11px; color: #71717a; }
-                                        HorizontalLayout {
-                                            spacing: 10px;
-                                            if agent.supports-http : HorizontalLayout {
-                                                spacing: 4px;
-                                                Text { text: "Mode:"; vertical-alignment: center; font-size: 12px; }
-                                                Button {
-                                                    text: agent.transport == "http" ? "HTTP (switch stdio)" : "stdio (switch HTTP)";
-                                                    clicked => {
-                                                        root.set-agent-transport(agent.id, agent.transport == "http" ? "stdio" : "http");
-                                                    }
-                                                }
-                                            }
-                                            if agent.router-skill-supported : CheckBox {
-                                                text: "Install Waystone Router SKILL.md";
-                                                checked: agent.router-skill-installed;
-                                                toggled => { root.toggle-agent-router-skill(agent.id, self.checked); }
-                                            }
-                                        }
-                                    }
-                                    Switch {
-                                        checked: agent.connected;
-                                        text: agent.connected ? "ON" : "OFF";
-                                        toggled => { root.toggle-agent-connection(agent.id, self.checked); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // TAB 2: MCP PLUGINS
-            if root.active-tab == 2 : VerticalLayout {
-                spacing: 10px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: "MCP Plugins Catalog"; font-size: 20px; font-weight: 700; horizontal-stretch: 1; }
-                    Button {
-                        text: "+ Add Custom Plugin";
-                        clicked => { root.show-add-custom-plugin = !root.show-add-custom-plugin; }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        placeholder-text: "Search plugins (github, filesystem, playwright, linear...)";
-                        text <=> root.plugin-search;
-                        horizontal-stretch: 1;
-                        edited => { root.filter-plugins(root.plugin-search, root.plugin-filter-kind); }
-                    }
-                    ComboBox {
-                        model: ["All", "Built-in", "Local (npx/uvx)", "Remote / OAuth", "Custom"];
-                        current-value <=> root.plugin-filter-kind;
-                        selected => { root.filter-plugins(root.plugin-search, root.plugin-filter-kind); }
-                    }
-                }
-
-                if root.show-add-custom-plugin : Rectangle {
-                    border-radius: 8px; border-width: 1px; border-color: #3b82f6;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
-                        Text { text: "Add Custom Native Windows MCP Plugin"; font-weight: 600; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit { placeholder-text: "Plugin ID (e.g. my-mcp)"; text <=> root.custom-plugin-id; horizontal-stretch: 1; }
-                            LineEdit { placeholder-text: "Display Name"; text <=> root.custom-plugin-name; horizontal-stretch: 1; }
-                            ComboBox { model: ["Stdio", "Remote HTTP"]; current-value <=> root.custom-plugin-mode; }
-                        }
-                        if root.custom-plugin-mode == "Stdio" : HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit { placeholder-text: "Command (e.g. npx, uvx, C:\\path\\server.exe)"; text <=> root.custom-plugin-command; horizontal-stretch: 1; }
-                            LineEdit { placeholder-text: "Args (space-separated, e.g. -y @pkg/server)"; text <=> root.custom-plugin-args; horizontal-stretch: 2; }
-                        }
-                        if root.custom-plugin-mode == "Remote HTTP" : HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit { placeholder-text: "MCP Endpoint URL (https://...)"; text <=> root.custom-plugin-url; horizontal-stretch: 1; }
-                            CheckBox { text: "Requires OAuth 2.1 (Chrome)"; checked <=> root.custom-plugin-oauth; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Save Plugin";
-                                primary: true;
-                                clicked => {
-                                    root.add-custom-plugin(
-                                        root.custom-plugin-id,
-                                        root.custom-plugin-name,
-                                        root.custom-plugin-mode,
-                                        root.custom-plugin-command,
-                                        root.custom-plugin-args,
-                                        root.custom-plugin-url,
-                                        root.custom-plugin-oauth
-                                    );
-                                }
-                            }
-                            Button { text: "Cancel"; clicked => { root.show-add-custom-plugin = false; } }
-                        }
-                    }
-                }
-
-                if root.show-plugin-config : Rectangle {
-                    border-radius: 8px; border-width: 1px; border-color: #eab308;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
-                        Text { text: "Configure Plugin: " + root.selected-plugin-name; font-weight: 600; }
-                        LineEdit {
-                            placeholder-text: "API Key / Personal Access Token (stored via Windows DPAPI, leave blank to keep)";
-                            text <=> root.selected-plugin-secret-input;
-                        }
-                        LineEdit {
-                            placeholder-text: "Allowed Directories (semicolon-separated for filesystem plugin)";
-                            text <=> root.selected-plugin-dirs-input;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button {
-                                text: "Save & Refresh";
-                                primary: true;
-                                clicked => {
-                                    root.save-plugin-config(
-                                        root.selected-plugin-id,
-                                        root.selected-plugin-secret-input,
-                                        root.selected-plugin-dirs-input
-                                    );
-                                }
-                            }
-                            Button { text: "Close"; clicked => { root.show-plugin-config = false; } }
-                        }
-                    }
-                }
-
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 8px;
-                        for p in root.plugins : Rectangle {
-                            border-radius: 8px;
-                            border-width: 1px;
-                            border-color: p.enabled ? #16a34a : #3f3f46;
-                            HorizontalLayout {
-                                padding: 12px;
-                                spacing: 12px;
+                                border-color: root.card-border;
+                                background: root.card-bg;
                                 VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    spacing: 4px;
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: p.name; font-size: 15px; font-weight: 600; }
-                                        Text { text: "[" + p.runtime-label + "]"; color: #93c5fd; font-size: 12px; vertical-alignment: center; }
-                                        Text { text: p.indexed-tools + " tools | " + p.bundled-skills + " skills"; color: #a1a1aa; font-size: 12px; vertical-alignment: center; }
-                                        if !p.runtime-found : Text { text: "[Runtime missing on PATH]"; color: #f87171; font-size: 12px; vertical-alignment: center; }
-                                        if p.running && p.runtime-label != "Built-in" && p.runtime-label != "Remote" : Text { text: "[Warm]"; color: #4ade80; font-size: 12px; vertical-alignment: center; }
+                                    padding: 16px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: "Local Endpoints (Zero-Bloat Discovery Surface)";
+                                        font-size: 15px;
+                                        font-weight: 600;
+                                        color: root.text-primary;
                                     }
-                                    Text { text: p.description; wrap: word-wrap; color: #d4d4d8; font-size: 12px; }
-                                    if p.last-error != "" : Text { text: "Last error: " + p.last-error; color: #fca5a5; font-size: 11px; wrap: word-wrap; }
                                     HorizontalLayout {
                                         spacing: 8px;
+                                        Text {
+                                            text: "MCP Streamable HTTP:  " + root.gateway-url + "/mcp";
+                                            color: root.text-primary;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                        }
+                                        Button { text: "Copy MCP URL"; clicked => { root.copy-text(root.gateway-url + "/mcp"); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Skill Gateway REST:    " + root.gateway-url + "/api/skills";
+                                            color: root.text-primary;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                        }
+                                        Button { text: "Copy Skills URL"; clicked => { root.copy-text(root.gateway-url + "/api/skills"); } }
+                                    }
+                                    Text {
+                                        text: "Exposed MCP Meta-Tools: search_tools, call_tool, search_skills, get_skill — agents discover tools & playbooks on demand without flooding context. External npx/uvx servers lazy-spawn and auto-reap when idle.";
+                                        wrap: word-wrap;
+                                        font-size: 12px;
+                                        color: root.text-muted;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: root.card-border;
+                                background: root.card-bg;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "Windows Runtime & Footprint";
+                                        font-size: 15px;
+                                        font-weight: 600;
+                                        color: root.text-primary;
+                                    }
+                                    Text {
+                                        text: "Current Working Set RAM: " + root.ram-usage-mb;
+                                        color: root.text-primary;
+                                        font-size: 13px;
+                                    }
+                                    Text {
+                                        text: "Google Chrome (OAuth): " + root.detected-chrome-status;
+                                        color: root.text-muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ============================================================
+                // TAB 1: AI AGENTS
+                // ============================================================
+                if root.active-tab == 1 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 10px;
+                    min-width: 0px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: "Windows AI Agents";
+                            font-size: 20px;
+                            font-weight: 700;
+                            color: root.text-primary;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        CheckBox {
+                            text: "Show undetected";
+                            checked: root.show-undetected-agents;
+                            toggled => { root.set-show-undetected-agents(self.checked); }
+                        }
+                        Button { text: "Rescan PC"; clicked => { root.rescan-agents(); } }
+                    }
+
+                    Text {
+                        text: "Toggle ON to inject Waystone into an agent's config (creates a .waystone.bak backup first). Toggle OFF to cleanly remove only Waystone.";
+                        wrap: word-wrap;
+                        font-size: 12px;
+                        color: root.text-muted;
+                    }
+
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: agents-inner.preferred-height;
+
+                        agents-inner := VerticalLayout {
+                            width: parent.visible-width;
+                            alignment: start;
+                            padding-right: 14px;
+                            spacing: 10px;
+
+                            for agent in root.agents : Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: agent.connected ? root.accent-blue : root.card-border;
+                                background: root.card-bg;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    // Row 1: Name + Status Badges + Toggle Switch
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: agent.display-name;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            color: root.text-primary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Badge {
+                                            text: agent.installed ? "Installed" : "Not Found";
+                                            bg: agent.installed ? root.ok-bg : root.neutral-bg;
+                                            fg: agent.installed ? root.ok-fg : root.neutral-fg;
+                                        }
+                                        Badge {
+                                            text: agent.connected ? "Connected" : "Disconnected";
+                                            bg: agent.connected ? root.info-bg : root.neutral-bg;
+                                            fg: agent.connected ? root.info-fg : root.neutral-fg;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Switch {
+                                            checked: agent.connected;
+                                            text: agent.connected ? "ON" : "OFF";
+                                            toggled => { root.toggle-agent-connection(agent.id, self.checked); }
+                                        }
+                                    }
+
+                                    // Row 2: Config path & detection info
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text {
+                                            text: "Config: " + agent.config-path;
+                                            font-size: 11px;
+                                            color: root.text-muted;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: agent.detection-reason;
+                                            font-size: 11px;
+                                            color: root.text-dim;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // Row 3: Transport & Router Skill Controls
+                                    if agent.supports-http || agent.router-skill-supported : HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: start;
+                                        if agent.supports-http : Button {
+                                            text: agent.transport == "http" ? "Transport: HTTP (switch to stdio)" : "Transport: stdio (switch to HTTP)";
+                                            clicked => {
+                                                root.set-agent-transport(agent.id, agent.transport == "http" ? "stdio" : "http");
+                                            }
+                                        }
+                                        if agent.router-skill-supported : CheckBox {
+                                            text: "Install Waystone Router SKILL.md";
+                                            checked: agent.router-skill-installed;
+                                            toggled => { root.toggle-agent-router-skill(agent.id, self.checked); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ============================================================
+                // TAB 2: MCP PLUGINS
+                // ============================================================
+                if root.active-tab == 2 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 10px;
+                    min-width: 0px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "MCP Plugins Catalog";
+                            font-size: 20px;
+                            font-weight: 700;
+                            color: root.text-primary;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: root.show-add-custom-plugin ? "Close Form" : "+ Add Custom Plugin";
+                            clicked => { root.show-add-custom-plugin = !root.show-add-custom-plugin; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            placeholder-text: "Search plugins (github, filesystem, playwright, linear...)";
+                            text <=> root.plugin-search;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            edited => { root.filter-plugins(root.plugin-search, root.plugin-filter-kind); }
+                        }
+                        ComboBox {
+                            width: 170px;
+                            model: ["All", "Built-in", "Local (npx/uvx)", "Remote / OAuth", "Custom"];
+                            current-value <=> root.plugin-filter-kind;
+                            selected => { root.filter-plugins(root.plugin-search, root.plugin-filter-kind); }
+                        }
+                    }
+
+                    if root.show-add-custom-plugin : Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.accent-blue;
+                        background: root.card-bg;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "Add Custom Native Windows MCP Plugin"; font-weight: 600; color: root.text-primary; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit { placeholder-text: "Plugin ID (e.g. my-mcp)"; text <=> root.custom-plugin-id; horizontal-stretch: 1; min-width: 0px; }
+                                LineEdit { placeholder-text: "Display Name"; text <=> root.custom-plugin-name; horizontal-stretch: 1; min-width: 0px; }
+                                ComboBox { width: 140px; model: ["Stdio", "Remote HTTP"]; current-value <=> root.custom-plugin-mode; }
+                            }
+                            if root.custom-plugin-mode == "Stdio" : HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit { placeholder-text: "Command (npx, uvx, C:\\path\\server.exe)"; text <=> root.custom-plugin-command; horizontal-stretch: 1; min-width: 0px; }
+                                LineEdit { placeholder-text: "Args (space-separated, e.g. -y @pkg/server)"; text <=> root.custom-plugin-args; horizontal-stretch: 2; min-width: 0px; }
+                            }
+                            if root.custom-plugin-mode == "Remote HTTP" : HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit { placeholder-text: "MCP Endpoint URL (https://...)"; text <=> root.custom-plugin-url; horizontal-stretch: 1; min-width: 0px; }
+                                CheckBox { text: "Requires OAuth 2.1 (Chrome)"; checked <=> root.custom-plugin-oauth; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Button {
+                                    text: "Save Plugin";
+                                    primary: true;
+                                    clicked => {
+                                        root.add-custom-plugin(
+                                            root.custom-plugin-id,
+                                            root.custom-plugin-name,
+                                            root.custom-plugin-mode,
+                                            root.custom-plugin-command,
+                                            root.custom-plugin-args,
+                                            root.custom-plugin-url,
+                                            root.custom-plugin-oauth
+                                        );
+                                    }
+                                }
+                                Button { text: "Cancel"; clicked => { root.show-add-custom-plugin = false; } }
+                            }
+                        }
+                    }
+
+                    if root.show-plugin-config : Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: root.warn-fg;
+                        background: root.card-bg;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text { text: "Configure Plugin: " + root.selected-plugin-name; font-weight: 600; color: root.text-primary; }
+                            LineEdit {
+                                placeholder-text: "API Key / Personal Access Token (Windows DPAPI encrypted, leave blank to keep)";
+                                text <=> root.selected-plugin-secret-input;
+                            }
+                            LineEdit {
+                                placeholder-text: "Allowed Directories (semicolon-separated for filesystem plugin)";
+                                text <=> root.selected-plugin-dirs-input;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Button {
+                                    text: "Save & Refresh";
+                                    primary: true;
+                                    clicked => {
+                                        root.save-plugin-config(
+                                            root.selected-plugin-id,
+                                            root.selected-plugin-secret-input,
+                                            root.selected-plugin-dirs-input
+                                        );
+                                    }
+                                }
+                                Button { text: "Close"; clicked => { root.show-plugin-config = false; } }
+                            }
+                        }
+                    }
+
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: plugins-inner.preferred-height;
+
+                        plugins-inner := VerticalLayout {
+                            width: parent.visible-width;
+                            alignment: start;
+                            padding-right: 14px;
+                            spacing: 10px;
+
+                            for p in root.plugins : Rectangle {
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: p.enabled ? #16a34a : root.card-border;
+                                background: root.card-bg;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    // Row 1: Title + Badges + Enable Switch
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: p.name;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            color: root.text-primary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Badge {
+                                            text: p.runtime-label;
+                                            bg: root.info-bg;
+                                            fg: root.info-fg;
+                                        }
+                                        Badge {
+                                            text: p.indexed-tools + " tools · " + p.bundled-skills + " skills";
+                                            bg: root.neutral-bg;
+                                            fg: root.neutral-fg;
+                                        }
+                                        if !p.runtime-found : Badge {
+                                            text: "Runtime missing";
+                                            bg: root.err-bg;
+                                            fg: root.err-fg;
+                                        }
+                                        if p.running && p.runtime-label != "Built-in" && p.runtime-label != "Remote" : Badge {
+                                            text: "Warm";
+                                            bg: root.ok-bg;
+                                            fg: root.ok-fg;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Switch {
+                                            checked: p.enabled;
+                                            text: p.enabled ? "Enabled" : "Off";
+                                            toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
+                                        }
+                                    }
+
+                                    // Row 2: Description & Error
+                                    Text {
+                                        text: p.description;
+                                        wrap: word-wrap;
+                                        color: root.text-muted;
+                                        font-size: 12px;
+                                    }
+                                    if p.last-error != "" : Text {
+                                        text: "Last error: " + p.last-error;
+                                        color: root.err-fg;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // Row 3: Actions
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
                                         if p.requires-oauth && !p.oauth-signed-in : Button {
                                             text: "Sign in with Chrome";
                                             primary: true;
                                             clicked => { root.start-plugin-oauth(p.id); }
                                         }
-                                        if p.requires-oauth && p.oauth-signed-in : HorizontalLayout {
-                                            spacing: 6px;
-                                            Text { text: "[OAuth Signed In]"; color: #4ade80; vertical-alignment: center; font-size: 12px; }
-                                            Button { text: "Reconnect Chrome"; clicked => { root.start-plugin-oauth(p.id); } }
-                                            Button { text: "Sign Out"; clicked => { root.sign-out-plugin-oauth(p.id); } }
+                                        if p.requires-oauth && p.oauth-signed-in : Badge {
+                                            text: "OAuth Signed In";
+                                            bg: root.ok-bg;
+                                            fg: root.ok-fg;
+                                        }
+                                        if p.requires-oauth && p.oauth-signed-in : Button {
+                                            text: "Reconnect Chrome";
+                                            clicked => { root.start-plugin-oauth(p.id); }
+                                        }
+                                        if p.requires-oauth && p.oauth-signed-in : Button {
+                                            text: "Sign Out";
+                                            clicked => { root.sign-out-plugin-oauth(p.id); }
                                         }
                                         Button { text: "Refresh Tools"; clicked => { root.refresh-plugin-tools(p.id); } }
                                         Button { text: "Configure"; clicked => { root.open-plugin-config(p.id); } }
@@ -574,174 +973,318 @@ export component WaystoneWindow inherits Window {
                                         }
                                     }
                                 }
-                                Switch {
-                                    checked: p.enabled;
-                                    text: p.enabled ? "Enabled" : "Off";
-                                    toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
-                                }
                             }
                         }
                     }
                 }
-            }
 
-            // TAB 3: SKILLS CATALOG
-            if root.active-tab == 3 : VerticalLayout {
-                spacing: 10px;
-                HorizontalLayout {
-                    Text { text: "Skills Gateway Catalog (" + root.skill-total-matching + " matching | " + root.skill-uncategorized-count + " uncategorized)"; font-size: 18px; font-weight: 700; horizontal-stretch: 1; }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        placeholder-text: "Search skills by name, tag, owner, description...";
-                        text <=> root.skill-search;
-                        horizontal-stretch: 2;
-                        edited => { root.search-skills-changed(); }
-                    }
-                    ComboBox {
-                        model: root.skill-categories;
-                        current-value <=> root.skill-selected-category;
-                        selected => { root.search-skills-changed(); }
-                    }
-                    ComboBox {
-                        model: root.skill-owners;
-                        current-value <=> root.skill-selected-owner;
-                        selected => { root.search-skills-changed(); }
-                    }
-                    ComboBox {
-                        model: ["Name", "Usage"];
-                        current-value <=> root.skill-sort-by;
-                        selected => { root.search-skills-changed(); }
-                    }
-                }
-
-                // Tag facets (OR semantics)
-                ScrollView {
-                    height: 44px;
-                    HorizontalLayout {
-                        spacing: 6px;
-                        for tf in root.skill-tag-facets : Button {
-                            text: tf.name + " (" + tf.count + ")";
-                            primary: tf.selected;
-                            clicked => { root.toggle-skill-tag(tf.name); }
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 12px;
+                // ============================================================
+                // TAB 3: SKILLS CATALOG
+                // ============================================================
+                if root.active-tab == 3 : VerticalLayout {
                     vertical-stretch: 1;
+                    spacing: 10px;
+                    min-width: 0px;
 
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Skills Gateway Catalog";
+                            font-size: 20px;
+                            font-weight: 700;
+                            color: root.text-primary;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        Badge {
+                            text: root.skill-total-matching + " matching · " + root.skill-uncategorized-count + " uncategorized";
+                            bg: root.info-bg;
+                            fg: root.info-fg;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            placeholder-text: "Search skills by name, tag, owner, description...";
+                            text <=> root.skill-search;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            edited => { root.search-skills-changed(); }
+                        }
+                        ComboBox {
+                            width: 150px;
+                            model: root.skill-categories;
+                            current-value <=> root.skill-selected-category;
+                            selected => { root.search-skills-changed(); }
+                        }
+                        ComboBox {
+                            width: 135px;
+                            model: root.skill-owners;
+                            current-value <=> root.skill-selected-owner;
+                            selected => { root.search-skills-changed(); }
+                        }
+                        ComboBox {
+                            width: 105px;
+                            model: ["Name", "Usage"];
+                            current-value <=> root.skill-sort-by;
+                            selected => { root.search-skills-changed(); }
+                        }
+                    }
+
+                    // Tag facets (OR semantics)
                     ScrollView {
-                        horizontal-stretch: 1;
-                        VerticalLayout {
+                        height: 40px;
+                        content-height: self.visible-height;
+                        content-width: tags-row.preferred-width;
+                        tags-row := HorizontalLayout {
+                            height: parent.visible-height;
+                            alignment: start;
                             spacing: 6px;
-                            for s in root.skills : Rectangle {
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: s.qualified-name == root.selected-skill-qname ? #3b82f6 : #3f3f46;
-                                VerticalLayout {
-                                    padding: 10px;
-                                    spacing: 3px;
-                                    HorizontalLayout {
-                                        Text { text: s.qualified-name; font-weight: 600; horizontal-stretch: 1; }
-                                        Text { text: s.available ? ("uses: " + s.usage-count) : "[Plugin Off]"; color: s.available ? #a1a1aa : #f87171; font-size: 11px; }
-                                    }
-                                    Text { text: s.description; wrap: word-wrap; font-size: 12px; color: #d4d4d8; }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "Tags: " + s.tags-csv; font-size: 11px; color: #93c5fd; horizontal-stretch: 1; }
-                                        Button { text: "Inspect"; clicked => { root.select-skill(s.qualified-name); } }
+                            for tf in root.skill-tag-facets : Button {
+                                text: tf.name + " (" + tf.count + ")";
+                                primary: tf.selected;
+                                clicked => { root.toggle-skill-tag(tf.name); }
+                            }
+                        }
+                    }
+
+                    // Split Master-Detail View
+                    HorizontalLayout {
+                        spacing: 12px;
+                        vertical-stretch: 1;
+                        min-height: 0px;
+
+                        ScrollView {
+                            horizontal-stretch: 1;
+                            vertical-stretch: 1;
+                            min-width: 0px;
+                            content-width: self.visible-width;
+                            content-height: skills-inner.preferred-height;
+
+                            skills-inner := VerticalLayout {
+                                width: parent.visible-width;
+                                alignment: start;
+                                padding-right: 12px;
+                                spacing: 8px;
+
+                                for s in root.skills : Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: s.qualified-name == root.selected-skill-qname ? root.accent-blue : root.card-border;
+                                    background: root.card-bg;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: s.qualified-name;
+                                                font-weight: 600;
+                                                color: root.text-primary;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            Badge {
+                                                text: s.available ? ("uses: " + s.usage-count) : "Plugin Off";
+                                                bg: s.available ? root.neutral-bg : root.err-bg;
+                                                fg: s.available ? root.neutral-fg : root.err-fg;
+                                            }
+                                        }
+                                        Text {
+                                            text: s.description;
+                                            wrap: word-wrap;
+                                            font-size: 12px;
+                                            color: root.text-muted;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "Tags: " + s.tags-csv;
+                                                font-size: 11px;
+                                                color: root.info-fg;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            Button { text: "Inspect"; clicked => { root.select-skill(s.qualified-name); } }
+                                        }
                                     }
                                 }
                             }
                         }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            vertical-stretch: 1;
+                            min-width: 0px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: root.card-border;
+                            background: root.card-bg;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.selected-skill-qname == "" ? "Select a skill to inspect" : root.selected-skill-qname;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    color: root.text-primary;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.selected-skill-meta;
+                                    font-size: 11px;
+                                    color: root.text-muted;
+                                    wrap: word-wrap;
+                                }
+                                TextEdit {
+                                    text: root.selected-skill-content;
+                                    read-only: true;
+                                    vertical-stretch: 1;
+                                    min-height: 0px;
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom Skill Source Actions (2 clean rows)
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            placeholder-text: "Add local skills folder path (C:\\...)";
+                            text <=> root.add-skill-folder-input;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
+                        Button { text: "Watch Folder"; clicked => { root.add-skill-folder(root.add-skill-folder-input); } }
+                        LineEdit {
+                            placeholder-text: "Import JSON skill catalog file";
+                            text <=> root.import-catalog-path-input;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
+                        Button { text: "Import JSON"; clicked => { root.import-skill-catalog(root.import-catalog-path-input); } }
+                    }
+                }
+
+                // ============================================================
+                // TAB 4: LOGS & SETTINGS
+                // ============================================================
+                if root.active-tab == 4 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 12px;
+                    min-width: 0px;
+
+                    Text {
+                        text: "Settings & Live Audit Logs";
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: root.text-primary;
                     }
 
                     Rectangle {
-                        horizontal-stretch: 1;
                         border-radius: 8px;
                         border-width: 1px;
-                        border-color: #3f3f46;
+                        border-color: root.card-border;
+                        background: root.card-bg;
+
                         VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-                            Text { text: root.selected-skill-qname == "" ? "Select a skill to inspect" : root.selected-skill-qname; font-size: 15px; font-weight: 700; }
-                            Text { text: root.selected-skill-meta; font-size: 12px; color: #a1a1aa; wrap: word-wrap; }
-                            TextEdit {
-                                text: root.selected-skill-content;
-                                read-only: true;
-                                vertical-stretch: 1;
+                            padding: 14px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "Port (127.0.0.1):"; vertical-alignment: center; color: root.text-primary; }
+                                LineEdit { text <=> root.setting-port; width: 85px; }
+                                Text { text: "Idle Reap (sec):"; vertical-alignment: center; color: root.text-primary; }
+                                LineEdit { text <=> root.setting-idle-secs; width: 85px; }
+                                CheckBox { text: "Minimize to Tray on Close"; checked <=> root.setting-minimize-to-tray; }
+                                Rectangle { horizontal-stretch: 1; }
                             }
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit { placeholder-text: "Add local skills folder path (C:\\...)"; text <=> root.add-skill-folder-input; horizontal-stretch: 1; }
-                    Button { text: "Watch Folder"; clicked => { root.add-skill-folder(root.add-skill-folder-input); } }
-                    LineEdit { placeholder-text: "Import JSON skill catalog file"; text <=> root.import-catalog-path-input; horizontal-stretch: 1; }
-                    Button { text: "Import JSON"; clicked => { root.import-skill-catalog(root.import-catalog-path-input); } }
-                }
-            }
-
-            // TAB 4: LOGS & SETTINGS
-            if root.active-tab == 4 : VerticalLayout {
-                spacing: 12px;
-                Text { text: "Settings & Live Audit Logs"; font-size: 20px; font-weight: 700; }
-
-                Rectangle {
-                    border-radius: 8px; border-width: 1px; border-color: #3f3f46;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Text { text: "Gateway Port (127.0.0.1):"; vertical-alignment: center; }
-                            LineEdit { text <=> root.setting-port; width: 90px; }
-                            Text { text: "Idle Reap Timeout (sec):"; vertical-alignment: center; }
-                            LineEdit { text <=> root.setting-idle-secs; width: 90px; }
-                            CheckBox { text: "Minimize to System Tray on Close"; checked <=> root.setting-minimize-to-tray; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: "Chrome Path Override:"; vertical-alignment: center; }
-                            LineEdit { placeholder-text: root.detected-chrome-status; text <=> root.setting-chrome-path; horizontal-stretch: 1; }
-                            Button { text: "Test Chrome"; clicked => { root.test-chrome-launch(); } }
-                            Button {
-                                text: "Save Settings";
-                                primary: true;
-                                clicked => {
-                                    root.save-settings(
-                                        root.setting-port,
-                                        root.setting-idle-secs,
-                                        root.setting-minimize-to-tray,
-                                        root.setting-chrome-path
-                                    );
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Chrome Path:"; vertical-alignment: center; color: root.text-primary; }
+                                LineEdit {
+                                    placeholder-text: root.detected-chrome-status;
+                                    text <=> root.setting-chrome-path;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                }
+                                Button { text: "Test Chrome"; clicked => { root.test-chrome-launch(); } }
+                                Button {
+                                    text: "Save Settings";
+                                    primary: true;
+                                    clicked => {
+                                        root.save-settings(
+                                            root.setting-port,
+                                            root.setting-idle-secs,
+                                            root.setting-minimize-to-tray,
+                                            root.setting-chrome-path
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                Text { text: "Recent Gateway Activity (search_tools / call_tool / search_skills / get_skill)"; font-weight: 600; }
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 4px;
-                        for log in root.audit-logs : Rectangle {
-                            border-radius: 4px;
-                            background: #1f2228;
-                            HorizontalLayout {
-                                padding: 6px;
-                                spacing: 10px;
-                                Text { text: log.kind; font-weight: 600; width: 100px; color: log.ok ? #60a5fa : #f87171; }
-                                Text { text: log.target; horizontal-stretch: 1; }
-                                Text { text: log.duration-ms + " ms"; width: 65px; color: #a1a1aa; }
-                                Text { text: log.message; width: 180px; color: log.ok ? #86efac : #fca5a5; }
+                    Text {
+                        text: "Recent Gateway Activity (search_tools / call_tool / search_skills / get_skill)";
+                        font-weight: 600;
+                        color: root.text-primary;
+                    }
+
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: logs-inner.preferred-height;
+
+                        logs-inner := VerticalLayout {
+                            width: parent.visible-width;
+                            alignment: start;
+                            padding-right: 14px;
+                            spacing: 6px;
+
+                            for log in root.audit-logs : Rectangle {
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: root.card-border;
+                                background: root.card-alt-bg;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 10px;
+                                    Badge {
+                                        text: log.kind;
+                                        bg: log.ok ? root.info-bg : root.err-bg;
+                                        fg: log.ok ? root.info-fg : root.err-fg;
+                                    }
+                                    Text {
+                                        text: log.target;
+                                        color: root.text-primary;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: log.duration-ms + " ms";
+                                        width: 60px;
+                                        color: root.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: log.message;
+                                        width: 140px;
+                                        color: log.ok ? root.ok-fg : root.err-fg;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
                         }
                     }

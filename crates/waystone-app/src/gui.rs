@@ -126,9 +126,11 @@ pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()
         move || {
             let Some(w) = ui_weak.upgrade() else { return };
             let cfg = gw.config_snapshot();
+            let show_all = w.get_show_undetected_agents();
             let list = detect_all_agents(&cfg);
             let rows: Vec<AgentRow> = list
                 .into_iter()
+                .filter(|a| show_all || a.installed || a.connected)
                 .map(|a| AgentRow {
                     id: a.kind.as_str().into(),
                     display_name: a.display_name.into(),
@@ -261,6 +263,7 @@ pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()
             };
 
             if let Ok(list) = gw.skills().list_skills(&list_q) {
+                let first_qname = list.items.first().map(|s| s.qualified_name.clone());
                 let rows: Vec<SkillRow> = list
                     .items
                     .into_iter()
@@ -276,6 +279,27 @@ pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()
                     })
                     .collect();
                 w.set_skills(ModelRc::new(VecModel::from(rows)));
+
+                if w.get_selected_skill_qname().is_empty() {
+                    if let Some(qname) = first_qname {
+                        if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
+                            w.set_selected_skill_qname(detail.qualified_name.into());
+                            w.set_selected_skill_meta(
+                                format!(
+                                    "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Rev: {}",
+                                    detail.owner,
+                                    detail.category.as_deref().unwrap_or("Uncategorized"),
+                                    detail.tags.join(", "),
+                                    detail.files.len(),
+                                    detail.usage_count,
+                                    detail.freshness.catalog_revision
+                                )
+                                .into(),
+                            );
+                            w.set_selected_skill_content(detail.content.unwrap_or_default().into());
+                        }
+                    }
+                }
             }
 
             if let Ok(facets) = gw.skills().get_facets(&filter) {
@@ -365,11 +389,17 @@ pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()
 
     {
         let ui_weak = ui.as_weak();
+        let ra = refresh_agents.clone();
         ui.on_set_show_undetected_agents(move |v| {
             if let Some(w) = ui_weak.upgrade() {
                 w.set_show_undetected_agents(v);
             }
+            ra();
         });
+    }
+
+    {
+        ui.on_toggle_theme(|| {});
     }
 
     {
