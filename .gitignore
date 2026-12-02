@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.waystone.bak
+*.waystone.tmp
+*.db
+*.db-wal
+*.db-shm
+secrets.bin
+.DS_Store
+Thumbs.db

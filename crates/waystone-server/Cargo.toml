@@ -1,0 +1,21 @@
+[package]
+name = "waystone-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+tracing.workspace = true
+waystone-core = { path = "../waystone-core" }
+waystone-skills = { path = "../waystone-skills" }
+waystone-mcp = { path = "../waystone-mcp" }
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = "0.5"
+http-body-util = "0.1"

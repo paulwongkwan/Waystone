@@ -1,0 +1,189 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::models::{AgentTransport, PluginManifest};
+
+pub const DEFAULT_PORT: u16 = 47200;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PluginUserConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub keep_warm: bool,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub allowed_dirs: Vec<String>,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentPreference {
+    #[serde(default)]
+    pub transport: AgentTransport,
+    #[serde(default)]
+    pub install_router_skill: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub chrome_path: Option<String>,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub watched_skill_dirs: Vec<String>,
+    #[serde(default)]
+    pub plugins: BTreeMap<String, PluginUserConfig>,
+    #[serde(default)]
+    pub custom_plugins: Vec<PluginManifest>,
+    #[serde(default)]
+    pub agent_prefs: BTreeMap<String, AgentPreference>,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+fn default_idle_timeout() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_SECS
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let mut plugins = BTreeMap::new();
+        for id in ["filesystem", "fetch", "time"] {
+            let mut cfg = PluginUserConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            if id == "filesystem" {
+                cfg.allowed_dirs = default_allowed_dirs();
+            }
+            plugins.insert(id.to_string(), cfg);
+        }
+
+        Self {
+            port: DEFAULT_PORT,
+            chrome_path: None,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            minimize_to_tray: true,
+            watched_skill_dirs: default_skill_dirs(),
+            plugins,
+            custom_plugins: Vec::new(),
+            agent_prefs: BTreeMap::new(),
+        }
+    }
+}
+
+/// Returns the `%APPDATA%\Waystone` base directory (creating it if missing).
+pub fn waystone_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("WAYSTONE_DATA_DIR") {
+        let p = PathBuf::from(override_dir);
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("Roaming")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("Waystone");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn default_skill_dirs() -> Vec<String> {
+    let mut dirs = vec![waystone_data_dir().join("skills").to_string_lossy().into_owned()];
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let home = PathBuf::from(profile);
+        dirs.push(home.join(".agents").join("skills").to_string_lossy().into_owned());
+        dirs.push(home.join(".claude").join("skills").to_string_lossy().into_owned());
+    }
+    dirs
+}
+
+pub fn default_allowed_dirs() -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let home = PathBuf::from(profile);
+        let docs = home.join("Documents");
+        if docs.exists() {
+            dirs.push(docs.to_string_lossy().into_owned());
+        } else {
+            dirs.push(home.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let s = cwd.to_string_lossy().into_owned();
+        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&s)) {
+            dirs.push(s);
+        }
+    }
+    dirs
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        waystone_data_dir().join("config.toml")
+    }
+
+    pub fn load_or_default() -> Self {
+        let path = Self::config_path();
+        Self::load_from_path(&path).unwrap_or_else(|_| {
+            let cfg = Self::default();
+            let _ = cfg.save_to_path(&path);
+            cfg
+        })
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config at {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&text)
+            .with_context(|| format!("Failed to parse config TOML at {}", path.display()))?;
+        if cfg.watched_skill_dirs.is_empty() {
+            cfg.watched_skill_dirs = default_skill_dirs();
+        }
+        Ok(cfg)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to_path(&Self::config_path())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, content)?;
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn is_plugin_enabled(&self, id: &str, default_enabled: bool) -> bool {
+        self.plugins
+            .get(id)
+            .map(|c| c.enabled)
+            .unwrap_or(default_enabled)
+    }
+}

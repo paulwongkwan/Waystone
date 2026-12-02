@@ -1,0 +1,269 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Runtime mechanism used by an MCP plugin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginRuntime {
+    Builtin,
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env_keys: Vec<String>,
+    },
+    RemoteHttp {
+        url: String,
+        #[serde(default)]
+        auth_mode: AuthMode,
+    },
+}
+
+/// Authentication mechanism for a remote HTTP MCP plugin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    None,
+    OAuth2 {
+        #[serde(default)]
+        scopes: Vec<String>,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        authorization_endpoint: Option<String>,
+        #[serde(default)]
+        token_endpoint: Option<String>,
+    },
+    BearerSecret {
+        secret_key: String,
+        #[serde(default)]
+        hint: String,
+    },
+}
+
+/// Static + catalog definition of an MCP plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginManifest {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub runtime: PluginRuntime,
+    #[serde(default)]
+    pub default_enabled: bool,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub bundled_skill_names: Vec<String>,
+}
+
+/// Cached MCP tool definition stored in SQLite for fast <5ms `search_tools`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolRecord {
+    pub plugin_id: String,
+    pub tool_name: String,
+    pub qualified_name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    pub updated_at: String,
+}
+
+/// Parsed YAML frontmatter from a `SKILL.md` file.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillFrontmatter {
+    pub name: String,
+    pub description: String,
+    pub owner: Option<String>,
+    #[serde(alias = "qualifiedName")]
+    pub qualified_name: Option<String>,
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub license: Option<String>,
+    pub version: Option<String>,
+    pub plugin: Option<String>,
+}
+
+/// Manifest entry for a file bundled alongside `SKILL.md` (no contents loaded into RAM).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillFileEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// Freshness metadata returned by Skill Gateway endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogFreshness {
+    pub indexed_at: String,
+    pub catalog_revision: u64,
+    pub stale: bool,
+    pub sources_count: usize,
+}
+
+/// Summary skill record used in list/search responses (omits file blobs and content).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillSummary {
+    pub qualified_name: String,
+    pub name: String,
+    pub owner: String,
+    pub description: String,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub plugin_id: Option<String>,
+    pub source: String,
+    pub available: bool,
+    pub usage_count: u64,
+    pub last_used_at: Option<String>,
+    pub updated_at: String,
+}
+
+/// Batch metadata response item (explicitly omits files, content, and analytics/usage fields).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchSkillMetadata {
+    pub qualified_name: String,
+    pub name: String,
+    pub owner: String,
+    pub description: String,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub plugin_id: Option<String>,
+    pub source: String,
+    pub available: bool,
+}
+
+/// Full skill detail returned by `GET /api/skills/{*qualifiedName}` and MCP `get_skill`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillDetail {
+    pub qualified_name: String,
+    pub name: String,
+    pub owner: String,
+    pub description: String,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub plugin_id: Option<String>,
+    pub source: String,
+    pub skill_path: Option<String>,
+    pub available: bool,
+    pub usage_count: u64,
+    pub last_used_at: Option<String>,
+    pub updated_at: String,
+    pub files: Vec<SkillFileEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    pub freshness: CatalogFreshness,
+}
+
+/// Internal record used when indexing a skill into SQLite.
+#[derive(Debug, Clone)]
+pub struct SkillIndexEntry {
+    pub qualified_name: String,
+    pub name: String,
+    pub owner: String,
+    pub description: String,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub plugin_id: Option<String>,
+    pub source: String,
+    pub skill_path: Option<String>,
+    pub inline_content: Option<String>,
+    pub available: bool,
+    pub files: Vec<SkillFileEntry>,
+}
+
+/// Audit log row for gateway operations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub ts: String,
+    pub kind: String,
+    pub target: String,
+    pub plugin_id: Option<String>,
+    pub duration_ms: i64,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Supported Windows AI agent identifiers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentKind {
+    ClaudeCode,
+    ClaudeDesktop,
+    VsCode,
+    Cursor,
+    Windsurf,
+    GeminiCli,
+    Antigravity,
+    Codex,
+    Cline,
+    Zed,
+}
+
+impl AgentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::VsCode => "vs-code",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::GeminiCli => "gemini-cli",
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::Cline => "cline",
+            Self::Zed => "zed",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code (CLI)",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::VsCode => "VS Code (Copilot MCP)",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::GeminiCli => "Gemini CLI",
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "OpenAI Codex CLI",
+            Self::Cline => "Cline (VS Code)",
+            Self::Zed => "Zed",
+        }
+    }
+}
+
+/// Transport mode used when injecting Waystone into an AI agent config.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTransport {
+    #[default]
+    Stdio,
+    Http,
+}
+
+/// Detected status of an AI agent on the local Windows PC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStatus {
+    pub kind: AgentKind,
+    pub display_name: String,
+    pub installed: bool,
+    pub connected: bool,
+    pub config_path: String,
+    pub config_exists: bool,
+    pub transport: AgentTransport,
+    pub supports_http: bool,
+    pub router_skill_installed: bool,
+    pub router_skill_supported: bool,
+    pub detection_reason: String,
+    pub extra: BTreeMap<String, String>,
+}

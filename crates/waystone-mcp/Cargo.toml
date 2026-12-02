@@ -1,0 +1,28 @@
+[package]
+name = "waystone-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+sha2.workspace = true
+base64.workspace = true
+url.workspace = true
+uuid.workspace = true
+rand.workspace = true
+which.workspace = true
+windows.workspace = true
+tracing.workspace = true
+waystone-core = { path = "../waystone-core" }
+waystone-skills = { path = "../waystone-skills" }
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

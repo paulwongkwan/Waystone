@@ -1,0 +1,16 @@
+[package]
+name = "waystone-agents"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+which.workspace = true
+tracing.workspace = true
+waystone-core = { path = "../waystone-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

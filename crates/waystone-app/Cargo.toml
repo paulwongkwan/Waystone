@@ -1,0 +1,28 @@
+[package]
+name = "waystone-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "waystone"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+windows.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+slint = { version = "1.14", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std"] }
+waystone-core = { path = "../waystone-core" }
+waystone-skills = { path = "../waystone-skills" }
+waystone-mcp = { path = "../waystone-mcp" }
+waystone-agents = { path = "../waystone-agents" }
+waystone-server = { path = "../waystone-server" }
+
+[build-dependencies]
+slint-build = "1.14"

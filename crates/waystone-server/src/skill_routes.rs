@@ -1,0 +1,316 @@
+use axum::extract::{Path, RawQuery, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use waystone_skills::{SkillFilter, SkillListQuery, SortBy, SortOrder, ValidationError};
+
+use crate::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/skills", get(list_skills_handler))
+        .route("/api/skills/stats", get(stats_handler))
+        .route("/api/skills/owners", get(owners_handler))
+        .route("/api/skills/metadata", post(batch_metadata_handler))
+        .route("/api/skills/facets", get(facets_handler))
+        .route("/api/skills/{*qualifiedName}", get(get_skill_handler))
+}
+
+fn parse_filter_and_query(raw: Option<&str>) -> (SkillListQuery, bool) {
+    let mut query = SkillListQuery::default();
+    let mut include_content = false;
+    let Some(qs) = raw else {
+        return (query, include_content);
+    };
+
+    for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+        let key = k.as_ref();
+        let val = v.trim();
+        match key {
+            "q" | "query" if !val.is_empty() => query.filter.q = Some(val.to_string()),
+            "tag" | "tags" if !val.is_empty() => query.filter.tags.push(val.to_string()),
+            "category" if !val.is_empty() => query.filter.category = Some(val.to_string()),
+            "owner" if !val.is_empty() => query.filter.owner = Some(val.to_string()),
+            "plugin" if !val.is_empty() => query.filter.plugin = Some(val.to_string()),
+            "source" if !val.is_empty() => query.filter.source = Some(val.to_string()),
+            "available" | "available_only" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    query.filter.available_only = Some(b);
+                }
+            }
+            "sort" => {
+                if val.eq_ignore_ascii_case("usage") {
+                    query.sort = SortBy::Usage;
+                } else if val.eq_ignore_ascii_case("name") {
+                    query.sort = SortBy::Name;
+                }
+            }
+            "order" => {
+                if val.eq_ignore_ascii_case("asc") {
+                    query.order = Some(SortOrder::Asc);
+                } else if val.eq_ignore_ascii_case("desc") {
+                    query.order = Some(SortOrder::Desc);
+                }
+            }
+            "page" => {
+                if let Ok(p) = val.parse::<usize>() {
+                    query.page = p.max(1);
+                }
+            }
+            "page_size" | "limit" | "per_page" => {
+                if let Ok(ps) = val.parse::<usize>() {
+                    query.page_size = ps.clamp(1, 100);
+                }
+            }
+            "include_content" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    include_content = b;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (query, include_content)
+}
+
+async fn list_skills_handler(
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let (query, _) = parse_filter_and_query(raw.as_deref());
+    match state.gateway.skills().list_skills(&query) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_skill_handler(
+    State(state): State<AppState>,
+    Path(raw_qname): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let (_, include_content) = parse_filter_and_query(raw.as_deref());
+    let decoded = url::form_urlencoded::parse(format!("x={raw_qname}").as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or(raw_qname);
+    let qname = decoded.trim_start_matches('/').to_string();
+
+    match state.gateway.skills().get_skill(&qname, include_content, false) {
+        Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Skill `{qname}` not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn stats_handler(State(state): State<AppState>) -> Response {
+    match state.gateway.skills().get_stats() {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn owners_handler(State(state): State<AppState>) -> Response {
+    match state.gateway.skills().list_owners() {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchMetadataRequest {
+    #[serde(alias = "qualifiedNames", alias = "names")]
+    qualified_names: Vec<String>,
+}
+
+async fn batch_metadata_handler(
+    State(state): State<AppState>,
+    Json(req): Json<BatchMetadataRequest>,
+) -> Response {
+    match state.gateway.skills().batch_metadata(req.qualified_names) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(ValidationError::BadRequest(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn facets_handler(
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let (query, _) = parse_filter_and_query(raw.as_deref());
+    let filter: SkillFilter = query.filter;
+    match state.gateway.skills().get_facets(&filter) {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+    use tower::ServiceExt;
+    use waystone_core::{AppConfig, Database, SecretVault};
+    use waystone_mcp::McpGateway;
+
+    use crate::build_router;
+
+    fn test_router() -> Router {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+        let (tx, _) = broadcast::channel(8);
+        build_router(AppState {
+            gateway: Arc::clone(&gw),
+            oauth_events: tx,
+        })
+    }
+
+    #[tokio::test]
+    async fn skill_api_routes_all_work_without_collision() {
+        let app = test_router();
+
+        // 1. GET /api/skills with repeated tags (OR semantics)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills?tag=time&tag=fetch&sort=name&page=1&page_size=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let list_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list_json["total"].as_u64().unwrap(), 2);
+
+        // 2. GET /api/skills/{qualifiedName}
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/waystone/timezone-scheduling?include_content=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. GET /api/skills/stats
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. GET /api/skills/owners
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/owners")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. POST /api/skills/metadata (valid & invalid)
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/skills/metadata")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"qualified_names":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let good_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/skills/metadata")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"qualified_names":["waystone/timezone-scheduling","waystone/timezone-scheduling","missing/one"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_resp.status(), StatusCode::OK);
+
+        // 6. GET /api/skills/facets
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/facets?tag=time&tag=fetch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let fbody = resp.into_body().collect().await.unwrap().to_bytes();
+        let fjson: serde_json::Value = serde_json::from_slice(&fbody).unwrap();
+        assert_eq!(fjson["total_matching"].as_u64().unwrap(), 2);
+    }
+}

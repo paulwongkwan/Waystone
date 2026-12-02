@@ -1,0 +1,935 @@
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use tokio::runtime::Handle;
+use waystone_agents::{connect_agent, detect_all_agents, disconnect_agent};
+use waystone_core::{AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime};
+use waystone_mcp::{detect_chrome_path, launch_in_chrome, McpGateway};
+use waystone_skills::{
+    import_json_catalog, sync_skill_directories, SkillFilter, SkillListQuery, SortBy,
+};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+use crate::tray::{spawn_windows_tray, TrayEvent};
+
+slint::include_modules!();
+
+pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()> {
+    let ui = WaystoneWindow::new()?;
+    let selected_tags: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+
+    // Setup Windows System Tray
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
+    spawn_windows_tray(tray_tx);
+
+    let ui_weak_tray = ui.as_weak();
+    let gw_quit = Arc::clone(&gateway);
+    let rt_quit = rt_handle.clone();
+    let tray_timer = slint::Timer::default();
+    tray_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(200),
+        move || {
+            while let Ok(ev) = tray_rx.try_recv() {
+                match ev {
+                    TrayEvent::ShowWindow => {
+                        if let Some(w) = ui_weak_tray.upgrade() {
+                            let _ = w.show();
+                        }
+                    }
+                    TrayEvent::QuitApp => {
+                        rt_quit.block_on(gw_quit.shutdown_all());
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+            }
+        },
+    );
+
+    // Close button hides window to tray if minimize_to_tray is enabled
+    {
+        let gw_close = Arc::clone(&gateway);
+        let rt_close = rt_handle.clone();
+        let ui_weak = ui.as_weak();
+        ui.window().on_close_requested(move || {
+            if gw_close.config_snapshot().minimize_to_tray {
+                if let Some(w) = ui_weak.upgrade() {
+                    let _ = w.hide();
+                }
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
+                rt_close.block_on(gw_close.shutdown_all());
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    // Helper closures to refresh all UI sections cleanly
+    let refresh_dashboard = {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let cfg = gw.config_snapshot();
+            let agents = detect_all_agents(&cfg);
+            let installed_agents = agents.iter().filter(|a| a.installed).count() as i32;
+            let connected_agents = agents.iter().filter(|a| a.connected).count() as i32;
+
+            let enabled_ids = gw.enabled_plugin_ids();
+            let tools_count = gw.db().count_tools_for_plugins(&enabled_ids).unwrap_or(0) as i32;
+            let running_children = rt.block_on(gw.running_stdio_count()) as i32;
+            let stats = gw.skills().get_stats().ok();
+            let ram_mb = current_working_set_mb();
+            let chrome = detect_chrome_path(cfg.chrome_path.as_deref())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Not found (will use default browser)".into());
+
+            w.set_gateway_url(format!("http://127.0.0.1:{}", cfg.port).into());
+            w.set_ram_usage_mb(format!("{ram_mb:.1} MB").into());
+            w.set_installed_agents_count(installed_agents);
+            w.set_connected_agents_count(connected_agents);
+            w.set_enabled_plugins_count(enabled_ids.len() as i32);
+            w.set_running_children_count(running_children);
+            w.set_indexed_tools_count(tools_count);
+            w.set_indexed_skills_count(stats.as_ref().map(|s| s.total_skills as i32).unwrap_or(0));
+            w.set_skill_owners_count(stats.as_ref().map(|s| s.total_owners as i32).unwrap_or(0));
+            w.set_detected_chrome_status(chrome.into());
+
+            w.set_setting_port(cfg.port.to_string().into());
+            w.set_setting_idle_secs(cfg.idle_timeout_secs.to_string().into());
+            w.set_setting_minimize_to_tray(cfg.minimize_to_tray);
+            w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
+
+            let logs = gw.db().recent_audit_logs(60).unwrap_or_default();
+            let audit_rows: Vec<AuditRow> = logs
+                .into_iter()
+                .map(|l| AuditRow {
+                    ts: l.ts.into(),
+                    kind: l.kind.into(),
+                    target: l.target.into(),
+                    plugin: l.plugin_id.unwrap_or_default().into(),
+                    duration_ms: l.duration_ms as i32,
+                    ok: l.ok,
+                    message: l.message.into(),
+                })
+                .collect();
+            w.set_audit_logs(ModelRc::new(VecModel::from(audit_rows)));
+        }
+    };
+
+    let refresh_agents = {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let cfg = gw.config_snapshot();
+            let list = detect_all_agents(&cfg);
+            let rows: Vec<AgentRow> = list
+                .into_iter()
+                .map(|a| AgentRow {
+                    id: a.kind.as_str().into(),
+                    display_name: a.display_name.into(),
+                    installed: a.installed,
+                    connected: a.connected,
+                    config_path: a.config_path.into(),
+                    transport: match a.transport {
+                        AgentTransport::Stdio => "stdio".into(),
+                        AgentTransport::Http => "http".into(),
+                    },
+                    supports_http: a.supports_http,
+                    router_skill_installed: a.router_skill_installed,
+                    router_skill_supported: a.router_skill_supported,
+                    detection_reason: a.detection_reason.into(),
+                })
+                .collect();
+            w.set_agents(ModelRc::new(VecModel::from(rows)));
+        }
+    };
+
+    let refresh_plugins = {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let search = w.get_plugin_search().to_string().to_lowercase();
+            let kind = w.get_plugin_filter_kind().to_string();
+            let states = rt.block_on(gw.plugin_states());
+
+            let rows: Vec<PluginRow> = states
+                .into_iter()
+                .filter(|s| {
+                    let matches_search = search.is_empty()
+                        || s.manifest.id.to_lowercase().contains(&search)
+                        || s.manifest.name.to_lowercase().contains(&search)
+                        || s.manifest.description.to_lowercase().contains(&search);
+                    let matches_kind = match kind.as_str() {
+                        "Built-in" => matches!(s.manifest.runtime, PluginRuntime::Builtin),
+                        "Local (npx/uvx)" => matches!(s.manifest.runtime, PluginRuntime::Stdio { .. }),
+                        "Remote / OAuth" => matches!(s.manifest.runtime, PluginRuntime::RemoteHttp { .. }),
+                        "Custom" => s.manifest.custom,
+                        _ => true,
+                    };
+                    matches_search && matches_kind
+                })
+                .map(|s| {
+                    let runtime_label = match &s.manifest.runtime {
+                        PluginRuntime::Builtin => "Built-in",
+                        PluginRuntime::Stdio { command, .. } if command == "npx" || command == "uvx" => {
+                            "Stdio (npx/uvx)"
+                        }
+                        PluginRuntime::Stdio { .. } => "Stdio",
+                        PluginRuntime::RemoteHttp { .. } => "Remote",
+                    };
+                    let has_secret_key = matches!(
+                        &s.manifest.runtime,
+                        PluginRuntime::RemoteHttp {
+                            auth_mode: AuthMode::OAuth2 { .. } | AuthMode::BearerSecret { .. },
+                            ..
+                        }
+                    ) || matches!(&s.manifest.runtime, PluginRuntime::Stdio { env_keys, .. } if !env_keys.is_empty());
+
+                    PluginRow {
+                        id: s.manifest.id.clone().into(),
+                        name: s.manifest.name.into(),
+                        description: s.manifest.description.into(),
+                        category: s.manifest.category.into(),
+                        runtime_label: runtime_label.into(),
+                        enabled: s.enabled,
+                        keep_warm: s.keep_warm,
+                        running: s.running,
+                        runtime_found: s.runtime_found,
+                        requires_oauth: s.requires_oauth,
+                        oauth_signed_in: s.oauth_signed_in,
+                        has_secret_key,
+                        is_filesystem: s.manifest.id == "filesystem",
+                        indexed_tools: s.indexed_tools as i32,
+                        bundled_skills: s.manifest.bundled_skill_names.len() as i32,
+                        last_error: s.last_error.unwrap_or_default().into(),
+                    }
+                })
+                .collect();
+
+            w.set_plugins(ModelRc::new(VecModel::from(rows)));
+        }
+    };
+
+    let refresh_skills = {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        let tags_state = Arc::clone(&selected_tags);
+        move || {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let q = w.get_skill_search().to_string();
+            let cat_sel = w.get_skill_selected_category().to_string();
+            let owner_sel = w.get_skill_selected_owner().to_string();
+            let sort_sel = w.get_skill_sort_by().to_string();
+            let tags_vec: Vec<String> = tags_state.lock().unwrap().iter().cloned().collect();
+
+            let category = match cat_sel.as_str() {
+                "" | "All Categories" => None,
+                "Uncategorized" => Some(waystone_skills::catalog::UNCATEGORIZED_FILTER.to_string()),
+                other => Some(other.to_string()),
+            };
+            let owner = match owner_sel.as_str() {
+                "" | "All Owners" => None,
+                other => Some(other.to_string()),
+            };
+
+            let filter = SkillFilter {
+                q: if q.trim().is_empty() { None } else { Some(q) },
+                tags: tags_vec.clone(),
+                category,
+                owner,
+                plugin: None,
+                source: None,
+                available_only: None,
+            };
+            let list_q = SkillListQuery {
+                filter: filter.clone(),
+                sort: if sort_sel == "Usage" {
+                    SortBy::Usage
+                } else {
+                    SortBy::Name
+                },
+                order: None,
+                page: 1,
+                page_size: 100,
+            };
+
+            if let Ok(list) = gw.skills().list_skills(&list_q) {
+                let rows: Vec<SkillRow> = list
+                    .items
+                    .into_iter()
+                    .map(|s| SkillRow {
+                        qualified_name: s.qualified_name.into(),
+                        name: s.name.into(),
+                        owner: s.owner.into(),
+                        description: s.description.into(),
+                        category: s.category.unwrap_or_else(|| "Uncategorized".into()).into(),
+                        tags_csv: s.tags.join(", ").into(),
+                        available: s.available,
+                        usage_count: s.usage_count as i32,
+                    })
+                    .collect();
+                w.set_skills(ModelRc::new(VecModel::from(rows)));
+            }
+
+            if let Ok(facets) = gw.skills().get_facets(&filter) {
+                w.set_skill_total_matching(facets.total_matching as i32);
+                w.set_skill_uncategorized_count(facets.uncategorized_count as i32);
+
+                let selected_set = tags_state.lock().unwrap();
+                let tag_rows: Vec<FacetTagRow> = facets
+                    .tags
+                    .into_iter()
+                    .take(25)
+                    .map(|t| FacetTagRow {
+                        selected: selected_set.contains(&t.name),
+                        name: t.name.into(),
+                        count: t.count as i32,
+                    })
+                    .collect();
+                w.set_skill_tag_facets(ModelRc::new(VecModel::from(tag_rows)));
+            }
+
+            // Populate unfiltered category and owner dropdown options
+            if let Ok(all_facets) = gw.skills().get_facets(&SkillFilter::default()) {
+                let mut cats: Vec<SharedString> = vec!["All Categories".into(), "Uncategorized".into()];
+                for c in all_facets.categories {
+                    cats.push(c.name.into());
+                }
+                w.set_skill_categories(ModelRc::new(VecModel::from(cats)));
+
+                let mut owners: Vec<SharedString> = vec!["All Owners".into()];
+                for o in all_facets.owners {
+                    owners.push(o.name.into());
+                }
+                w.set_skill_owners(ModelRc::new(VecModel::from(owners)));
+            }
+        }
+    };
+
+    // Initial UI population
+    refresh_dashboard();
+    refresh_agents();
+    refresh_plugins();
+    refresh_skills();
+
+    // Wire Callbacks
+    {
+        let rd = refresh_dashboard.clone();
+        let ra = refresh_agents.clone();
+        let rp = refresh_plugins.clone();
+        let rs = refresh_skills.clone();
+        ui.on_refresh_all(move || {
+            rd();
+            ra();
+            rp();
+            rs();
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_copy_text(move |txt| {
+            let s = txt.to_string();
+            let _ = copy_to_windows_clipboard(&s);
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Copied to clipboard: {s}").into());
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_hide_to_tray(move || {
+            if let Some(w) = ui_weak.upgrade() {
+                let _ = w.hide();
+            }
+        });
+    }
+
+    {
+        let ra = refresh_agents.clone();
+        let rd = refresh_dashboard.clone();
+        ui.on_rescan_agents(move || {
+            ra();
+            rd();
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_set_show_undetected_agents(move |v| {
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_show_undetected_agents(v);
+            }
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ra = refresh_agents.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_agent_connection(move |agent_id, connect| {
+            let Some(kind) = parse_agent_kind(&agent_id) else { return };
+            let cfg = gw.config_snapshot();
+            let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+            let res = if connect {
+                connect_agent(kind, &exe, cfg.port, pref.transport, pref.install_router_skill)
+            } else {
+                disconnect_agent(kind)
+            };
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(
+                            if connect {
+                                format!("Connected Waystone to {}", kind.display_name())
+                            } else {
+                                format!("Removed Waystone from {}", kind.display_name())
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Agent update failed: {e}").into());
+                    }
+                }
+            }
+            ra();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ra = refresh_agents.clone();
+        ui.on_set_agent_transport(move |agent_id, mode| {
+            let transport = if mode == "http" {
+                AgentTransport::Http
+            } else {
+                AgentTransport::Stdio
+            };
+            let _ = gw.update_config(|cfg| {
+                cfg.agent_prefs.entry(agent_id.to_string()).or_default().transport = transport;
+            });
+            // If currently connected, re-inject with the new transport
+            if let Some(kind) = parse_agent_kind(&agent_id) {
+                let cfg = gw.config_snapshot();
+                let agents = detect_all_agents(&cfg);
+                if agents.iter().any(|a| a.kind == kind && a.connected) {
+                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+                    let _ = connect_agent(kind, &exe, cfg.port, transport, pref.install_router_skill);
+                }
+            }
+            ra();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ra = refresh_agents.clone();
+        ui.on_toggle_agent_router_skill(move |agent_id, install| {
+            let _ = gw.update_config(|cfg| {
+                cfg.agent_prefs
+                    .entry(agent_id.to_string())
+                    .or_default()
+                    .install_router_skill = install;
+            });
+            if let Some(kind) = parse_agent_kind(&agent_id) {
+                let cfg = gw.config_snapshot();
+                let agents = detect_all_agents(&cfg);
+                if agents.iter().any(|a| a.kind == kind && a.connected) {
+                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+                    let _ = connect_agent(kind, &exe, cfg.port, pref.transport, install);
+                }
+            }
+            ra();
+        });
+    }
+
+    // Plugin callbacks
+    {
+        let rp = refresh_plugins.clone();
+        ui.on_filter_plugins(move |_, _| {
+            rp();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_plugin_enabled(move |pid, enabled| {
+            let res = rt.block_on(gw.set_plugin_enabled(&pid, enabled));
+            if let Some(w) = ui_weak.upgrade() {
+                if let Err(e) = res {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(format!("Failed toggling plugin `{pid}`: {e}").into());
+                } else {
+                    w.set_banner_is_error(false);
+                    w.set_status_banner(
+                        format!(
+                            "Plugin `{pid}` {}",
+                            if enabled { "enabled" } else { "disabled" }
+                        )
+                        .into(),
+                    );
+                }
+            }
+            rp();
+            rs();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rp = refresh_plugins.clone();
+        ui.on_toggle_plugin_keep_warm(move |pid, keep_warm| {
+            let _ = gw.update_config(|cfg| {
+                cfg.plugins.entry(pid.to_string()).or_default().keep_warm = keep_warm;
+            });
+            rp();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_refresh_plugin_tools(move |pid| {
+            let res = rt.block_on(gw.refresh_plugin_tools(&pid));
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(count) => {
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(format!("Indexed {count} tools from `{pid}`").into());
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Refresh `{pid}` failed: {e}").into());
+                    }
+                }
+            }
+            rp();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_start_plugin_oauth(move |pid| {
+            let res = rt.block_on(gw.start_plugin_oauth(&pid));
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(_) => {
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(
+                            format!("Opened Google Chrome for `{pid}` OAuth login. Complete login in Chrome and click Refresh.")
+                                .into(),
+                        );
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("OAuth launch failed for `{pid}`: {e}").into());
+                    }
+                }
+            }
+            rp();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rp = refresh_plugins.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_sign_out_plugin_oauth(move |pid| {
+            let _ = gw.vault().remove_oauth_token(&pid);
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Signed out OAuth token for `{pid}`").into());
+            }
+            rp();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_open_plugin_config(move |pid| {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let cfg = gw.config_snapshot();
+            let dirs = cfg
+                .plugins
+                .get(pid.as_str())
+                .map(|c| c.allowed_dirs.join(";"))
+                .unwrap_or_default();
+            let pname = gw
+                .all_manifests()
+                .into_iter()
+                .find(|m| m.id == pid.as_str())
+                .map(|m| m.name)
+                .unwrap_or_else(|| pid.to_string());
+            w.set_selected_plugin_id(pid);
+            w.set_selected_plugin_name(pname.into());
+            w.set_selected_plugin_secret_input("".into());
+            w.set_selected_plugin_dirs_input(dirs.into());
+            w.set_show_plugin_config(true);
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_save_plugin_config(move |pid, secret_val, dirs_val| {
+            let dirs: Vec<String> = dirs_val
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+
+            let _ = gw.update_config(|cfg| {
+                let entry = cfg.plugins.entry(pid.to_string()).or_default();
+                if !dirs.is_empty() {
+                    entry.allowed_dirs = dirs;
+                }
+            });
+
+            let trimmed_sec = secret_val.trim();
+            if !trimmed_sec.is_empty() {
+                if let Some(manifest) = gw.all_manifests().into_iter().find(|m| m.id == pid.as_str()) {
+                    match manifest.runtime {
+                        PluginRuntime::RemoteHttp {
+                            auth_mode: AuthMode::OAuth2 { .. },
+                            ..
+                        } => {
+                            let _ = gw.vault().set(format!("pat:{pid}"), trimmed_sec);
+                        }
+                        PluginRuntime::RemoteHttp {
+                            auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                            ..
+                        } => {
+                            let _ = gw.vault().set(format!("secret:{pid}:{secret_key}"), trimmed_sec);
+                        }
+                        PluginRuntime::Stdio { env_keys, .. } => {
+                            if let Some(k) = env_keys.first() {
+                                let _ = gw.vault().set(format!("secret:{pid}:{k}"), trimmed_sec);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let _ = rt.block_on(gw.refresh_plugin_tools(&pid));
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_show_plugin_config(false);
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Saved configuration for `{pid}`").into());
+            }
+            rp();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_custom_plugin(move |id, name, mode, cmd, args_str, url, oauth| {
+            let pid = id.trim().to_string();
+            let pname = if name.trim().is_empty() {
+                pid.clone()
+            } else {
+                name.trim().to_string()
+            };
+            if pid.is_empty() {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner("Custom plugin ID cannot be empty".into());
+                }
+                return;
+            }
+
+            let runtime = if mode == "Remote HTTP" {
+                PluginRuntime::RemoteHttp {
+                    url: url.trim().to_string(),
+                    auth_mode: if oauth {
+                        AuthMode::OAuth2 {
+                            scopes: vec![],
+                            client_id: None,
+                            authorization_endpoint: None,
+                            token_endpoint: None,
+                        }
+                    } else {
+                        AuthMode::None
+                    },
+                }
+            } else {
+                let args = args_str
+                    .split_whitespace()
+                    .map(ToString::to_string)
+                    .collect();
+                PluginRuntime::Stdio {
+                    command: cmd.trim().to_string(),
+                    args,
+                    env_keys: vec![],
+                }
+            };
+
+            let manifest = PluginManifest {
+                id: pid.clone(),
+                name: pname,
+                description: "User-added custom MCP plugin".into(),
+                category: "Custom".into(),
+                runtime,
+                default_enabled: true,
+                custom: true,
+                bundled_skill_names: vec![],
+            };
+
+            let _ = gw.update_config(|cfg| {
+                cfg.custom_plugins.retain(|m| m.id != pid);
+                cfg.custom_plugins.push(manifest);
+                cfg.plugins.entry(pid.clone()).or_default().enabled = true;
+            });
+            let _ = rt.block_on(gw.refresh_plugin_tools(&pid));
+
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_show_add_custom_plugin(false);
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Added custom plugin `{pid}`").into());
+            }
+            rp();
+            rd();
+        });
+    }
+
+    // Skill Catalog callbacks
+    {
+        let rs = refresh_skills.clone();
+        ui.on_search_skills_changed(rs);
+    }
+
+    {
+        let tags_state = Arc::clone(&selected_tags);
+        let rs = refresh_skills.clone();
+        ui.on_toggle_skill_tag(move |tag| {
+            {
+                let mut set = tags_state.lock().unwrap();
+                let t = tag.to_string();
+                if !set.remove(&t) {
+                    set.insert(t);
+                }
+            }
+            rs();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_select_skill(move |qname| {
+            let Some(w) = ui_weak.upgrade() else { return };
+            if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
+                w.set_selected_skill_qname(detail.qualified_name.into());
+                w.set_selected_skill_meta(
+                    format!(
+                        "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Rev: {}",
+                        detail.owner,
+                        detail.category.as_deref().unwrap_or("Uncategorized"),
+                        detail.tags.join(", "),
+                        detail.files.len(),
+                        detail.usage_count,
+                        detail.freshness.catalog_revision
+                    )
+                    .into(),
+                );
+                w.set_selected_skill_content(detail.content.unwrap_or_default().into());
+            }
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_skill_folder(move |dir_str| {
+            let trimmed = dir_str.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            let cfg = gw
+                .update_config(|c| {
+                    if !c.watched_skill_dirs.iter().any(|d| d.eq_ignore_ascii_case(&trimmed)) {
+                        c.watched_skill_dirs.push(trimmed.clone());
+                    }
+                })
+                .unwrap_or_else(|_| gw.config_snapshot());
+            let count = sync_skill_directories(gw.db(), &cfg.watched_skill_dirs).unwrap_or(0);
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Synced watched folders ({count} skills indexed)").into());
+            }
+            rs();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_import_skill_catalog(move |path_str| {
+            let p = PathBuf::from(path_str.trim());
+            let res = import_json_catalog(gw.db(), &p);
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(n) => {
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(format!("Imported {n} skills from {}", p.display()).into());
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Catalog import failed: {e}").into());
+                    }
+                }
+            }
+            rs();
+            rd();
+        });
+    }
+
+    // Settings callbacks
+    {
+        let gw = Arc::clone(&gateway);
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_save_settings(move |port_str, idle_str, min_tray, chrome_str| {
+            let port = port_str.trim().parse::<u16>().unwrap_or(47200);
+            let idle = idle_str.trim().parse::<u64>().unwrap_or(300).max(30);
+            let chrome = chrome_str.trim().to_string();
+            let _ = gw.update_config(|c| {
+                c.port = port;
+                c.idle_timeout_secs = idle;
+                c.minimize_to_tray = min_tray;
+                c.chrome_path = if chrome.is_empty() { None } else { Some(chrome) };
+            });
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(
+                    "Settings saved (restart Waystone if you changed the HTTP port).".into(),
+                );
+            }
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_test_chrome_launch(move || {
+            let cfg = gw.config_snapshot();
+            let url = format!("http://127.0.0.1:{}/health", cfg.port);
+            let res = launch_in_chrome(&url, cfg.chrome_path.as_deref());
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(()) => {
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(format!("Launched Chrome to {url}").into());
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Failed to launch Chrome: {e}").into());
+                    }
+                }
+            }
+        });
+    }
+
+    ui.run()?;
+    rt_handle.block_on(gateway.shutdown_all());
+    Ok(())
+}
+
+fn parse_agent_kind(id: &str) -> Option<AgentKind> {
+    match id {
+        "claude-code" => Some(AgentKind::ClaudeCode),
+        "claude-desktop" => Some(AgentKind::ClaudeDesktop),
+        "vs-code" => Some(AgentKind::VsCode),
+        "cursor" => Some(AgentKind::Cursor),
+        "windsurf" => Some(AgentKind::Windsurf),
+        "gemini-cli" => Some(AgentKind::GeminiCli),
+        "antigravity" => Some(AgentKind::Antigravity),
+        "codex" => Some(AgentKind::Codex),
+        "cline" => Some(AgentKind::Cline),
+        "zed" => Some(AgentKind::Zed),
+        _ => None,
+    }
+}
+
+fn current_working_set_mb() -> f64 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
+            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+fn copy_to_windows_clipboard(text: &str) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT_ID: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        OpenClipboard(None).map_err(|e| anyhow::anyhow!("OpenClipboard failed: {e}"))?;
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0));
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
+}

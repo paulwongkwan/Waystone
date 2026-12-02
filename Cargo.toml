@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/waystone-core",
+    "crates/waystone-skills",
+    "crates/waystone-mcp",
+    "crates/waystone-agents",
+    "crates/waystone-server",
+    "crates/waystone-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Waystone Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+toml = "0.8"
+toml_edit = "0.22"
+tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "io-std", "process", "macros", "net"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1.11", features = ["v4"] }
+sha2 = "0.10"
+base64 = "0.22"
+url = "2.5"
+notify = "7.0"
+which = "7.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+tempfile = "3.14"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_DataExchange",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

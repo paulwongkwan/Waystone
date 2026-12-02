@@ -1,0 +1,329 @@
+use anyhow::Result;
+use waystone_core::{waystone_data_dir, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime};
+use waystone_skills::parse_skill_markdown;
+
+struct EmbeddedSkill {
+    plugin_id: &'static str,
+    rel_dir: &'static str,
+    markdown: &'static str,
+}
+
+const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
+    EmbeddedSkill {
+        plugin_id: "filesystem",
+        rel_dir: "safe-workspace-exploration",
+        markdown: include_str!("../../../assets/default-plugins/filesystem/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "fetch",
+        rel_dir: "web-doc-research",
+        markdown: include_str!("../../../assets/default-plugins/fetch/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "time",
+        rel_dir: "timezone-scheduling",
+        markdown: include_str!("../../../assets/default-plugins/time/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "windows-diagnostics",
+        rel_dir: "windows-env-triage",
+        markdown: include_str!("../../../assets/default-plugins/windows-diagnostics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "memory",
+        rel_dir: "knowledge-graph-memory",
+        markdown: include_str!("../../../assets/default-plugins/memory/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "sequential-thinking",
+        rel_dir: "structured-problem-solving",
+        markdown: include_str!("../../../assets/default-plugins/sequential-thinking/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "context7",
+        rel_dir: "live-library-docs",
+        markdown: include_str!("../../../assets/default-plugins/context7/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "playwright",
+        rel_dir: "browser-e2e-automation",
+        markdown: include_str!("../../../assets/default-plugins/playwright/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "git",
+        rel_dir: "git-history-and-diff-review",
+        markdown: include_str!("../../../assets/default-plugins/git/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "cloudflare-docs",
+        rel_dir: "cloudflare-docs-lookup",
+        markdown: include_str!("../../../assets/default-plugins/cloudflare-docs/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "github",
+        rel_dir: "github-pr-review",
+        markdown: include_str!("../../../assets/default-plugins/github/pr-review/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "github",
+        rel_dir: "github-issue-triage",
+        markdown: include_str!("../../../assets/default-plugins/github/issue-triage/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "linear",
+        rel_dir: "linear-issue-workflow",
+        markdown: include_str!("../../../assets/default-plugins/linear/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "notion",
+        rel_dir: "notion-knowledge-sync",
+        markdown: include_str!("../../../assets/default-plugins/notion/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "sentry",
+        rel_dir: "sentry-error-triage",
+        markdown: include_str!("../../../assets/default-plugins/sentry/SKILL.md"),
+    },
+];
+
+/// Returns the 14 curated Docker-MCP-Toolkit-style plugins for native Windows.
+pub fn default_plugins() -> Vec<PluginManifest> {
+    vec![
+        PluginManifest {
+            id: "filesystem".into(),
+            name: "Filesystem (Built-in Rust)".into(),
+            description: "Safe sandboxed read, list, search, and metadata tools for local Windows directories.".into(),
+            category: "Core".into(),
+            runtime: PluginRuntime::Builtin,
+            default_enabled: true,
+            custom: false,
+            bundled_skill_names: vec!["waystone/safe-workspace-exploration".into()],
+        },
+        PluginManifest {
+            id: "fetch".into(),
+            name: "Web Fetch (Built-in Rust)".into(),
+            description: "Fetch HTTP/HTTPS pages and convert HTML cleanly into stripped Markdown/text.".into(),
+            category: "Web".into(),
+            runtime: PluginRuntime::Builtin,
+            default_enabled: true,
+            custom: false,
+            bundled_skill_names: vec!["waystone/web-doc-research".into()],
+        },
+        PluginManifest {
+            id: "time".into(),
+            name: "Time & Timezones (Built-in Rust)".into(),
+            description: "Current UTC/local clock and IANA timezone conversions.".into(),
+            category: "Utilities".into(),
+            runtime: PluginRuntime::Builtin,
+            default_enabled: true,
+            custom: false,
+            bundled_skill_names: vec!["waystone/timezone-scheduling".into()],
+        },
+        PluginManifest {
+            id: "windows-diagnostics".into(),
+            name: "Windows Diagnostics (Built-in Rust)".into(),
+            description: "Read-only Windows OS/RAM stats, process list, clipboard text, and port check.".into(),
+            category: "Windows".into(),
+            runtime: PluginRuntime::Builtin,
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/windows-env-triage".into()],
+        },
+        PluginManifest {
+            id: "memory".into(),
+            name: "Memory Knowledge Graph".into(),
+            description: "Official MCP persistent entity/relation knowledge graph server (npx).".into(),
+            category: "Memory".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()],
+                env_keys: vec!["MEMORY_FILE_PATH".into()],
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/knowledge-graph-memory".into()],
+        },
+        PluginManifest {
+            id: "sequential-thinking".into(),
+            name: "Sequential Thinking".into(),
+            description: "Official MCP structured reflective reasoning server (npx).".into(),
+            category: "Reasoning".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "npx".into(),
+                args: vec![
+                    "-y".into(),
+                    "@modelcontextprotocol/server-sequential-thinking".into(),
+                ],
+                env_keys: vec![],
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/structured-problem-solving".into()],
+        },
+        PluginManifest {
+            id: "context7".into(),
+            name: "Context7 Library Docs".into(),
+            description: "Up-to-date framework & SDK documentation lookup via Upstash Context7 (npx).".into(),
+            category: "Docs".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+                env_keys: vec!["CONTEXT7_API_KEY".into()],
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/live-library-docs".into()],
+        },
+        PluginManifest {
+            id: "playwright".into(),
+            name: "Playwright Browser Automation".into(),
+            description: "Automated Chromium/Edge driving, DOM snapshots, and E2E testing (npx).".into(),
+            category: "Browser".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "@playwright/mcp".into()],
+                env_keys: vec![],
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/browser-e2e-automation".into()],
+        },
+        PluginManifest {
+            id: "git".into(),
+            name: "Git Repository Tools".into(),
+            description: "Official Python uvx Git server for status, commit logs, and diffs.".into(),
+            category: "VCS".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "uvx".into(),
+                args: vec!["mcp-server-git".into()],
+                env_keys: vec![],
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/git-history-and-diff-review".into()],
+        },
+        PluginManifest {
+            id: "cloudflare-docs".into(),
+            name: "Cloudflare Docs (Remote)".into(),
+            description: "Official Cloudflare developer documentation remote Streamable HTTP MCP.".into(),
+            category: "Docs".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://docs.mcp.cloudflare.com/mcp".into(),
+                auth_mode: AuthMode::None,
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/cloudflare-docs-lookup".into()],
+        },
+        PluginManifest {
+            id: "github".into(),
+            name: "GitHub (Remote OAuth / PAT)".into(),
+            description: "Official GitHub Copilot MCP for PRs, issues, repositories, and Actions.".into(),
+            category: "VCS".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://api.githubcopilot.com/mcp/".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec!["repo".into(), "read:user".into()],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec![
+                "waystone/github-pr-review".into(),
+                "waystone/github-issue-triage".into(),
+            ],
+        },
+        PluginManifest {
+            id: "linear".into(),
+            name: "Linear (Remote OAuth)".into(),
+            description: "Official Linear remote MCP server for issues, cycles, and projects.".into(),
+            category: "Productivity".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.linear.app/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec!["read".into(), "write".into()],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/linear-issue-workflow".into()],
+        },
+        PluginManifest {
+            id: "notion".into(),
+            name: "Notion (Remote OAuth)".into(),
+            description: "Official Notion remote MCP server for pages, wikis, and databases.".into(),
+            category: "Productivity".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.notion.com/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/notion-knowledge-sync".into()],
+        },
+        PluginManifest {
+            id: "sentry".into(),
+            name: "Sentry (Remote OAuth)".into(),
+            description: "Official Sentry remote MCP server for issue traces and error triage.".into(),
+            category: "Observability".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.sentry.dev/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/sentry-error-triage".into()],
+        },
+    ]
+}
+
+/// Syncs bundled plugin `SKILL.md` files into `%APPDATA%\Waystone\plugins\...` and SQLite.
+/// Skills belonging to disabled plugins remain indexed with `available = false`.
+pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: &[PluginManifest]) -> Result<()> {
+    let base_dir = waystone_data_dir().join("plugins");
+
+    for item in BUNDLED_SKILLS {
+        let plugin_enabled = manifests
+            .iter()
+            .find(|m| m.id == item.plugin_id)
+            .map(|m| config.is_plugin_enabled(&m.id, m.default_enabled))
+            .unwrap_or(false);
+
+        let skill_dir = base_dir.join(item.plugin_id).join("skills").join(item.rel_dir);
+        let skill_file = skill_dir.join("SKILL.md");
+        let _ = std::fs::create_dir_all(&skill_dir);
+        if !skill_file.exists() {
+            let _ = std::fs::write(&skill_file, item.markdown);
+        }
+
+        let entry = parse_skill_markdown(
+            item.markdown,
+            item.rel_dir,
+            "waystone",
+            "plugin:bundled",
+            Some(skill_file.to_string_lossy().into_owned()),
+            Some(item.plugin_id.to_string()),
+            plugin_enabled,
+            Some(item.markdown.to_string()),
+        )?;
+        db.upsert_skill(&entry)?;
+    }
+    db.bump_catalog_revision(None)?;
+    Ok(())
+}

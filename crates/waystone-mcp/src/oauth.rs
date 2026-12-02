@@ -1,0 +1,532 @@
+use anyhow::{Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::Utc;
+use rand::{distributions::Alphanumeric, Rng};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use url::Url;
+use waystone_core::{OAuthTokenBundle, SecretVault};
+use windows::core::PCWSTR;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ,
+};
+
+#[derive(Debug, Clone)]
+pub struct PendingOAuth {
+    pub plugin_id: String,
+    pub code_verifier: String,
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub redirect_uri: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProtectedResourceMeta {
+    #[serde(default)]
+    authorization_servers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthServerMeta {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    #[serde(default)]
+    registration_endpoint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DcrResponse {
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenEndpointResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct OAuthManager {
+    vault: SecretVault,
+    http: reqwest::Client,
+    pending: Arc<Mutex<HashMap<String, PendingOAuth>>>,
+}
+
+impl OAuthManager {
+    pub fn new(vault: SecretVault) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent("Waystone/0.1")
+            .build()
+            .unwrap_or_default();
+        Self {
+            vault,
+            http,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn vault(&self) -> &SecretVault {
+        &self.vault
+    }
+
+    /// Discovers OAuth 2.1 metadata (RFC 9728 / RFC 8414), performs Dynamic Client Registration
+    /// (RFC 7591) when needed, generates PKCE S256 parameters, and opens Chrome directly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_chrome_login(
+        &self,
+        plugin_id: &str,
+        resource_url: &str,
+        port: u16,
+        scopes: &[String],
+        configured_client_id: Option<&str>,
+        configured_auth_ep: Option<&str>,
+        configured_token_ep: Option<&str>,
+        chrome_override: Option<&str>,
+    ) -> Result<String> {
+        let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+        let meta = self
+            .discover_auth_server(resource_url, configured_auth_ep, configured_token_ep)
+            .await?;
+
+        let (client_id, client_secret) = if let Some(cid) = configured_client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            (cid.to_string(), None)
+        } else if let Some(reg_ep) = &meta.registration_endpoint {
+            self.register_client(reg_ep, &redirect_uri)
+                .await
+                .unwrap_or_else(|_| ("waystone-desktop".to_string(), None))
+        } else {
+            ("waystone-desktop".to_string(), None)
+        };
+
+        let code_verifier = generate_random_token(64);
+        let code_challenge = pkce_s256(&code_verifier);
+        let state = generate_random_token(32);
+
+        let mut auth_url = Url::parse(&meta.authorization_endpoint)
+            .context("Invalid OAuth authorization_endpoint URL")?;
+        {
+            let mut qp = auth_url.query_pairs_mut();
+            qp.append_pair("response_type", "code");
+            qp.append_pair("client_id", &client_id);
+            qp.append_pair("redirect_uri", &redirect_uri);
+            qp.append_pair("code_challenge", &code_challenge);
+            qp.append_pair("code_challenge_method", "S256");
+            qp.append_pair("state", &state);
+            if !scopes.is_empty() {
+                qp.append_pair("scope", &scopes.join(" "));
+            }
+        }
+
+        {
+            let mut guard = self
+                .pending
+                .lock()
+                .map_err(|_| anyhow::anyhow!("OAuth pending lock poisoned"))?;
+            // Purge expired pending flows (> 10 minutes).
+            guard.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(600));
+            guard.insert(
+                state,
+                PendingOAuth {
+                    plugin_id: plugin_id.to_string(),
+                    code_verifier,
+                    token_endpoint: meta.token_endpoint,
+                    client_id,
+                    client_secret,
+                    redirect_uri,
+                    created_at: Instant::now(),
+                },
+            );
+        }
+
+        let auth_url_str = auth_url.to_string();
+        launch_in_chrome(&auth_url_str, chrome_override)?;
+        Ok(auth_url_str)
+    }
+
+    /// Completes the loopback OAuth callback (`code` + `state`), exchanges for tokens,
+    /// and persists them encrypted in the Windows DPAPI vault.
+    pub async fn handle_callback(&self, code: &str, state: &str) -> Result<String> {
+        let pending = {
+            let mut guard = self
+                .pending
+                .lock()
+                .map_err(|_| anyhow::anyhow!("OAuth pending lock poisoned"))?;
+            guard.remove(state)
+        }
+        .context("Unknown or expired OAuth state parameter")?;
+
+        let mut form = vec![
+            ("grant_type", "authorization_code".to_string()),
+            ("code", code.to_string()),
+            ("redirect_uri", pending.redirect_uri.clone()),
+            ("client_id", pending.client_id.clone()),
+            ("code_verifier", pending.code_verifier.clone()),
+        ];
+        if let Some(ref sec) = pending.client_secret {
+            form.push(("client_secret", sec.clone()));
+        }
+
+        let resp = self
+            .http
+            .post(&pending.token_endpoint)
+            .header("Accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+            .context("Failed calling OAuth token endpoint")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("OAuth token exchange failed ({status}): {body}");
+        }
+
+        let tok: TokenEndpointResponse = resp
+            .json()
+            .await
+            .context("Invalid JSON from OAuth token endpoint")?;
+
+        let expires_at_unix = tok
+            .expires_in
+            .map(|secs| Utc::now().timestamp() + secs.max(0));
+        let bundle = OAuthTokenBundle {
+            access_token: tok.access_token,
+            refresh_token: tok.refresh_token,
+            token_type: tok.token_type,
+            expires_at_unix,
+            scope: tok.scope,
+            client_id: Some(pending.client_id),
+            client_secret: pending.client_secret,
+            token_endpoint: Some(pending.token_endpoint),
+        };
+
+        self.vault.set_oauth_token(&pending.plugin_id, &bundle)?;
+        Ok(pending.plugin_id)
+    }
+
+    /// Returns a valid access token for `plugin_id`, refreshing automatically if near expiry.
+    pub async fn get_valid_access_token(&self, plugin_id: &str) -> Result<Option<String>> {
+        let Some(bundle) = self.vault.get_oauth_token(plugin_id) else {
+            return Ok(None);
+        };
+        let needs_refresh = bundle
+            .expires_at_unix
+            .map(|exp| Utc::now().timestamp() + 60 >= exp)
+            .unwrap_or(false);
+
+        if !needs_refresh {
+            return Ok(Some(bundle.access_token));
+        }
+
+        if let (Some(refresh_tok), Some(token_ep), Some(client_id)) = (
+            bundle.refresh_token.as_deref(),
+            bundle.token_endpoint.as_deref(),
+            bundle.client_id.as_deref(),
+        ) {
+            let mut form = vec![
+                ("grant_type", "refresh_token".to_string()),
+                ("refresh_token", refresh_tok.to_string()),
+                ("client_id", client_id.to_string()),
+            ];
+            if let Some(ref sec) = bundle.client_secret {
+                form.push(("client_secret", sec.clone()));
+            }
+            if let Ok(resp) = self
+                .http
+                .post(token_ep)
+                .header("Accept", "application/json")
+                .form(&form)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(tok) = resp.json::<TokenEndpointResponse>().await {
+                        let new_bundle = OAuthTokenBundle {
+                            access_token: tok.access_token.clone(),
+                            refresh_token: tok.refresh_token.or(bundle.refresh_token),
+                            token_type: tok.token_type.or(bundle.token_type),
+                            expires_at_unix: tok
+                                .expires_in
+                                .map(|secs| Utc::now().timestamp() + secs.max(0)),
+                            scope: tok.scope.or(bundle.scope),
+                            client_id: bundle.client_id,
+                            client_secret: bundle.client_secret,
+                            token_endpoint: bundle.token_endpoint,
+                        };
+                        let _ = self.vault.set_oauth_token(plugin_id, &new_bundle);
+                        return Ok(Some(tok.access_token));
+                    }
+                }
+            }
+        }
+
+        Ok(Some(bundle.access_token))
+    }
+
+    async fn discover_auth_server(
+        &self,
+        resource_url: &str,
+        configured_auth_ep: Option<&str>,
+        configured_token_ep: Option<&str>,
+    ) -> Result<AuthServerMeta> {
+        if let (Some(a), Some(t)) = (configured_auth_ep, configured_token_ep) {
+            return Ok(AuthServerMeta {
+                authorization_endpoint: a.to_string(),
+                token_endpoint: t.to_string(),
+                registration_endpoint: None,
+            });
+        }
+
+        let parsed = Url::parse(resource_url).context("Invalid remote MCP URL")?;
+        let origin = format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or_default(),
+            parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
+        );
+
+        // 1. Try RFC 9728 Protected Resource Metadata
+        let mut issuer_candidates = Vec::new();
+        let prm_url = format!("{origin}/.well-known/oauth-protected-resource");
+        if let Ok(resp) = self.http.get(&prm_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(prm) = resp.json::<ProtectedResourceMeta>().await {
+                    issuer_candidates.extend(prm.authorization_servers);
+                }
+            }
+        }
+        issuer_candidates.push(origin.clone());
+
+        // 2. Try RFC 8414 Authorization Server Metadata
+        for issuer in issuer_candidates {
+            let issuer_trimmed = issuer.trim_end_matches('/');
+            let as_url = format!("{issuer_trimmed}/.well-known/oauth-authorization-server");
+            if let Ok(resp) = self.http.get(&as_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(meta) = resp.json::<AuthServerMeta>().await {
+                        return Ok(meta);
+                    }
+                }
+            }
+        }
+
+        anyhow::bail!(
+            "Could not discover OAuth 2.1 metadata for `{resource_url}` via RFC 9728/8414"
+        )
+    }
+
+    async fn register_client(
+        &self,
+        registration_endpoint: &str,
+        redirect_uri: &str,
+    ) -> Result<(String, Option<String>)> {
+        let body = serde_json::json!({
+            "client_name": "Waystone Windows Gateway",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        });
+        let resp = self
+            .http
+            .post(registration_endpoint)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("DCR failed with status {}", resp.status());
+        }
+        let dcr: DcrResponse = resp.json().await?;
+        Ok((dcr.client_id, dcr.client_secret))
+    }
+}
+
+pub fn pkce_s256(verifier: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
+}
+
+fn generate_random_token(len: usize) -> String {
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(len)
+        .map(char::from)
+        .collect()
+}
+
+/// Detects `chrome.exe` on Windows using override -> Registry App Paths -> standard folders.
+pub fn detect_chrome_path(override_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Some(p) = read_reg_app_path(
+            root,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+        ) {
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let env_candidates = [
+        std::env::var_os("ProgramFiles")
+            .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
+        std::env::var_os("ProgramFiles(x86)")
+            .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
+    ];
+    env_candidates
+        .into_iter()
+        .flatten()
+        .find(|cand| cand.is_file())
+}
+
+fn read_reg_app_path(root: HKEY, subkey: &str) -> Option<PathBuf> {
+    let wide: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR::null(),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut byte_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let end = buf[..u16_len]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(u16_len);
+        let path_str = String::from_utf16_lossy(&buf[..end]);
+        let trimmed = path_str.trim_matches('"').trim();
+        if Path::new(trimmed).is_file() {
+            Some(PathBuf::from(trimmed))
+        } else {
+            None
+        }
+    }
+}
+
+/// Opens `url` in Google Chrome directly on Windows (falling back to default browser if missing).
+pub fn launch_in_chrome(url: &str, chrome_override: Option<&str>) -> Result<()> {
+    if let Some(chrome) = detect_chrome_path(chrome_override) {
+        std::process::Command::new(chrome)
+            .arg(url)
+            .spawn()
+            .context("Failed to launch Google Chrome")?;
+    } else {
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .context("Failed to open browser URL")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::Query, routing::post, Json, Router};
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn pkce_s256_produces_expected_rfc7636_challenge() {
+        // RFC 7636 Appendix B test vector
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_s256(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_exchanges_code_and_persists_dpapi_tokens() {
+        let app = Router::new().route(
+            "/token",
+            post(|axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                assert_eq!(form.get("grant_type").unwrap(), "authorization_code");
+                assert_eq!(form.get("code").unwrap(), "auth_code_123");
+                Json(serde_json::json!({
+                    "access_token": "live_access_tok",
+                    "refresh_token": "live_refresh_tok",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mgr = OAuthManager::new(vault.clone());
+        {
+            let mut guard = mgr.pending.lock().unwrap();
+            guard.insert(
+                "state_xyz".into(),
+                PendingOAuth {
+                    plugin_id: "linear".into(),
+                    code_verifier: "verifier_abc".into(),
+                    token_endpoint: format!("http://{addr}/token"),
+                    client_id: "cid".into(),
+                    client_secret: None,
+                    redirect_uri: "http://127.0.0.1:47200/oauth/callback".into(),
+                    created_at: Instant::now(),
+                },
+            );
+        }
+
+        let plugin_id = mgr.handle_callback("auth_code_123", "state_xyz").await.unwrap();
+        assert_eq!(plugin_id, "linear");
+        let saved = vault.get_oauth_token("linear").unwrap();
+        assert_eq!(saved.access_token, "live_access_tok");
+        assert_eq!(
+            mgr.get_valid_access_token("linear").await.unwrap().as_deref(),
+            Some("live_access_tok")
+        );
+        let _ = Query::<HashMap<String, String>>;
+    }
+}

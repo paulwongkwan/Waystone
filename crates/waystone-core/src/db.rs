@@ -1,0 +1,571 @@
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::config::waystone_data_dir;
+use crate::models::{
+    AuditLogEntry, CatalogFreshness, SkillFileEntry, SkillIndexEntry, ToolRecord,
+};
+
+/// Thread-safe embedded SQLite wrapper configured for ultra-low RAM (2 MB cache cap).
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open_default() -> Result<Self> {
+        let path = waystone_data_dir().join("waystone.db");
+        Self::open_path(&path)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_conn(conn)
+    }
+
+    pub fn open_path(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
+        Self::init_conn(conn)
+    }
+
+    fn init_conn(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -2000;
+            PRAGMA temp_store = FILE;
+            PRAGMA mmap_size = 0;
+            PRAGMA foreign_keys = ON;
+            ",
+        )?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS tools_cache (
+                qualified_name TEXT PRIMARY KEY,
+                plugin_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                input_schema TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tools_plugin ON tools_cache(plugin_id);
+
+            CREATE TABLE IF NOT EXISTS skills (
+                qualified_name TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                name_lower TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                description TEXT NOT NULL,
+                category TEXT,
+                version TEXT,
+                license TEXT,
+                plugin_id TEXT,
+                source TEXT NOT NULL,
+                skill_path TEXT,
+                inline_content TEXT,
+                available INTEGER NOT NULL DEFAULT 1,
+                usage_count INTEGER NOT NULL DEFAULT 0,
+                last_used_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_skills_name_lower ON skills(name_lower, qualified_name);
+            CREATE INDEX IF NOT EXISTS idx_skills_usage ON skills(usage_count DESC, name_lower ASC, qualified_name ASC);
+            CREATE INDEX IF NOT EXISTS idx_skills_owner ON skills(owner);
+            CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category);
+            CREATE INDEX IF NOT EXISTS idx_skills_plugin ON skills(plugin_id);
+
+            CREATE TABLE IF NOT EXISTS skill_tags (
+                qualified_name TEXT NOT NULL,
+                tag TEXT NOT NULL,
+                PRIMARY KEY (qualified_name, tag),
+                FOREIGN KEY (qualified_name) REFERENCES skills(qualified_name) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_tags_tag ON skill_tags(tag);
+
+            CREATE TABLE IF NOT EXISTS skill_files (
+                qualified_name TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                PRIMARY KEY (qualified_name, rel_path),
+                FOREIGN KEY (qualified_name) REFERENCES skills(qualified_name) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS catalog_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                plugin_id TEXT,
+                duration_ms INTEGER NOT NULL,
+                ok INTEGER NOT NULL,
+                message TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.ensure_catalog_meta_defaults()?;
+        Ok(db)
+    }
+
+    pub fn with_conn<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        let guard = self.conn.lock().map_err(|_| anyhow::anyhow!("DB mutex poisoned"))?;
+        f(&guard)
+    }
+
+    pub fn with_conn_mut<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T>,
+    {
+        let mut guard = self.conn.lock().map_err(|_| anyhow::anyhow!("DB mutex poisoned"))?;
+        f(&mut guard)
+    }
+
+    fn ensure_catalog_meta_defaults(&self) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO catalog_meta(key, value) VALUES ('catalog_revision', '1')",
+                [],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO catalog_meta(key, value) VALUES ('indexed_at', ?1)",
+                params![now],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO catalog_meta(key, value) VALUES ('sources_count', '0')",
+                [],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO catalog_meta(key, value) VALUES ('stale', '0')",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn bump_catalog_revision(&self, sources_count: Option<usize>) -> Result<CatalogFreshness> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|c| {
+            let rev: u64 = c
+                .query_row(
+                    "SELECT value FROM catalog_meta WHERE key='catalog_revision'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+                + 1;
+            c.execute(
+                "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES ('catalog_revision', ?1)",
+                params![rev.to_string()],
+            )?;
+            c.execute(
+                "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES ('indexed_at', ?1)",
+                params![now],
+            )?;
+            c.execute(
+                "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES ('stale', '0')",
+                [],
+            )?;
+            if let Some(sc) = sources_count {
+                c.execute(
+                    "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES ('sources_count', ?1)",
+                    params![sc.to_string()],
+                )?;
+            }
+            Self::read_freshness_conn(c)
+        })
+    }
+
+    pub fn set_catalog_stale(&self, stale: bool) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES ('stale', ?1)",
+                params![if stale { "1" } else { "0" }],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_freshness(&self) -> Result<CatalogFreshness> {
+        self.with_conn(Self::read_freshness_conn)
+    }
+
+    pub fn read_freshness_conn(c: &Connection) -> Result<CatalogFreshness> {
+        let get = |k: &str| -> Result<Option<String>> {
+            Ok(c.query_row(
+                "SELECT value FROM catalog_meta WHERE key=?1",
+                params![k],
+                |r| r.get(0),
+            )
+            .optional()?)
+        };
+        let indexed_at = get("indexed_at")?.unwrap_or_else(|| Utc::now().to_rfc3339());
+        let catalog_revision = get("catalog_revision")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let sources_count = get("sources_count")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let stale = get("stale")?.map(|s| s == "1").unwrap_or(false);
+        Ok(CatalogFreshness {
+            indexed_at,
+            catalog_revision,
+            stale,
+            sources_count,
+        })
+    }
+
+    pub fn replace_plugin_tools(&self, plugin_id: &str, tools: &[ToolRecord]) -> Result<()> {
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM tools_cache WHERE plugin_id=?1", params![plugin_id])?;
+            for t in tools {
+                let schema_str = serde_json::to_string(&t.input_schema)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO tools_cache
+                     (qualified_name, plugin_id, tool_name, description, input_schema, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        t.qualified_name,
+                        t.plugin_id,
+                        t.tool_name,
+                        t.description,
+                        schema_str,
+                        t.updated_at
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn list_tools_for_plugins(&self, enabled_plugins: &[String]) -> Result<Vec<ToolRecord>> {
+        if enabled_plugins.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|c| {
+            let placeholders = std::iter::repeat_n("?", enabled_plugins.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT qualified_name, plugin_id, tool_name, description, input_schema, updated_at
+                 FROM tools_cache WHERE plugin_id IN ({placeholders})
+                 ORDER BY qualified_name ASC"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let params_iter = rusqlite::params_from_iter(enabled_plugins.iter());
+            let rows = stmt.query_map(params_iter, |row| {
+                let schema_str: String = row.get(4)?;
+                let schema = serde_json::from_str(&schema_str)
+                    .unwrap_or_else(|_| serde_json::json!({"type": "object"}));
+                Ok(ToolRecord {
+                    qualified_name: row.get(0)?,
+                    plugin_id: row.get(1)?,
+                    tool_name: row.get(2)?,
+                    description: row.get(3)?,
+                    input_schema: schema,
+                    updated_at: row.get(5)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_tool_by_qualified_name(&self, qname: &str) -> Result<Option<ToolRecord>> {
+        self.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT qualified_name, plugin_id, tool_name, description, input_schema, updated_at
+                 FROM tools_cache WHERE qualified_name=?1",
+                params![qname],
+                |row| {
+                    let schema_str: String = row.get(4)?;
+                    let schema = serde_json::from_str(&schema_str)
+                        .unwrap_or_else(|_| serde_json::json!({"type": "object"}));
+                    Ok(ToolRecord {
+                        qualified_name: row.get(0)?,
+                        plugin_id: row.get(1)?,
+                        tool_name: row.get(2)?,
+                        description: row.get(3)?,
+                        input_schema: schema,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+    }
+
+    pub fn count_tools_for_plugins(&self, enabled_plugins: &[String]) -> Result<usize> {
+        if enabled_plugins.is_empty() {
+            return Ok(0);
+        }
+        self.with_conn(|c| {
+            let placeholders = std::iter::repeat_n("?", enabled_plugins.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT COUNT(*) FROM tools_cache WHERE plugin_id IN ({placeholders})"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let count: i64 = stmt.query_row(rusqlite::params_from_iter(enabled_plugins.iter()), |r| {
+                r.get(0)
+            })?;
+            Ok(count.max(0) as usize)
+        })
+    }
+
+    pub fn upsert_skill(&self, entry: &SkillIndexEntry) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let name_lower = entry.name.to_lowercase();
+        let cat = entry
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO skills (
+                    qualified_name, name, name_lower, owner, description, category,
+                    version, license, plugin_id, source, skill_path, inline_content,
+                    available, usage_count, last_used_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, NULL, ?14)
+                ON CONFLICT(qualified_name) DO UPDATE SET
+                    name = excluded.name,
+                    name_lower = excluded.name_lower,
+                    owner = excluded.owner,
+                    description = excluded.description,
+                    category = excluded.category,
+                    version = excluded.version,
+                    license = excluded.license,
+                    plugin_id = excluded.plugin_id,
+                    source = excluded.source,
+                    skill_path = excluded.skill_path,
+                    inline_content = excluded.inline_content,
+                    available = excluded.available,
+                    updated_at = excluded.updated_at",
+                params![
+                    entry.qualified_name,
+                    entry.name,
+                    name_lower,
+                    entry.owner,
+                    entry.description,
+                    cat,
+                    entry.version,
+                    entry.license,
+                    entry.plugin_id,
+                    entry.source,
+                    entry.skill_path,
+                    entry.inline_content,
+                    if entry.available { 1 } else { 0 },
+                    now,
+                ],
+            )?;
+
+            tx.execute(
+                "DELETE FROM skill_tags WHERE qualified_name=?1",
+                params![entry.qualified_name],
+            )?;
+            for tag in &entry.tags {
+                let norm = tag.trim().to_lowercase();
+                if !norm.is_empty() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO skill_tags(qualified_name, tag) VALUES (?1, ?2)",
+                        params![entry.qualified_name, norm],
+                    )?;
+                }
+            }
+
+            tx.execute(
+                "DELETE FROM skill_files WHERE qualified_name=?1",
+                params![entry.qualified_name],
+            )?;
+            for f in &entry.files {
+                tx.execute(
+                    "INSERT OR REPLACE INTO skill_files(qualified_name, rel_path, size_bytes, sha256)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![entry.qualified_name, f.rel_path, f.size_bytes as i64, f.sha256],
+                )?;
+            }
+
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_skills_by_source_not_in(
+        &self,
+        source: &str,
+        keep_qnames: &[String],
+    ) -> Result<()> {
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            if keep_qnames.is_empty() {
+                tx.execute("DELETE FROM skills WHERE source=?1", params![source])?;
+            } else {
+                let placeholders = std::iter::repeat_n("?", keep_qnames.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "DELETE FROM skills WHERE source=? AND qualified_name NOT IN ({placeholders})"
+                );
+                let mut all_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + keep_qnames.len());
+                all_params.push(&source);
+                for q in keep_qnames {
+                    all_params.push(q);
+                }
+                tx.execute(&sql, all_params.as_slice())?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn set_plugin_skills_availability(&self, plugin_id: &str, available: bool) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE skills SET available=?1 WHERE plugin_id=?2",
+                params![if available { 1 } else { 0 }, plugin_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_skill_files(c: &Connection, qname: &str) -> Result<Vec<SkillFileEntry>> {
+        let mut stmt = c.prepare(
+            "SELECT rel_path, size_bytes, sha256 FROM skill_files
+             WHERE qualified_name=?1 ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![qname], |r| {
+            Ok(SkillFileEntry {
+                rel_path: r.get(0)?,
+                size_bytes: r.get::<_, i64>(1)?.max(0) as u64,
+                sha256: r.get(2)?,
+            })
+        })?;
+        let mut files = Vec::new();
+        for r in rows {
+            files.push(r?);
+        }
+        Ok(files)
+    }
+
+    pub fn get_skill_tags(c: &Connection, qname: &str) -> Result<Vec<String>> {
+        let mut stmt =
+            c.prepare("SELECT tag FROM skill_tags WHERE qualified_name=?1 ORDER BY tag ASC")?;
+        let rows = stmt.query_map(params![qname], |r| r.get(0))?;
+        let mut tags = Vec::new();
+        for r in rows {
+            tags.push(r?);
+        }
+        Ok(tags)
+    }
+
+    pub fn log_audit(
+        &self,
+        kind: &str,
+        target: &str,
+        plugin_id: Option<&str>,
+        duration_ms: i64,
+        ok: bool,
+        message: &str,
+    ) -> Result<()> {
+        let ts = Utc::now().to_rfc3339();
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO audit_logs (ts, kind, target, plugin_id, duration_ms, ok, message)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    ts,
+                    kind,
+                    target,
+                    plugin_id,
+                    duration_ms,
+                    if ok { 1 } else { 0 },
+                    message
+                ],
+            )?;
+            c.execute(
+                "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 500)",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn recent_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, ts, kind, target, plugin_id, duration_ms, ok, message
+                 FROM audit_logs ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], |r| {
+                Ok(AuditLogEntry {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    kind: r.get(2)?,
+                    target: r.get(3)?,
+                    plugin_id: r.get(4)?,
+                    duration_ms: r.get(5)?,
+                    ok: r.get::<_, i64>(6)? != 0,
+                    message: r.get(7)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_cache_pragma_and_audit_cap() {
+        let db = Database::open_in_memory().unwrap();
+        let cache_size: i64 = db
+            .with_conn(|c| Ok(c.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(cache_size, -2000);
+
+        db.log_audit("call_tool", "time__get_current_time", Some("time"), 2, true, "ok")
+            .unwrap();
+        let logs = db.recent_audit_logs(10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].target, "time__get_current_time");
+    }
+}
