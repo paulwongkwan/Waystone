@@ -26,3 +26,4 @@ waystone-server = { path = "../waystone-server" }
 
 [build-dependencies]
 slint-build = "1.14"
+winresource = "0.1"

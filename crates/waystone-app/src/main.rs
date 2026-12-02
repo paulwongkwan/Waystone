@@ -6,6 +6,7 @@ mod tray;
 
 use anyhow::Result;
 use std::sync::Arc;
+use std::time::Duration;
 use waystone_core::{AppConfig, Database, SecretVault};
 use waystone_mcp::McpGateway;
 use waystone_skills::{start_skill_watcher, sync_skill_directories};
@@ -18,14 +19,6 @@ fn main() -> Result<()> {
         return stdio_bridge::run_stdio_bridge();
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let mut config = AppConfig::load_or_default();
     if let Some(pos) = args.iter().position(|a| a == "--port") {
         if let Some(p) = args.get(pos + 1).and_then(|s| s.parse::<u16>().ok()) {
@@ -33,6 +26,20 @@ fn main() -> Result<()> {
         }
     }
     let port = config.port;
+
+    // Single-instance check for GUI mode: if Waystone is already running on this port,
+    // ask it to restore & focus its window in the Taskbar and exit cleanly.
+    if mode != "daemon" && try_activate_existing_instance(port) {
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
 
     let db = Database::open_default()?;
     let vault = SecretVault::open_default()?;
@@ -48,21 +55,49 @@ fn main() -> Result<()> {
         .build()?;
 
     let gw_srv = Arc::clone(&gateway);
-    rt.block_on(async move {
+    let handles = rt.block_on(async move {
         gw_srv.spawn_idle_reaper();
-        let (_addr, _tx, _handle) = waystone_server::serve_localhost(gw_srv, port).await?;
-        Ok::<(), anyhow::Error>(())
+        waystone_server::serve_localhost(gw_srv, port).await
     })?;
 
     if mode == "daemon" {
         tracing::info!("Waystone daemon listening on http://127.0.0.1:{port}");
         rt.block_on(async {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         });
         return Ok(());
     }
 
-    gui::run_gui(gateway, rt.handle().clone())
+    let show_rx = handles.show_events.subscribe();
+    gui::run_gui(gateway, rt.handle().clone(), show_rx)
+}
+
+fn try_activate_existing_instance(port: u16) -> bool {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    rt.block_on(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_millis(400))
+            .build()
+        else {
+            return false;
+        };
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        let Ok(resp) = client.get(&health_url).send().await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let show_url = format!("http://127.0.0.1:{port}/app/show");
+        let _ = client.post(&show_url).send().await;
+        true
+    })
 }

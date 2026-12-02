@@ -81,9 +81,11 @@ mod tests {
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
         let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
         let (tx, _) = broadcast::channel(8);
+        let (show_tx, _) = broadcast::channel(8);
         let app = build_router(AppState {
             gateway: Arc::clone(&gw),
             oauth_events: tx,
+            show_events: show_tx,
         });
 
         let search_resp = app

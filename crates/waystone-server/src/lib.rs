@@ -3,7 +3,7 @@ pub mod oauth_routes;
 pub mod skill_routes;
 
 use anyhow::Result;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use std::net::SocketAddr;
@@ -16,15 +16,24 @@ use waystone_mcp::McpGateway;
 pub struct AppState {
     pub gateway: Arc<McpGateway>,
     pub oauth_events: broadcast::Sender<String>,
+    pub show_events: broadcast::Sender<()>,
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/app/show", post(show_window_handler))
         .merge(mcp_routes::router())
         .merge(skill_routes::router())
         .merge(oauth_routes::router())
         .with_state(state)
+}
+
+async fn show_window_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Json<serde_json::Value> {
+    let _ = state.show_events.send(());
+    Json(json!({ "ok": true }))
 }
 
 async fn health_handler(axum::extract::State(state): axum::extract::State<AppState>) -> Json<serde_json::Value> {
@@ -45,22 +54,36 @@ async fn health_handler(axum::extract::State(state): axum::extract::State<AppSta
     }))
 }
 
-pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<(SocketAddr, broadcast::Sender<String>, tokio::task::JoinHandle<()>)> {
-    let (tx, _) = broadcast::channel(32);
+pub struct ServerHandles {
+    pub addr: SocketAddr,
+    pub oauth_events: broadcast::Sender<String>,
+    pub show_events: broadcast::Sender<()>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<ServerHandles> {
+    let (oauth_tx, _) = broadcast::channel(32);
+    let (show_tx, _) = broadcast::channel(16);
     let state = AppState {
         gateway,
-        oauth_events: tx.clone(),
+        oauth_events: oauth_tx.clone(),
+        show_events: show_tx.clone(),
     };
     let app = build_router(state);
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
 
-    let handle = tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
             tracing::error!("Waystone HTTP server stopped: {err}");
         }
     });
 
-    Ok((local_addr, tx, handle))
+    Ok(ServerHandles {
+        addr: local_addr,
+        oauth_events: oauth_tx,
+        show_events: show_tx,
+        task,
+    })
 }

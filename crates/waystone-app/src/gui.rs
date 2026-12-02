@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::runtime::Handle;
+use tokio::sync::broadcast;
 use waystone_agents::{connect_agent, detect_all_agents, disconnect_agent};
 use waystone_core::{AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime};
 use waystone_mcp::{detect_chrome_path, launch_in_chrome, McpGateway};
@@ -16,43 +17,67 @@ use crate::tray::{spawn_windows_tray, TrayEvent};
 
 slint::include_modules!();
 
-pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()> {
+pub fn run_gui(
+    gateway: Arc<McpGateway>,
+    rt_handle: Handle,
+    mut show_rx: broadcast::Receiver<()>,
+) -> anyhow::Result<()> {
     let ui = WaystoneWindow::new()?;
     let selected_tags: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
 
-    // Setup Windows System Tray
+    // Setup Windows System Tray + instant event-loop wakeup thread
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
-    spawn_windows_tray(tray_tx);
+    let tray_handle = Arc::new(spawn_windows_tray(tray_tx));
 
-    let ui_weak_tray = ui.as_weak();
-    let gw_quit = Arc::clone(&gateway);
-    let rt_quit = rt_handle.clone();
-    let tray_timer = slint::Timer::default();
-    tray_timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(200),
-        move || {
-            while let Ok(ev) = tray_rx.try_recv() {
-                match ev {
-                    TrayEvent::ShowWindow => {
-                        if let Some(w) = ui_weak_tray.upgrade() {
-                            let _ = w.show();
+    {
+        let ui_weak_tray = ui.as_weak();
+        let gw_quit = Arc::clone(&gateway);
+        let rt_quit = rt_handle.clone();
+        let th_quit = Arc::clone(&tray_handle);
+        std::thread::Builder::new()
+            .name("waystone-tray-dispatch".into())
+            .spawn(move || {
+                while let Ok(ev) = tray_rx.recv() {
+                    match ev {
+                        TrayEvent::ShowWindow => {
+                            let w_copy = ui_weak_tray.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                restore_and_focus_window(&w_copy);
+                            });
+                        }
+                        TrayEvent::QuitApp => {
+                            th_quit.remove();
+                            rt_quit.block_on(gw_quit.shutdown_all());
+                            let _ = slint::invoke_from_event_loop(|| {
+                                let _ = slint::quit_event_loop();
+                            });
+                            break;
                         }
                     }
-                    TrayEvent::QuitApp => {
-                        rt_quit.block_on(gw_quit.shutdown_all());
-                        let _ = slint::quit_event_loop();
-                    }
                 }
+            })
+            .ok();
+    }
+
+    // Listen for single-instance `POST /app/show` requests to restore & focus window
+    {
+        let ui_weak_show = ui.as_weak();
+        rt_handle.spawn(async move {
+            while let Ok(()) = show_rx.recv().await {
+                let w_copy = ui_weak_show.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    restore_and_focus_window(&w_copy);
+                });
             }
-        },
-    );
+        });
+    }
 
     // Close button hides window to tray if minimize_to_tray is enabled
     {
         let gw_close = Arc::clone(&gateway);
         let rt_close = rt_handle.clone();
         let ui_weak = ui.as_weak();
+        let th_close = Arc::clone(&tray_handle);
         ui.window().on_close_requested(move || {
             if gw_close.config_snapshot().minimize_to_tray {
                 if let Some(w) = ui_weak.upgrade() {
@@ -60,7 +85,9 @@ pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()
                 }
                 slint::CloseRequestResponse::KeepWindowShown
             } else {
+                th_close.remove();
                 rt_close.block_on(gw_close.shutdown_all());
+                let _ = slint::quit_event_loop();
                 slint::CloseRequestResponse::HideWindow
             }
         });
@@ -904,9 +931,52 @@ pub fn run_gui(gateway: Arc<McpGateway>, rt_handle: Handle) -> anyhow::Result<()
         });
     }
 
-    ui.run()?;
+    ui.show()?;
+    slint::run_event_loop_until_quit()?;
+    tray_handle.remove();
     rt_handle.block_on(gateway.shutdown_all());
     Ok(())
+}
+
+fn restore_and_focus_window(ui_weak: &slint::Weak<WaystoneWindow>) {
+    if let Some(w) = ui_weak.upgrade() {
+        let _ = w.show();
+        focus_waystone_win32_window();
+    }
+}
+
+fn focus_waystone_win32_window() {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
+        SW_RESTORE, SW_SHOW,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let target_pid = lparam.0 as u32;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == target_pid {
+            let mut buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut buf);
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&buf[..len as usize]);
+                if cls == "Window Class" {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let _ = EnumWindows(Some(enum_proc), LPARAM(pid as isize));
+    }
 }
 
 fn parse_agent_kind(id: &str) -> Option<AgentKind> {

@@ -1,4 +1,5 @@
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -7,10 +8,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+    CW_USEDEFAULT, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_STRING, MSG,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_USER + 101;
@@ -24,11 +26,36 @@ pub enum TrayEvent {
     QuitApp,
 }
 
+pub struct TrayHandle {
+    hwnd: Arc<Mutex<Option<isize>>>,
+}
+
+impl TrayHandle {
+    pub fn remove(&self) {
+        if let Ok(mut guard) = self.hwnd.lock() {
+            if let Some(raw) = guard.take() {
+                unsafe {
+                    let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 static mut TRAY_TX: Option<Sender<TrayEvent>> = None;
 
 /// Starts a tiny native Win32 hidden window + System Tray icon on a dedicated thread.
-pub fn spawn_windows_tray(tx: Sender<TrayEvent>) {
-    std::thread::Builder::new()
+pub fn spawn_windows_tray(tx: Sender<TrayEvent>) -> TrayHandle {
+    let hwnd_holder = Arc::new(Mutex::new(None));
+    let hwnd_clone = Arc::clone(&hwnd_holder);
+
+    let _ = std::thread::Builder::new()
         .name("waystone-tray".into())
         .spawn(move || unsafe {
             TRAY_TX = Some(tx);
@@ -61,16 +88,34 @@ pub fn spawn_windows_tray(tx: Sender<TrayEvent>) {
                 return;
             };
 
+            if let Ok(mut guard) = hwnd_clone.lock() {
+                *guard = Some(hwnd.0 as isize);
+            }
+
+            // Load embedded icon resource ID 1 (set by winresource in build.rs)
+            let hicon = LoadImageW(
+                hinst,
+                PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: TRAY_UID,
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
                 uCallbackMessage: WM_TRAY_CALLBACK,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hIcon: hicon,
                 ..Default::default()
             };
-            let tip: Vec<u16> = "Waystone — Skill & MCP Gateway\0".encode_utf16().collect();
+            let tip: Vec<u16> = "Waystone — Skill & MCP Gateway (Click to Open)\0"
+                .encode_utf16()
+                .collect();
             let len = tip.len().min(nid.szTip.len());
             nid.szTip[..len].copy_from_slice(&tip[..len]);
 
@@ -84,8 +129,9 @@ pub fn spawn_windows_tray(tx: Sender<TrayEvent>) {
 
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             let _ = DestroyWindow(hwnd);
-        })
-        .ok();
+        });
+
+    TrayHandle { hwnd: hwnd_holder }
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -97,7 +143,7 @@ unsafe extern "system" fn tray_wnd_proc(
     match msg {
         WM_TRAY_CALLBACK => {
             let ev = lparam.0 as u32;
-            if ev == WM_LBUTTONDBLCLK {
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 if let Some(ref tx) = TRAY_TX {
                     let _ = tx.send(TrayEvent::ShowWindow);
                 }
@@ -136,6 +182,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 PostQuitMessage(0);
             }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
