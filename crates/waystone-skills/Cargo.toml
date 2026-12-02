@@ -13,8 +13,12 @@ rusqlite.workspace = true
 chrono.workspace = true
 sha2.workspace = true
 notify.workspace = true
+reqwest.workspace = true
+url.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 waystone-core = { path = "../waystone-core" }
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true

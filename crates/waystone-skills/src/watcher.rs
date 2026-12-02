@@ -86,6 +86,8 @@ struct ImportedSkillItem {
     version: Option<String>,
     license: Option<String>,
     content: Option<String>,
+    #[serde(default, alias = "sourceUrl", alias = "url")]
+    source_url: Option<String>,
 }
 
 /// Imports an external JSON array (or `{ "skills": [...] }`) catalog into SQLite.
@@ -135,6 +137,8 @@ pub fn import_json_catalog(db: &Database, path: &Path) -> Result<usize> {
             license: item.license,
             plugin_id: None,
             source: source_name.clone(),
+            source_url: item.source_url.filter(|u| !u.trim().is_empty()),
+            etag: None,
             skill_path: None,
             inline_content: item.content,
             available: true,

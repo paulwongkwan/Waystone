@@ -5,133 +5,162 @@ use waystone_skills::parse_skill_markdown;
 struct EmbeddedSkill {
     plugin_id: &'static str,
     rel_dir: &'static str,
+    repo_rel_path: &'static str,
     markdown: &'static str,
 }
+
+const WAYSTONE_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/paulwongkwan/Waystone/main/assets/default-plugins";
 
 const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     EmbeddedSkill {
         plugin_id: "filesystem",
         rel_dir: "safe-workspace-exploration",
+        repo_rel_path: "filesystem/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/filesystem/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "fetch",
         rel_dir: "web-doc-research",
+        repo_rel_path: "fetch/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/fetch/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "time",
         rel_dir: "timezone-scheduling",
+        repo_rel_path: "time/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/time/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "windows-diagnostics",
         rel_dir: "windows-env-triage",
+        repo_rel_path: "windows-diagnostics/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/windows-diagnostics/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "memory",
         rel_dir: "knowledge-graph-memory",
+        repo_rel_path: "memory/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/memory/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "sequential-thinking",
         rel_dir: "structured-problem-solving",
+        repo_rel_path: "sequential-thinking/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/sequential-thinking/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "context7",
         rel_dir: "live-library-docs",
+        repo_rel_path: "context7/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/context7/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "playwright",
         rel_dir: "browser-e2e-automation",
+        repo_rel_path: "playwright/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/playwright/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "git",
         rel_dir: "git-history-and-diff-review",
+        repo_rel_path: "git/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/git/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "cloudflare-docs",
         rel_dir: "cloudflare-docs-lookup",
+        repo_rel_path: "cloudflare-docs/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/cloudflare-docs/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "github",
         rel_dir: "github-pr-review",
+        repo_rel_path: "github/pr-review/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/github/pr-review/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "github",
         rel_dir: "github-issue-triage",
+        repo_rel_path: "github/issue-triage/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/github/issue-triage/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "linear",
         rel_dir: "linear-issue-workflow",
+        repo_rel_path: "linear/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/linear/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "notion",
         rel_dir: "notion-knowledge-sync",
+        repo_rel_path: "notion/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/notion/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "sentry",
         rel_dir: "sentry-error-triage",
+        repo_rel_path: "sentry/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/sentry/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "chrome-devtools",
         rel_dir: "chrome-devtools-debugging",
+        repo_rel_path: "chrome-devtools/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/chrome-devtools/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "cloudflare",
         rel_dir: "cloudflare-platform-ops",
+        repo_rel_path: "cloudflare/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/cloudflare/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "stripe",
         rel_dir: "stripe-payments-ops",
+        repo_rel_path: "stripe/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/stripe/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "firebase",
         rel_dir: "firebase-app-development",
+        repo_rel_path: "firebase/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/firebase/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "figma",
         rel_dir: "figma-design-to-code",
+        repo_rel_path: "figma/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/figma/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "canva",
         rel_dir: "canva-design-workflow",
+        repo_rel_path: "canva/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/canva/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "supabase",
         rel_dir: "supabase-postgres-workflow",
+        repo_rel_path: "supabase/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/supabase/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "netlify",
         rel_dir: "netlify-deploy-ops",
+        repo_rel_path: "netlify/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/netlify/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "gemini-api-docs",
         rel_dir: "gemini-api-development",
+        repo_rel_path: "gemini-api-docs/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/gemini-api-docs/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "mongodb-atlas",
         rel_dir: "mongodb-atlas-queries",
+        repo_rel_path: "mongodb-atlas/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/mongodb-atlas/SKILL.md"),
     },
 ];
@@ -526,16 +555,23 @@ pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: 
             let _ = std::fs::write(&skill_file, item.markdown);
         }
 
-        let entry = parse_skill_markdown(
-            item.markdown,
+        let effective_md = std::fs::read_to_string(&skill_file)
+            .ok()
+            .unwrap_or_else(|| item.markdown.to_string());
+
+        let mut entry = parse_skill_markdown(
+            &effective_md,
             item.rel_dir,
             "waystone",
             "plugin:bundled",
             Some(skill_file.to_string_lossy().into_owned()),
             Some(item.plugin_id.to_string()),
             plugin_enabled,
-            Some(item.markdown.to_string()),
+            Some(effective_md.clone()),
         )?;
+        if entry.source_url.is_none() {
+            entry.source_url = Some(format!("{WAYSTONE_RAW_BASE}/{}", item.repo_rel_path));
+        }
         db.upsert_skill(&entry)?;
     }
     db.bump_catalog_revision(None)?;

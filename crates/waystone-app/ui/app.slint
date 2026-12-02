@@ -48,6 +48,7 @@ export struct SkillRow {
     description: string,
     category: string,
     tags-csv: string,
+    source-url: string,
     available: bool,
     usage-count: int,
 }
@@ -263,7 +264,9 @@ export component WaystoneWindow inherits Window {
     in-out property <int> skill-uncategorized-count: 0;
     in-out property <string> selected-skill-qname: "";
     in-out property <string> selected-skill-meta: "";
+    in-out property <string> selected-skill-url: "";
     in-out property <string> selected-skill-content: "";
+    in-out property <string> add-skill-link-input: "";
     in-out property <string> add-skill-folder-input: "";
     in-out property <string> import-catalog-path-input: "";
 
@@ -297,6 +300,10 @@ export component WaystoneWindow inherits Window {
     callback search-skills-changed();
     callback toggle-skill-tag(string);
     callback select-skill(string);
+    callback add-skill-link(string);
+    callback update-skill(string);
+    callback update-all-skills();
+    callback open-skill-link(string);
     callback add-skill-folder(string);
     callback import-skill-catalog(string);
 
@@ -1002,6 +1009,10 @@ export component WaystoneWindow inherits Window {
                             bg: root.info-bg;
                             fg: root.info-fg;
                         }
+                        Button {
+                            text: "Update All Skills";
+                            clicked => { root.update-all-skills(); }
+                        }
                     }
 
                     HorizontalLayout {
@@ -1094,6 +1105,11 @@ export component WaystoneWindow inherits Window {
                                                 bg: s.available ? root.neutral-bg : root.err-bg;
                                                 fg: s.available ? root.neutral-fg : root.err-fg;
                                             }
+                                            if s.source-url != "" : Badge {
+                                                text: "Link";
+                                                bg: root.info-bg;
+                                                fg: root.info-fg;
+                                            }
                                         }
                                         Text {
                                             text: s.description;
@@ -1131,11 +1147,32 @@ export component WaystoneWindow inherits Window {
                             VerticalLayout {
                                 padding: 12px;
                                 spacing: 8px;
-                                Text {
-                                    text: root.selected-skill-qname == "" ? "Select a skill to inspect" : root.selected-skill-qname;
-                                    font-size: 15px;
-                                    font-weight: 700;
-                                    color: root.text-primary;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.selected-skill-qname == "" ? "Select a skill to inspect" : root.selected-skill-qname;
+                                        font-size: 15px;
+                                        font-weight: 700;
+                                        color: root.text-primary;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.selected-skill-qname != "" : Button {
+                                        text: "Update Skill";
+                                        primary: true;
+                                        clicked => { root.update-skill(root.selected-skill-qname); }
+                                    }
+                                    if root.selected-skill-url != "" : Button {
+                                        text: "Open Link";
+                                        clicked => { root.open-skill-link(root.selected-skill-url); }
+                                    }
+                                }
+                                if root.selected-skill-url != "" : Text {
+                                    text: "Link: " + root.selected-skill-url;
+                                    font-size: 11px;
+                                    color: root.info-fg;
                                     overflow: elide;
                                 }
                                 Text {
@@ -1154,23 +1191,27 @@ export component WaystoneWindow inherits Window {
                         }
                     }
 
-                    // Bottom Skill Source Actions (2 clean rows)
+                    // Bottom Skill Link & Local Source Actions
                     HorizontalLayout {
                         spacing: 8px;
                         LineEdit {
-                            placeholder-text: "Add local skills folder path (C:\\...)";
+                            placeholder-text: "Add Skill Link (GitHub repo/tree/blob, raw SKILL.md, or JSON URL)";
+                            text <=> root.add-skill-link-input;
+                            horizontal-stretch: 2;
+                            min-width: 0px;
+                        }
+                        Button {
+                            text: "Add Link";
+                            primary: true;
+                            clicked => { root.add-skill-link(root.add-skill-link-input); }
+                        }
+                        LineEdit {
+                            placeholder-text: "Watch local folder (C:\\...)";
                             text <=> root.add-skill-folder-input;
                             horizontal-stretch: 1;
                             min-width: 0px;
                         }
                         Button { text: "Watch Folder"; clicked => { root.add-skill-folder(root.add-skill-folder-input); } }
-                        LineEdit {
-                            placeholder-text: "Import JSON skill catalog file";
-                            text <=> root.import-catalog-path-input;
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                        }
-                        Button { text: "Import JSON"; clicked => { root.import-skill-catalog(root.import-catalog-path-input); } }
                     }
                 }
 

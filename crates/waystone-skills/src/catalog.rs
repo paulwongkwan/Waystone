@@ -206,7 +206,7 @@ impl SkillCatalog {
 
             let list_sql = format!(
                 "SELECT s.qualified_name, s.name, s.owner, s.description, s.category,
-                        s.version, s.license, s.plugin_id, s.source, s.available,
+                        s.version, s.license, s.plugin_id, s.source, s.source_url, s.available,
                         s.usage_count, s.last_used_at, s.updated_at
                  FROM skills s
                  WHERE {where_sql}
@@ -230,10 +230,11 @@ impl SkillCatalog {
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)? != 0,
-                    r.get::<_, i64>(10)?.max(0) as u64,
-                    r.get::<_, Option<String>>(11)?,
-                    r.get::<_, String>(12)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, i64>(10)? != 0,
+                    r.get::<_, i64>(11)?.max(0) as u64,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, String>(13)?,
                 ))
             })?;
 
@@ -249,6 +250,7 @@ impl SkillCatalog {
                     license,
                     plugin_id,
                     source,
+                    source_url,
                     available,
                     usage_count,
                     last_used_at,
@@ -266,6 +268,7 @@ impl SkillCatalog {
                     license,
                     plugin_id,
                     source,
+                    source_url,
                     available,
                     usage_count,
                     last_used_at,
@@ -316,8 +319,8 @@ impl SkillCatalog {
 
             let row = c.query_row(
                 "SELECT qualified_name, name, owner, description, category, version, license,
-                        plugin_id, source, skill_path, inline_content, available, usage_count,
-                        last_used_at, updated_at
+                        plugin_id, source, source_url, skill_path, inline_content, available,
+                        usage_count, last_used_at, last_synced_at, updated_at
                  FROM skills WHERE qualified_name=?1",
                 params![qualified_name],
                 |r| {
@@ -333,10 +336,12 @@ impl SkillCatalog {
                         r.get::<_, String>(8)?,
                         r.get::<_, Option<String>>(9)?,
                         r.get::<_, Option<String>>(10)?,
-                        r.get::<_, i64>(11)? != 0,
-                        r.get::<_, i64>(12)?.max(0) as u64,
-                        r.get::<_, Option<String>>(13)?,
-                        r.get::<_, String>(14)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, i64>(12)? != 0,
+                        r.get::<_, i64>(13)?.max(0) as u64,
+                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<String>>(15)?,
+                        r.get::<_, String>(16)?,
                     ))
                 },
             )?;
@@ -351,11 +356,13 @@ impl SkillCatalog {
                 license,
                 plugin_id,
                 source,
+                source_url,
                 skill_path,
                 inline_content,
                 available,
                 usage_count,
                 last_used_at,
+                last_synced_at,
                 updated_at,
             ) = row;
 
@@ -384,10 +391,12 @@ impl SkillCatalog {
                 license,
                 plugin_id,
                 source,
+                source_url,
                 skill_path,
                 available,
                 usage_count,
                 last_used_at,
+                last_synced_at,
                 updated_at,
                 files,
                 content,
@@ -556,7 +565,7 @@ impl SkillCatalog {
                 let row = c
                     .query_row(
                         "SELECT qualified_name, name, owner, description, category,
-                                version, license, plugin_id, source, available
+                                version, license, plugin_id, source, source_url, available
                          FROM skills WHERE qualified_name=?1",
                         params![qname],
                         |r| {
@@ -570,7 +579,8 @@ impl SkillCatalog {
                                 r.get::<_, Option<String>>(6)?,
                                 r.get::<_, Option<String>>(7)?,
                                 r.get::<_, String>(8)?,
-                                r.get::<_, i64>(9)? != 0,
+                                r.get::<_, Option<String>>(9)?,
+                                r.get::<_, i64>(10)? != 0,
                             ))
                         },
                     )
@@ -592,6 +602,7 @@ impl SkillCatalog {
                         license,
                         plugin_id,
                         source,
+                        source_url,
                         available,
                     )) => {
                         let tags = Database::get_skill_tags(c, &qualified_name)?;
@@ -610,6 +621,7 @@ impl SkillCatalog {
                                 license,
                                 plugin_id,
                                 source,
+                                source_url,
                                 available,
                             }),
                         });
@@ -812,6 +824,8 @@ mod tests {
                 license: Some("MIT".into()),
                 plugin_id: Some("filesystem".into()),
                 source: "local".into(),
+                source_url: None,
+                etag: None,
                 skill_path: None,
                 inline_content: Some("# Alpha".into()),
                 available: true,
@@ -832,6 +846,8 @@ mod tests {
                 license: None,
                 plugin_id: Some("github".into()),
                 source: "plugin".into(),
+                source_url: None,
+                etag: None,
                 skill_path: None,
                 inline_content: Some("# Beta".into()),
                 available: false,
@@ -848,6 +864,8 @@ mod tests {
                 license: None,
                 plugin_id: None,
                 source: "local".into(),
+                source_url: None,
+                etag: None,
                 skill_path: None,
                 inline_content: Some("# Gamma".into()),
                 available: true,
@@ -864,6 +882,8 @@ mod tests {
                 license: None,
                 plugin_id: None,
                 source: "local".into(),
+                source_url: None,
+                etag: None,
                 skill_path: None,
                 inline_content: Some("# Delta".into()),
                 available: true,

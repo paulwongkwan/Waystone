@@ -45,6 +45,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub watched_skill_dirs: Vec<String>,
     #[serde(default)]
+    pub linked_skill_urls: Vec<String>,
+    #[serde(default)]
     pub plugins: BTreeMap<String, PluginUserConfig>,
     #[serde(default)]
     pub custom_plugins: Vec<PluginManifest>,
@@ -84,6 +86,7 @@ impl Default for AppConfig {
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             minimize_to_tray: true,
             watched_skill_dirs: default_skill_dirs(),
+            linked_skill_urls: Vec::new(),
             plugins,
             custom_plugins: Vec::new(),
             agent_prefs: BTreeMap::new(),

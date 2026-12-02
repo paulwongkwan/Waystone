@@ -1,0 +1,767 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::time::Duration;
+use url::Url;
+use waystone_core::{waystone_data_dir, CatalogFreshness, Database, SkillFileEntry, SkillIndexEntry};
+
+use crate::parser::parse_skill_markdown;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillLinkTarget {
+    RawMarkdown {
+        raw_url: String,
+        display_url: String,
+    },
+    GitHubTree {
+        owner: String,
+        repo: String,
+        branch: Option<String>,
+        path: String,
+        display_url: String,
+    },
+    RemoteJsonCatalog {
+        url: String,
+    },
+    DirectUrl {
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillSyncReport {
+    pub url: String,
+    pub synced_skills: Vec<String>,
+    pub count: usize,
+    pub freshness: CatalogFreshness,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillUpdateResult {
+    pub qualified_name: String,
+    pub status: String, // "updated" | "unchanged" | "failed"
+    pub source_url: Option<String>,
+    pub message: String,
+    pub freshness: CatalogFreshness,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkUpdateReport {
+    pub updated: usize,
+    pub unchanged: usize,
+    pub failed: usize,
+    pub results: Vec<SkillUpdateResult>,
+    pub freshness: CatalogFreshness,
+}
+
+/// Normalizes a user-supplied URL (GitHub blob/tree/repo, raw `SKILL.md`, or JSON catalog).
+pub fn normalize_github_url(raw: &str) -> Result<SkillLinkTarget> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).with_context(|| format!("Invalid skill link URL `{trimmed}`"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        anyhow::bail!("Skill link URL must use http:// or https://");
+    }
+
+    if parsed.host_str() == Some("github.com") {
+        let segs: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+
+        if segs.len() >= 5 && segs[2] == "blob" {
+            let owner = segs[0];
+            let repo = segs[1];
+            let branch = segs[3];
+            let rest = segs[4..].join("/");
+            let raw_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rest}");
+            return Ok(SkillLinkTarget::RawMarkdown {
+                raw_url,
+                display_url: trimmed.to_string(),
+            });
+        }
+
+        if segs.len() >= 4 && segs[2] == "tree" {
+            let owner = segs[0].to_string();
+            let repo = segs[1].to_string();
+            let branch = segs[3].to_string();
+            let path = if segs.len() > 4 {
+                segs[4..].join("/")
+            } else {
+                String::new()
+            };
+            return Ok(SkillLinkTarget::GitHubTree {
+                owner,
+                repo,
+                branch: Some(branch),
+                path,
+                display_url: trimmed.to_string(),
+            });
+        }
+
+        if segs.len() == 2 {
+            let owner = segs[0].to_string();
+            let repo = segs[1].trim_end_matches(".git").to_string();
+            return Ok(SkillLinkTarget::GitHubTree {
+                owner,
+                repo,
+                branch: None,
+                path: String::new(),
+                display_url: trimmed.to_string(),
+            });
+        }
+    }
+
+    if parsed.path().to_ascii_lowercase().ends_with(".json") {
+        return Ok(SkillLinkTarget::RemoteJsonCatalog {
+            url: trimmed.to_string(),
+        });
+    }
+
+    Ok(SkillLinkTarget::DirectUrl {
+        url: trimmed.to_string(),
+    })
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .user_agent("Waystone/0.1 (Windows Skill Gateway)")
+        .build()?)
+}
+
+/// Fetches and indexes a skill link (raw `SKILL.md`, GitHub `blob`/`tree`/repo, or JSON catalog).
+pub async fn add_or_sync_skill_link(db: &Database, raw_url: &str) -> Result<SkillSyncReport> {
+    let client = build_http_client()?;
+    let target = normalize_github_url(raw_url)?;
+    let mut synced = Vec::new();
+
+    match target {
+        SkillLinkTarget::RawMarkdown { raw_url, .. } => {
+            let qname = sync_markdown_url(&client, db, &raw_url, None, "link", true, None).await?;
+            synced.push(qname);
+        }
+        SkillLinkTarget::GitHubTree {
+            owner,
+            repo,
+            branch,
+            path,
+            ..
+        } => {
+            synced = sync_github_tree(&client, db, &owner, &repo, branch.as_deref(), &path).await?;
+        }
+        SkillLinkTarget::RemoteJsonCatalog { url } => {
+            let resp = client.get(&url).send().await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {} fetching {}", resp.status(), url);
+            }
+            let body = resp.text().await?;
+            synced = import_json_str(db, &body, &url)?;
+        }
+        SkillLinkTarget::DirectUrl { url } => {
+            let resp = client.get(&url).send().await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("HTTP {} fetching {}", resp.status(), url);
+            }
+            let etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            let body = resp.text().await?;
+            let trimmed = body.trim_start();
+            if ct.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
+                synced = import_json_str(db, &body, &url)?;
+            } else {
+                let qname =
+                    save_and_upsert_markdown(db, &body, &url, etag, None, "link", true, None)?;
+                synced.push(qname);
+            }
+        }
+    }
+
+    let freshness = db.bump_catalog_revision(None)?;
+    Ok(SkillSyncReport {
+        url: raw_url.trim().to_string(),
+        count: synced.len(),
+        synced_skills: synced,
+        freshness,
+    })
+}
+
+/// Updates a single skill from its `source_url` (using conditional `If-None-Match` ETag)
+/// or reloads it from its local `skill_path` if not URL-backed.
+pub async fn update_single_skill(db: &Database, qualified_name: &str) -> Result<SkillUpdateResult> {
+    let Some(info) = db.get_skill_link_info(qualified_name)? else {
+        anyhow::bail!("Skill `{qualified_name}` not found");
+    };
+    let source_url = info.source_url;
+    let etag = info.etag;
+    let skill_path = info.skill_path;
+    let plugin_id = info.plugin_id;
+    let available = info.available;
+
+    if let Some(url) = source_url.filter(|u| !u.trim().is_empty()) {
+        let client = build_http_client()?;
+        let fetch_url = match normalize_github_url(&url)? {
+            SkillLinkTarget::RawMarkdown { raw_url, .. } => raw_url,
+            _ => url.clone(),
+        };
+
+        let mut req = client.get(&fetch_url);
+        if let Some(ref tag) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, tag.as_str());
+        }
+        let resp = req.send().await?;
+
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            db.touch_skill_synced(qualified_name, etag.as_deref())?;
+            let freshness = db.get_freshness()?;
+            return Ok(SkillUpdateResult {
+                qualified_name: qualified_name.to_string(),
+                status: "unchanged".into(),
+                source_url: Some(url),
+                message: "Up to date (304 Not Modified)".into(),
+                freshness,
+            });
+        }
+
+        if !resp.status().is_success() {
+            anyhow::bail!("HTTP {} updating `{qualified_name}` from {fetch_url}", resp.status());
+        }
+
+        let new_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let body = resp.text().await?;
+        let _ = save_and_upsert_markdown(
+            db,
+            &body,
+            &url,
+            new_etag,
+            plugin_id,
+            "link:updated",
+            available,
+            Some(qualified_name),
+        )?;
+        let freshness = db.bump_catalog_revision(None)?;
+        return Ok(SkillUpdateResult {
+            qualified_name: qualified_name.to_string(),
+            status: "updated".into(),
+            source_url: Some(url),
+            message: "Updated from source link".into(),
+            freshness,
+        });
+    }
+
+    if let Some(sp) = skill_path {
+        let path = PathBuf::from(&sp);
+        if path.is_file() {
+            let body = std::fs::read_to_string(&path)?;
+            let _ = save_and_upsert_markdown(
+                db,
+                &body,
+                "",
+                None,
+                plugin_id,
+                "local:reloaded",
+                available,
+                Some(qualified_name),
+            )?;
+            let freshness = db.bump_catalog_revision(None)?;
+            return Ok(SkillUpdateResult {
+                qualified_name: qualified_name.to_string(),
+                status: "updated".into(),
+                source_url: None,
+                message: "Reloaded from local SKILL.md".into(),
+                freshness,
+            });
+        }
+    }
+
+    let freshness = db.get_freshness()?;
+    Ok(SkillUpdateResult {
+        qualified_name: qualified_name.to_string(),
+        status: "unchanged".into(),
+        source_url: None,
+        message: "No updatable source link or local path".into(),
+        freshness,
+    })
+}
+
+/// Updates all configured skill links and all individual skills that have a `source_url`.
+pub async fn update_all_linked_skills(
+    db: &Database,
+    configured_links: &[String],
+) -> Result<BulkUpdateReport> {
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::new();
+
+    for link in configured_links {
+        if let Err(err) = add_or_sync_skill_link(db, link).await {
+            failed += 1;
+            results.push(SkillUpdateResult {
+                qualified_name: link.clone(),
+                status: "failed".into(),
+                source_url: Some(link.clone()),
+                message: err.to_string(),
+                freshness: db.get_freshness()?,
+            });
+        }
+    }
+
+    let linked = db.list_linked_skills()?;
+    for item in linked {
+        match update_single_skill(db, &item.qualified_name).await {
+            Ok(res) => {
+                if res.status == "updated" {
+                    updated += 1;
+                } else {
+                    unchanged += 1;
+                }
+                results.push(res);
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(SkillUpdateResult {
+                    qualified_name: item.qualified_name,
+                    status: "failed".into(),
+                    source_url: Some(item.source_url),
+                    message: err.to_string(),
+                    freshness: db.get_freshness()?,
+                });
+            }
+        }
+    }
+
+    let freshness = db.bump_catalog_revision(None)?;
+    Ok(BulkUpdateReport {
+        updated,
+        unchanged,
+        failed,
+        results,
+        freshness,
+    })
+}
+
+async fn sync_markdown_url(
+    client: &reqwest::Client,
+    db: &Database,
+    fetch_url: &str,
+    display_url: Option<&str>,
+    source: &str,
+    available: bool,
+    force_qname: Option<&str>,
+) -> Result<String> {
+    let resp = client.get(fetch_url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("HTTP {} fetching {}", resp.status(), fetch_url);
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let body = resp.text().await?;
+    let canonical = display_url.unwrap_or(fetch_url);
+    save_and_upsert_markdown(db, &body, canonical, etag, None, source, available, force_qname)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_and_upsert_markdown(
+    db: &Database,
+    body: &str,
+    source_url: &str,
+    etag: Option<String>,
+    plugin_id: Option<String>,
+    source: &str,
+    available: bool,
+    force_qname: Option<&str>,
+) -> Result<String> {
+    let default_name = infer_name_from_url(source_url);
+    let default_owner = infer_owner_from_url(source_url);
+    let mut entry = parse_skill_markdown(
+        body,
+        &default_name,
+        &default_owner,
+        source,
+        None,
+        plugin_id,
+        available,
+        Some(body.to_string()),
+    )?;
+
+    if let Some(fq) = force_qname {
+        entry.qualified_name = fq.to_string();
+    }
+    if !source_url.trim().is_empty() {
+        entry.source_url = Some(source_url.to_string());
+    }
+    entry.etag = etag;
+
+    // Persist on disk so `SKILL.md` body isn't kept in RAM
+    let safe_owner = sanitize_segment(&entry.owner);
+    let safe_name = sanitize_segment(&entry.name);
+    let skill_dir = waystone_data_dir()
+        .join("linked-skills")
+        .join(safe_owner)
+        .join(safe_name);
+    let _ = std::fs::create_dir_all(&skill_dir);
+    let skill_file = skill_dir.join("SKILL.md");
+    if std::fs::write(&skill_file, body).is_ok() {
+        entry.skill_path = Some(skill_file.to_string_lossy().into_owned());
+        entry.inline_content = None;
+    }
+
+    let qname = entry.qualified_name.clone();
+    db.upsert_skill(&entry)?;
+    Ok(qname)
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubContentItem {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    download_url: Option<String>,
+    url: String,
+}
+
+async fn sync_github_tree(
+    client: &reqwest::Client,
+    db: &Database,
+    owner: &str,
+    repo: &str,
+    branch: Option<&str>,
+    path: &str,
+) -> Result<Vec<String>> {
+    let mut api_url = format!("https://api.github.com/repos/{owner}/{repo}/contents");
+    if !path.is_empty() {
+        api_url.push('/');
+        api_url.push_str(path.trim_matches('/'));
+    }
+    if let Some(b) = branch {
+        api_url.push_str(&format!("?ref={b}"));
+    }
+
+    let resp = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("GitHub API HTTP {} for {}", resp.status(), api_url);
+    }
+    let items: Vec<GitHubContentItem> = resp.json().await?;
+
+    let mut synced = Vec::new();
+    if let Some(skill_item) = items
+        .iter()
+        .find(|i| i.kind == "file" && i.name.eq_ignore_ascii_case("SKILL.md"))
+    {
+        if let Some(ref dl) = skill_item.download_url {
+            let qname = sync_markdown_url(client, db, dl, Some(dl), "link:github", true, None).await?;
+            synced.push(qname);
+        }
+        return Ok(synced);
+    }
+
+    // Check immediate subdirectories (and `skills/` folder) for SKILL.md
+    for item in items.iter().filter(|i| i.kind == "dir").take(40) {
+        let sub_resp = client
+            .get(&item.url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await;
+        let Ok(sr) = sub_resp else { continue };
+        if !sr.status().is_success() {
+            continue;
+        }
+        let Ok(sub_items) = sr.json::<Vec<GitHubContentItem>>().await else {
+            continue;
+        };
+        if let Some(skill_item) = sub_items
+            .iter()
+            .find(|i| i.kind == "file" && i.name.eq_ignore_ascii_case("SKILL.md"))
+        {
+            if let Some(ref dl) = skill_item.download_url {
+                if let Ok(qname) =
+                    sync_markdown_url(client, db, dl, Some(dl), "link:github", true, None).await
+                {
+                    synced.push(qname);
+                }
+            }
+        } else {
+            // Also check one level deeper if directory was `skills/` or `default-plugins/`
+            for nested in sub_items.iter().filter(|i| i.kind == "dir").take(30) {
+                let Ok(nr) = client
+                    .get(&nested.url)
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                if !nr.status().is_success() {
+                    continue;
+                }
+                let Ok(nested_items) = nr.json::<Vec<GitHubContentItem>>().await else {
+                    continue;
+                };
+                if let Some(skill_item) = nested_items
+                    .iter()
+                    .find(|i| i.kind == "file" && i.name.eq_ignore_ascii_case("SKILL.md"))
+                {
+                    if let Some(ref dl) = skill_item.download_url {
+                        if let Ok(qname) =
+                            sync_markdown_url(client, db, dl, Some(dl), "link:github", true, None)
+                                .await
+                        {
+                            synced.push(qname);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if synced.is_empty() {
+        anyhow::bail!("No SKILL.md files found at GitHub URL `{api_url}`");
+    }
+    Ok(synced)
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteJsonSkill {
+    #[serde(alias = "qualifiedName")]
+    qualified_name: Option<String>,
+    name: String,
+    owner: Option<String>,
+    description: String,
+    category: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    version: Option<String>,
+    license: Option<String>,
+    content: Option<String>,
+    #[serde(default, alias = "sourceUrl", alias = "url")]
+    source_url: Option<String>,
+}
+
+fn import_json_str(db: &Database, raw: &str, catalog_url: &str) -> Result<Vec<String>> {
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let arr = if val.is_array() {
+        serde_json::from_value::<Vec<RemoteJsonSkill>>(val)?
+    } else if let Some(skills_val) = val.get("skills").cloned() {
+        serde_json::from_value::<Vec<RemoteJsonSkill>>(skills_val)?
+    } else {
+        anyhow::bail!("Remote JSON must be an array or an object with a `skills` array");
+    };
+
+    let mut synced = Vec::new();
+    for item in arr {
+        let owner = item
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("remote")
+            .to_string();
+        let qname = item
+            .qualified_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{owner}/{}", item.name));
+
+        let entry = SkillIndexEntry {
+            qualified_name: qname.clone(),
+            name: item.name,
+            owner,
+            description: item.description,
+            category: item.category.filter(|c| !c.trim().is_empty()),
+            tags: item.tags,
+            version: item.version,
+            license: item.license,
+            plugin_id: None,
+            source: format!("link:{catalog_url}"),
+            source_url: item.source_url.filter(|u| !u.trim().is_empty()),
+            etag: None,
+            skill_path: None,
+            inline_content: item.content,
+            available: true,
+            files: Vec::<SkillFileEntry>::new(),
+        };
+        db.upsert_skill(&entry)?;
+        synced.push(qname);
+    }
+    Ok(synced)
+}
+
+fn sanitize_segment(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        let mut h = Sha256::new();
+        h.update(s.as_bytes());
+        format!("{:x}", h.finalize())[..12].to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn infer_name_from_url(url: &str) -> String {
+    if let Ok(u) = Url::parse(url) {
+        let segs: Vec<&str> = u
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(last) = segs.last() {
+            if last.eq_ignore_ascii_case("SKILL.md") && segs.len() >= 2 {
+                return segs[segs.len() - 2].to_string();
+            }
+            return last.trim_end_matches(".md").to_string();
+        }
+    }
+    "linked-skill".to_string()
+}
+
+fn infer_owner_from_url(url: &str) -> String {
+    if let Ok(u) = Url::parse(url) {
+        if let Some(host) = u.host_str() {
+            if host == "raw.githubusercontent.com" || host == "github.com" {
+                if let Some(owner) = u.path_segments().and_then(|mut s| s.next()) {
+                    if !owner.is_empty() {
+                        return owner.to_string();
+                    }
+                }
+            }
+            return host.to_string();
+        }
+    }
+    "remote".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn normalizes_github_blob_and_tree_urls() {
+        assert_eq!(
+            normalize_github_url(
+                "https://github.com/paulwongkwan/Waystone/blob/main/assets/default-plugins/time/SKILL.md"
+            )
+            .unwrap(),
+            SkillLinkTarget::RawMarkdown {
+                raw_url: "https://raw.githubusercontent.com/paulwongkwan/Waystone/main/assets/default-plugins/time/SKILL.md".into(),
+                display_url: "https://github.com/paulwongkwan/Waystone/blob/main/assets/default-plugins/time/SKILL.md".into(),
+            }
+        );
+
+        assert_eq!(
+            normalize_github_url("https://github.com/paulwongkwan/Waystone").unwrap(),
+            SkillLinkTarget::GitHubTree {
+                owner: "paulwongkwan".into(),
+                repo: "Waystone".into(),
+                branch: None,
+                path: String::new(),
+                display_url: "https://github.com/paulwongkwan/Waystone".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn link_sync_and_conditional_etag_update_work() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let version = Arc::new(AtomicUsize::new(1));
+        let v_clone = Arc::clone(&version);
+        let app = Router::new().route(
+            "/skill/SKILL.md",
+            get(move |headers: HeaderMap| {
+                let ver = v_clone.load(Ordering::Relaxed);
+                async move {
+                    let expected_etag = format!("\"v{ver}\"");
+                    if let Some(inm) = headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if inm == expected_etag {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                    }
+                    let body = format!(
+                        "---\nname: remote-demo\nqualifiedName: acme/remote-demo\nversion: \"{ver}.0\"\ndescription: Version {ver} description\n---\n# Body v{ver}\n"
+                    );
+                    (
+                        StatusCode::OK,
+                        [(header::ETAG, expected_etag)],
+                        body,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let url = format!("http://{addr}/skill/SKILL.md");
+
+        let report = add_or_sync_skill_link(&db, &url).await.unwrap();
+        assert_eq!(report.count, 1);
+        assert_eq!(report.synced_skills, vec!["acme/remote-demo"]);
+
+        // 1st update while still v1 -> 304 Not Modified -> unchanged
+        let u1 = update_single_skill(&db, "acme/remote-demo").await.unwrap();
+        assert_eq!(u1.status, "unchanged");
+
+        // Bump server to v2 -> update_single_skill fetches new version
+        version.store(2, Ordering::Relaxed);
+        let u2 = update_single_skill(&db, "acme/remote-demo").await.unwrap();
+        assert_eq!(u2.status, "updated");
+
+        let cat = crate::SkillCatalog::new(db);
+        let detail = cat.get_skill("acme/remote-demo", true, false).unwrap().unwrap();
+        assert_eq!(detail.version.as_deref(), Some("2.0"));
+        assert_eq!(detail.source_url.as_deref(), Some(url.as_str()));
+        assert!(detail.content.unwrap().contains("Body v2"));
+    }
+}

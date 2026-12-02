@@ -8,7 +8,8 @@ use waystone_agents::{connect_agent, detect_all_agents, disconnect_agent};
 use waystone_core::{AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime};
 use waystone_mcp::{detect_chrome_path, launch_in_chrome, McpGateway};
 use waystone_skills::{
-    import_json_catalog, sync_skill_directories, SkillFilter, SkillListQuery, SortBy,
+    add_or_sync_skill_link, import_json_catalog, sync_skill_directories,
+    update_all_linked_skills, update_single_skill, SkillFilter, SkillListQuery, SortBy,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -301,6 +302,7 @@ pub fn run_gui(
                         description: s.description.into(),
                         category: s.category.unwrap_or_else(|| "Uncategorized".into()).into(),
                         tags_csv: s.tags.join(", ").into(),
+                        source_url: s.source_url.unwrap_or_default().into(),
                         available: s.available,
                         usage_count: s.usage_count as i32,
                     })
@@ -311,14 +313,16 @@ pub fn run_gui(
                     if let Some(qname) = first_qname {
                         if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
                             w.set_selected_skill_qname(detail.qualified_name.into());
+                            w.set_selected_skill_url(detail.source_url.unwrap_or_default().into());
                             w.set_selected_skill_meta(
                                 format!(
-                                    "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Rev: {}",
+                                    "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
                                     detail.owner,
                                     detail.category.as_deref().unwrap_or("Uncategorized"),
                                     detail.tags.join(", "),
                                     detail.files.len(),
                                     detail.usage_count,
+                                    detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
                                     detail.freshness.catalog_revision
                                 )
                                 .into(),
@@ -815,19 +819,146 @@ pub fn run_gui(
             let Some(w) = ui_weak.upgrade() else { return };
             if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
                 w.set_selected_skill_qname(detail.qualified_name.into());
+                w.set_selected_skill_url(detail.source_url.unwrap_or_default().into());
                 w.set_selected_skill_meta(
                     format!(
-                        "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Rev: {}",
+                        "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
                         detail.owner,
                         detail.category.as_deref().unwrap_or("Uncategorized"),
                         detail.tags.join(", "),
                         detail.files.len(),
                         detail.usage_count,
+                        detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
                         detail.freshness.catalog_revision
                     )
                     .into(),
                 );
                 w.set_selected_skill_content(detail.content.unwrap_or_default().into());
+            }
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_skill_link(move |url_str| {
+            let url = url_str.trim().to_string();
+            if url.is_empty() {
+                return;
+            }
+            let res = rt.block_on(add_or_sync_skill_link(gw.db(), &url));
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(report) => {
+                        let _ = gw.update_config(|c| {
+                            if !c.linked_skill_urls.iter().any(|u| u.eq_ignore_ascii_case(&url)) {
+                                c.linked_skill_urls.push(url.clone());
+                            }
+                        });
+                        w.set_add_skill_link_input("".into());
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(
+                            format!("Linked & synced {} skill(s) from {}", report.count, url).into(),
+                        );
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Failed linking skill URL: {e}").into());
+                    }
+                }
+            }
+            rs();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_update_skill(move |qname| {
+            let res = rt.block_on(update_single_skill(gw.db(), &qname));
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(u) => {
+                        w.set_banner_is_error(false);
+                        w.set_status_banner(format!("{}: {}", u.qualified_name, u.message).into());
+                        if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
+                            w.set_selected_skill_url(detail.source_url.unwrap_or_default().into());
+                            w.set_selected_skill_meta(
+                                format!(
+                                    "Owner: {}  |  Category: {}  |  Tags: {}  |  Files: {}  |  Usage: {}  |  Synced: {}  |  Rev: {}",
+                                    detail.owner,
+                                    detail.category.as_deref().unwrap_or("Uncategorized"),
+                                    detail.tags.join(", "),
+                                    detail.files.len(),
+                                    detail.usage_count,
+                                    detail.last_synced_at.as_deref().unwrap_or("local/bundled"),
+                                    detail.freshness.catalog_revision
+                                )
+                                .into(),
+                            );
+                            w.set_selected_skill_content(detail.content.unwrap_or_default().into());
+                        }
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Update `{qname}` failed: {e}").into());
+                    }
+                }
+            }
+            rs();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rs = refresh_skills.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_update_all_skills(move || {
+            let links = gw.config_snapshot().linked_skill_urls;
+            let res = rt.block_on(update_all_linked_skills(gw.db(), &links));
+            if let Some(w) = ui_weak.upgrade() {
+                match res {
+                    Ok(rep) => {
+                        w.set_banner_is_error(rep.failed > 0 && rep.updated == 0);
+                        w.set_status_banner(
+                            format!(
+                                "Skill update finished: {} updated, {} unchanged, {} failed",
+                                rep.updated, rep.unchanged, rep.failed
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Bulk skill update failed: {e}").into());
+                    }
+                }
+            }
+            rs();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_open_skill_link(move |url| {
+            let cfg = gw.config_snapshot();
+            if let Err(e) = launch_in_chrome(&url, cfg.chrome_path.as_deref()) {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(format!("Failed opening link: {e}").into());
+                }
             }
         });
     }

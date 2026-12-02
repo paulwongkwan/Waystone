@@ -18,6 +18,8 @@ struct RawFrontmatter {
     license: Option<String>,
     version: Option<String>,
     plugin: Option<String>,
+    #[serde(default, alias = "sourceUrl", alias = "url")]
+    source_url: Option<String>,
     #[serde(default)]
     metadata: Option<RawMetadata>,
 }
@@ -102,6 +104,11 @@ pub fn parse_skill_markdown(
         .filter(|s| !s.is_empty())
         .or(plugin_id);
 
+    let resolved_source_url = fm
+        .source_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     Ok(SkillIndexEntry {
         qualified_name,
         name,
@@ -113,6 +120,8 @@ pub fn parse_skill_markdown(
         license: fm.license.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         plugin_id: resolved_plugin,
         source: source.to_string(),
+        source_url: resolved_source_url,
+        etag: None,
         skill_path,
         inline_content,
         available,

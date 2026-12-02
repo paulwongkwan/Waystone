@@ -5,7 +5,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use waystone_skills::{SkillFilter, SkillListQuery, SortBy, SortOrder, ValidationError};
+use waystone_skills::{
+    add_or_sync_skill_link, update_all_linked_skills, update_single_skill, SkillFilter,
+    SkillListQuery, SortBy, SortOrder, ValidationError,
+};
 
 use crate::AppState;
 
@@ -16,6 +19,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/skills/owners", get(owners_handler))
         .route("/api/skills/metadata", post(batch_metadata_handler))
         .route("/api/skills/facets", get(facets_handler))
+        .route("/api/skills/links", post(add_skill_link_handler))
+        .route("/api/skills/update", post(update_skills_handler))
         .route("/api/skills/{*qualifiedName}", get(get_skill_handler))
 }
 
@@ -182,6 +187,78 @@ async fn facets_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct AddSkillLinkRequest {
+    url: String,
+}
+
+async fn add_skill_link_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AddSkillLinkRequest>,
+) -> Response {
+    let url = req.url.trim().to_string();
+    if url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Skill link `url` cannot be empty" })),
+        )
+            .into_response();
+    }
+
+    match add_or_sync_skill_link(state.gateway.db(), &url).await {
+        Ok(report) => {
+            let _ = state.gateway.update_config(|cfg| {
+                if !cfg.linked_skill_urls.iter().any(|u| u.eq_ignore_ascii_case(&url)) {
+                    cfg.linked_skill_urls.push(url.clone());
+                }
+            });
+            (StatusCode::OK, Json(report)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateSkillsRequest {
+    #[serde(alias = "qualifiedName")]
+    qualified_name: Option<String>,
+}
+
+async fn update_skills_handler(
+    State(state): State<AppState>,
+    body: Option<Json<UpdateSkillsRequest>>,
+) -> Response {
+    let qname = body
+        .and_then(|b| b.0.qualified_name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(name) = qname {
+        match update_single_skill(state.gateway.db(), &name).await {
+            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        }
+    } else {
+        let links = state.gateway.config_snapshot().linked_skill_urls;
+        match update_all_linked_skills(state.gateway.db(), &links).await {
+            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +379,7 @@ mod tests {
 
         // 6. GET /api/skills/facets
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/skills/facets?tag=time&tag=fetch")
@@ -314,5 +392,19 @@ mod tests {
         let fbody = resp.into_body().collect().await.unwrap().to_bytes();
         let fjson: serde_json::Value = serde_json::from_slice(&fbody).unwrap();
         assert_eq!(fjson["total_matching"].as_u64().unwrap(), 2);
+
+        // 7. POST /api/skills/links validates empty url and does not collide with {*qualifiedName}
+        let empty_link = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/skills/links")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_link.status(), StatusCode::BAD_REQUEST);
     }
 }

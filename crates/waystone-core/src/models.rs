@@ -84,6 +84,8 @@ pub struct SkillFrontmatter {
     pub license: Option<String>,
     pub version: Option<String>,
     pub plugin: Option<String>,
+    #[serde(default, alias = "sourceUrl", alias = "url")]
+    pub source_url: Option<String>,
 }
 
 /// Manifest entry for a file bundled alongside `SKILL.md` (no contents loaded into RAM).
@@ -116,6 +118,7 @@ pub struct SkillSummary {
     pub license: Option<String>,
     pub plugin_id: Option<String>,
     pub source: String,
+    pub source_url: Option<String>,
     pub available: bool,
     pub usage_count: u64,
     pub last_used_at: Option<String>,
@@ -135,6 +138,7 @@ pub struct BatchSkillMetadata {
     pub license: Option<String>,
     pub plugin_id: Option<String>,
     pub source: String,
+    pub source_url: Option<String>,
     pub available: bool,
 }
 
@@ -151,10 +155,12 @@ pub struct SkillDetail {
     pub license: Option<String>,
     pub plugin_id: Option<String>,
     pub source: String,
+    pub source_url: Option<String>,
     pub skill_path: Option<String>,
     pub available: bool,
     pub usage_count: u64,
     pub last_used_at: Option<String>,
+    pub last_synced_at: Option<String>,
     pub updated_at: String,
     pub files: Vec<SkillFileEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +181,8 @@ pub struct SkillIndexEntry {
     pub license: Option<String>,
     pub plugin_id: Option<String>,
     pub source: String,
+    pub source_url: Option<String>,
+    pub etag: Option<String>,
     pub skill_path: Option<String>,
     pub inline_content: Option<String>,
     pub available: bool,

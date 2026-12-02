@@ -9,6 +9,24 @@ use crate::models::{
     AuditLogEntry, CatalogFreshness, SkillFileEntry, SkillIndexEntry, ToolRecord,
 };
 
+#[derive(Debug, Clone)]
+pub struct SkillLinkInfo {
+    pub source_url: Option<String>,
+    pub etag: Option<String>,
+    pub skill_path: Option<String>,
+    pub plugin_id: Option<String>,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkedSkillRecord {
+    pub qualified_name: String,
+    pub source_url: String,
+    pub etag: Option<String>,
+    pub plugin_id: Option<String>,
+    pub available: bool,
+}
+
 /// Thread-safe embedded SQLite wrapper configured for ultra-low RAM (2 MB cache cap).
 #[derive(Clone)]
 pub struct Database {
@@ -70,11 +88,14 @@ impl Database {
                 license TEXT,
                 plugin_id TEXT,
                 source TEXT NOT NULL,
+                source_url TEXT,
+                etag TEXT,
                 skill_path TEXT,
                 inline_content TEXT,
                 available INTEGER NOT NULL DEFAULT 1,
                 usage_count INTEGER NOT NULL DEFAULT 0,
                 last_used_at TEXT,
+                last_synced_at TEXT,
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_skills_name_lower ON skills(name_lower, qualified_name);
@@ -121,8 +142,28 @@ impl Database {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
+        db.migrate_skills_link_columns()?;
         db.ensure_catalog_meta_defaults()?;
         Ok(db)
+    }
+
+    fn migrate_skills_link_columns(&self) -> Result<()> {
+        self.with_conn(|c| {
+            for col_def in [
+                "source_url TEXT",
+                "etag TEXT",
+                "last_synced_at TEXT",
+            ] {
+                let sql = format!("ALTER TABLE skills ADD COLUMN {col_def}");
+                if let Err(err) = c.execute(&sql, []) {
+                    let msg = err.to_string().to_lowercase();
+                    if !msg.contains("duplicate column") {
+                        return Err(err.into());
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> Result<T>
@@ -354,12 +395,16 @@ impl Database {
 
         self.with_conn_mut(|c| {
             let tx = c.transaction()?;
+            let synced_at = entry
+                .source_url
+                .as_ref()
+                .map(|_| now.clone());
             tx.execute(
                 "INSERT INTO skills (
                     qualified_name, name, name_lower, owner, description, category,
-                    version, license, plugin_id, source, skill_path, inline_content,
-                    available, usage_count, last_used_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, NULL, ?14)
+                    version, license, plugin_id, source, source_url, etag, skill_path,
+                    inline_content, available, usage_count, last_used_at, last_synced_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, NULL, ?16, ?17)
                 ON CONFLICT(qualified_name) DO UPDATE SET
                     name = excluded.name,
                     name_lower = excluded.name_lower,
@@ -370,9 +415,12 @@ impl Database {
                     license = excluded.license,
                     plugin_id = excluded.plugin_id,
                     source = excluded.source,
+                    source_url = COALESCE(excluded.source_url, skills.source_url),
+                    etag = COALESCE(excluded.etag, skills.etag),
                     skill_path = excluded.skill_path,
                     inline_content = excluded.inline_content,
                     available = excluded.available,
+                    last_synced_at = COALESCE(excluded.last_synced_at, skills.last_synced_at),
                     updated_at = excluded.updated_at",
                 params![
                     entry.qualified_name,
@@ -385,9 +433,12 @@ impl Database {
                     entry.license,
                     entry.plugin_id,
                     entry.source,
+                    entry.source_url,
+                    entry.etag,
                     entry.skill_path,
                     entry.inline_content,
                     if entry.available { 1 } else { 0 },
+                    synced_at,
                     now,
                 ],
             )?;
@@ -456,6 +507,61 @@ impl Database {
             c.execute(
                 "UPDATE skills SET available=?1 WHERE plugin_id=?2",
                 params![if available { 1 } else { 0 }, plugin_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_skill_link_info(&self, qname: &str) -> Result<Option<SkillLinkInfo>> {
+        self.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT source_url, etag, skill_path, plugin_id, available FROM skills WHERE qualified_name=?1",
+                params![qname],
+                |r| {
+                    Ok(SkillLinkInfo {
+                        source_url: r.get(0)?,
+                        etag: r.get(1)?,
+                        skill_path: r.get(2)?,
+                        plugin_id: r.get(3)?,
+                        available: r.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+        })
+    }
+
+    pub fn list_linked_skills(&self) -> Result<Vec<LinkedSkillRecord>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT qualified_name, source_url, etag, plugin_id, available
+                 FROM skills
+                 WHERE source_url IS NOT NULL AND TRIM(source_url) != ''
+                 ORDER BY qualified_name ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(LinkedSkillRecord {
+                    qualified_name: r.get(0)?,
+                    source_url: r.get(1)?,
+                    etag: r.get(2)?,
+                    plugin_id: r.get(3)?,
+                    available: r.get::<_, i64>(4)? != 0,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn touch_skill_synced(&self, qname: &str, etag: Option<&str>) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|c| {
+            c.execute(
+                "UPDATE skills SET last_synced_at=?1, etag=COALESCE(?2, etag) WHERE qualified_name=?3",
+                params![now, etag, qname],
             )?;
             Ok(())
         })

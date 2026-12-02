@@ -45,6 +45,7 @@ fn main() -> Result<()> {
     let vault = SecretVault::open_default()?;
     let _ = sync_skill_directories(&db, &config.watched_skill_dirs);
     let _watcher = start_skill_watcher(db.clone(), config.watched_skill_dirs.clone());
+    let startup_links = config.linked_skill_urls.clone();
 
     let gateway = McpGateway::new(db, config, vault)?;
 
@@ -57,6 +58,12 @@ fn main() -> Result<()> {
     let gw_srv = Arc::clone(&gateway);
     let handles = rt.block_on(async move {
         gw_srv.spawn_idle_reaper();
+        if !startup_links.is_empty() {
+            let db_bg = gw_srv.db().clone();
+            tokio::spawn(async move {
+                let _ = waystone_skills::update_all_linked_skills(&db_bg, &startup_links).await;
+            });
+        }
         waystone_server::serve_localhost(gw_srv, port).await
     })?;
 
