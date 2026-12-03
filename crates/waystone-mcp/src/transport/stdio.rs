@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::job::{spawn_hidden_stdio, WindowsJobObject};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef};
@@ -20,6 +20,8 @@ pub struct StdioClient {
     next_id: AtomicU64,
     broken: AtomicBool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_done_flag: Arc<AtomicBool>,
+    stderr_done: Arc<Notify>,
 }
 
 impl StdioClient {
@@ -35,8 +37,12 @@ impl StdioClient {
         let stderr = child.stderr.take();
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(50)));
+        let stderr_done_flag = Arc::new(AtomicBool::new(stderr.is_none()));
+        let stderr_done = Arc::new(Notify::new());
         if let Some(err_stream) = stderr {
             let buf = stderr_tail.clone();
+            let done_flag = stderr_done_flag.clone();
+            let done_notify = stderr_done.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err_stream).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -46,6 +52,8 @@ impl StdioClient {
                     }
                     guard.push_back(line);
                 }
+                done_flag.store(true, Ordering::Release);
+                done_notify.notify_waiters();
             });
         }
 
@@ -57,16 +65,19 @@ impl StdioClient {
             next_id: AtomicU64::new(1),
             broken: AtomicBool::new(false),
             stderr_tail,
+            stderr_done_flag,
+            stderr_done,
         };
 
         let _ = client
-            .request(
+            .request_with_timeout(
                 "initialize",
                 Some(json!({
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
                     "clientInfo": { "name": "Waystone", "version": "0.1.0" }
                 })),
+                Duration::from_secs(120),
             )
             .await?;
 
@@ -134,6 +145,16 @@ impl StdioClient {
     }
 
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value> {
+        self.request_with_timeout(method, params, Duration::from_secs(45))
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let _rpc_guard = self.rpc_lock.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest {
@@ -171,9 +192,32 @@ impl StdioClient {
                 };
                 if n == 0 {
                     self.broken.store(true, Ordering::Release);
+                    if !self.stderr_done_flag.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(300),
+                            self.stderr_done.notified(),
+                        )
+                        .await;
+                    }
+                    let exit_note = {
+                        let mut child = self.child.lock().await;
+                        match child.try_wait() {
+                            Ok(Some(status)) => format!("exit={status}"),
+                            Ok(None) => "still running".to_string(),
+                            Err(_) => "exit unknown".to_string(),
+                        }
+                    };
                     let tail = self.stderr_tail.lock().await;
                     let err_ctx = tail.iter().cloned().collect::<Vec<_>>().join(" | ");
-                    anyhow::bail!("MCP server closed stdout unexpectedly ({err_ctx})");
+                    if err_ctx.is_empty() {
+                        anyhow::bail!(
+                            "MCP server closed stdout unexpectedly ({exit_note}; check Node.js/uvx installation or npm cache)"
+                        );
+                    } else {
+                        anyhow::bail!(
+                            "MCP server closed stdout unexpectedly ({exit_note}; {err_ctx})"
+                        );
+                    }
                 }
                 let trimmed = buf.trim();
                 if trimmed.is_empty() {
@@ -190,7 +234,7 @@ impl StdioClient {
             }
         };
 
-        match tokio::time::timeout(Duration::from_secs(45), resp_fut).await {
+        match tokio::time::timeout(timeout, resp_fut).await {
             Ok(res) => res,
             Err(_) => {
                 self.broken.store(true, Ordering::Release);

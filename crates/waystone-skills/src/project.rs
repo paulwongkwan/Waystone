@@ -1,0 +1,255 @@
+use anyhow::{Context, Result};
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use waystone_core::{Database, SkillProjectionRecord};
+
+use crate::catalog::SkillCatalog;
+
+const MARKER_FILE: &str = ".waystone-managed.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionTarget {
+    ClaudeCode,
+    Antigravity,
+    Agents,
+}
+
+impl ProjectionTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
+            Self::Agents => "agents",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
+            Self::Agents => ".agents",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude" => Some(Self::ClaudeCode),
+            "antigravity" | "gemini" => Some(Self::Antigravity),
+            "agents" | ".agents" => Some(Self::Agents),
+            _ => None,
+        }
+    }
+
+    pub fn default_base_dir(self) -> PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        match self {
+            Self::ClaudeCode => home.join(".claude").join("skills"),
+            Self::Antigravity => home.join(".gemini").join("config").join("skills"),
+            Self::Agents => home.join(".agents").join("skills"),
+        }
+    }
+}
+
+fn sanitize_skill_dir_name(qualified_name: &str) -> String {
+    let raw = qualified_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(qualified_name)
+        .trim();
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "skill".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Projects an active skill (`SKILL.md` and supporting files) to the target AI client's skills directory.
+pub fn project_skill_to_target(
+    db: &Database,
+    catalog: &SkillCatalog,
+    qualified_name: &str,
+    target: ProjectionTarget,
+) -> Result<SkillProjectionRecord> {
+    project_skill_to_dir(db, catalog, qualified_name, target, &target.default_base_dir())
+}
+
+pub fn project_skill_to_dir(
+    db: &Database,
+    catalog: &SkillCatalog,
+    qualified_name: &str,
+    target: ProjectionTarget,
+    base_dir: &Path,
+) -> Result<SkillProjectionRecord> {
+    let detail = catalog
+        .get_skill(qualified_name, true, false)?
+        .with_context(|| format!("Skill `{qualified_name}` not found"))?;
+    let content = detail
+        .content
+        .as_deref()
+        .context("Skill content unavailable for projection")?;
+
+    let dir_name = sanitize_skill_dir_name(&detail.qualified_name);
+    let dest_dir = base_dir.join(&dir_name);
+    let marker_path = dest_dir.join(MARKER_FILE);
+    if dest_dir.exists() && !marker_path.exists() {
+        anyhow::bail!(
+            "Refusing to overwrite unmanaged skill directory `{}`",
+            dest_dir.display()
+        );
+    }
+
+    if dest_dir.exists() {
+        std::fs::remove_dir_all(&dest_dir)?;
+    }
+    std::fs::create_dir_all(&dest_dir)?;
+    std::fs::write(dest_dir.join("SKILL.md"), content)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+
+    for f in &detail.files {
+        if let Ok(Some(text)) = catalog.read_skill_file(&detail.qualified_name, &f.rel_path) {
+            let rel_clean = f.rel_path.replace('\\', "/");
+            let file_dest = dest_dir.join(&rel_clean);
+            if let Some(parent) = file_dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file_dest, text.as_bytes())?;
+            hasher.update(rel_clean.as_bytes());
+            hasher.update(text.as_bytes());
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let projected_hash = format!("{:x}", hasher.finalize());
+    let marker = serde_json::json!({
+        "managedBy": "waystone",
+        "qualifiedName": detail.qualified_name,
+        "target": target.as_str(),
+        "projectedHash": projected_hash,
+        "updatedAt": now,
+    });
+    std::fs::write(&marker_path, serde_json::to_string_pretty(&marker)?)?;
+
+    let rec = SkillProjectionRecord {
+        qualified_name: detail.qualified_name,
+        target: target.as_str().to_string(),
+        projected_path: dest_dir.to_string_lossy().into_owned(),
+        projected_hash,
+        updated_at: now,
+    };
+    db.upsert_skill_projection(&rec)?;
+    Ok(rec)
+}
+
+/// Removes a Waystone-managed projection from the client skills directory and database.
+pub fn unproject_skill_from_target(
+    db: &Database,
+    qualified_name: &str,
+    target: ProjectionTarget,
+) -> Result<bool> {
+    let existing = db
+        .list_skill_projections(qualified_name)?
+        .into_iter()
+        .find(|p| p.target == target.as_str());
+    if let Some(rec) = existing {
+        let dest_dir = PathBuf::from(&rec.projected_path);
+        if dest_dir.join(MARKER_FILE).exists() {
+            let _ = std::fs::remove_dir_all(&dest_dir);
+        }
+        return db.delete_skill_projection(qualified_name, target.as_str());
+    }
+    Ok(false)
+}
+
+/// Removes all Waystone-managed projections for `qualified_name` across all clients.
+pub fn unproject_all_for_skill(db: &Database, qualified_name: &str) -> Result<usize> {
+    let existing = db.list_skill_projections(qualified_name)?;
+    let mut removed = 0usize;
+    for rec in existing {
+        if let Some(target) = ProjectionTarget::parse(&rec.target) {
+            if unproject_skill_from_target(db, qualified_name, target)? {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_skill_markdown;
+
+    #[test]
+    fn projects_and_unprojects_safely_and_protects_unmanaged_dirs() {
+        let db = Database::open_in_memory().unwrap();
+        let catalog = SkillCatalog::new(db.clone());
+        let md = "---\nname: proj-skill\ndescription: demo\n---\n# Body\n";
+        let entry = parse_skill_markdown(
+            md,
+            "proj-skill",
+            "acme",
+            "link",
+            None,
+            None,
+            true,
+            Some(md.to_string()),
+        )
+        .unwrap();
+        db.upsert_skill(&entry).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = project_skill_to_dir(
+            &db,
+            &catalog,
+            &entry.qualified_name,
+            ProjectionTarget::ClaudeCode,
+            tmp.path(),
+        )
+        .unwrap();
+        let dest = PathBuf::from(&rec.projected_path);
+        assert!(dest.join("SKILL.md").is_file());
+        assert!(dest.join(MARKER_FILE).is_file());
+        assert_eq!(
+            db.list_skill_projections(&entry.qualified_name).unwrap().len(),
+            1
+        );
+
+        assert!(unproject_skill_from_target(
+            &db,
+            &entry.qualified_name,
+            ProjectionTarget::ClaudeCode
+        )
+        .unwrap());
+        assert!(!dest.exists());
+        assert!(db.list_skill_projections(&entry.qualified_name).unwrap().is_empty());
+
+        // Refuses to overwrite unmanaged directory
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("SKILL.md"), "user authored").unwrap();
+        let err = project_skill_to_dir(
+            &db,
+            &catalog,
+            &entry.qualified_name,
+            ProjectionTarget::ClaudeCode,
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unmanaged"));
+    }
+}

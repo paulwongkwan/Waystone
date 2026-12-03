@@ -27,6 +27,15 @@ pub struct LinkedSkillRecord {
     pub available: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillProjectionRecord {
+    pub qualified_name: String,
+    pub target: String,
+    pub projected_path: String,
+    pub projected_hash: String,
+    pub updated_at: String,
+}
+
 /// Thread-safe embedded SQLite wrapper configured for ultra-low RAM (2 MB cache cap).
 #[derive(Clone)]
 pub struct Database {
@@ -118,6 +127,16 @@ impl Database {
                 size_bytes INTEGER NOT NULL,
                 sha256 TEXT NOT NULL,
                 PRIMARY KEY (qualified_name, rel_path),
+                FOREIGN KEY (qualified_name) REFERENCES skills(qualified_name) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS skill_projections (
+                qualified_name TEXT NOT NULL,
+                target TEXT NOT NULL,
+                projected_path TEXT NOT NULL,
+                projected_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (qualified_name, target),
                 FOREIGN KEY (qualified_name) REFERENCES skills(qualified_name) ON DELETE CASCADE
             );
 
@@ -527,6 +546,87 @@ impl Database {
                 params![if available { 1 } else { 0 }, plugin_id],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn prune_legacy_waystone_skills(&self) -> Result<usize> {
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            let rows = tx.execute(
+                "DELETE FROM skills
+                 WHERE LOWER(COALESCE(source_url, '')) LIKE '%paulwongkwan/waystone%'
+                    OR (owner = 'waystone' AND source IN ('plugin:bundled', 'plugin:external'))",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn set_skill_available(&self, qualified_name: &str, available: bool) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|c| {
+            let rows = c.execute(
+                "UPDATE skills SET available=?1, updated_at=?2 WHERE qualified_name=?3",
+                params![if available { 1 } else { 0 }, now, qualified_name],
+            )?;
+            Ok(rows > 0)
+        })
+    }
+
+    pub fn upsert_skill_projection(&self, rec: &SkillProjectionRecord) -> Result<()> {
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO skill_projections(qualified_name, target, projected_path, projected_hash, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(qualified_name, target) DO UPDATE SET
+                     projected_path = excluded.projected_path,
+                     projected_hash = excluded.projected_hash,
+                     updated_at = excluded.updated_at",
+                params![
+                    rec.qualified_name,
+                    rec.target,
+                    rec.projected_path,
+                    rec.projected_hash,
+                    rec.updated_at
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_skill_projection(&self, qualified_name: &str, target: &str) -> Result<bool> {
+        self.with_conn(|c| {
+            let rows = c.execute(
+                "DELETE FROM skill_projections WHERE qualified_name=?1 AND target=?2",
+                params![qualified_name, target],
+            )?;
+            Ok(rows > 0)
+        })
+    }
+
+    pub fn list_skill_projections(&self, qualified_name: &str) -> Result<Vec<SkillProjectionRecord>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT qualified_name, target, projected_path, projected_hash, updated_at
+                 FROM skill_projections
+                 WHERE qualified_name=?1
+                 ORDER BY target ASC",
+            )?;
+            let rows = stmt.query_map(params![qualified_name], |r| {
+                Ok(SkillProjectionRecord {
+                    qualified_name: r.get(0)?,
+                    target: r.get(1)?,
+                    projected_path: r.get(2)?,
+                    projected_hash: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
         })
     }
 

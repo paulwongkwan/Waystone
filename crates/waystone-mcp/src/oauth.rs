@@ -116,7 +116,18 @@ impl OAuthManager {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let (client_id, client_secret) = if let Some(cid) = configured_client_id
+        let (client_id, client_secret) = if is_google_auth {
+            let cid = configured_client_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            match (cid, cleaned_secret) {
+                (Some(id), Some(sec)) => (id, Some(sec)),
+                _ => anyhow::bail!(
+                    "Google Workspace MCP requires a Google Cloud OAuth 2.0 Client ID and Client Secret (Google does not support Dynamic Client Registration). Click 'Setup / Configure' and paste your Client ID & Client Secret or Google Cloud client_secret_*.json (shared across all 9 Google Workspace servers)."
+                ),
+            }
+        } else if let Some(cid) = configured_client_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -125,10 +136,6 @@ impl OAuthManager {
             self.register_client(reg_ep, &redirect_uri)
                 .await
                 .unwrap_or_else(|_| ("waystone-desktop".to_string(), None))
-        } else if is_google_auth {
-            anyhow::bail!(
-                "Google Workspace MCP requires a Google Cloud OAuth 2.0 Client ID and Client Secret. Click 'Setup / Configure', paste your Client ID and Client Secret (shared across all Google Workspace servers), click Save, then click 'Sign in with Chrome'."
-            );
         } else {
             ("waystone-desktop".to_string(), None)
         };
@@ -528,6 +535,32 @@ fn read_reg_app_path(root: HKEY, subkey: &str) -> Option<PathBuf> {
     }
 }
 
+/// Parses a downloaded Google Cloud OAuth `client_secret_*.json` (`installed`, `web`, or flat JSON)
+/// into `(client_id, client_secret)`.
+pub fn parse_google_oauth_client_json(raw: &str) -> Result<(String, String)> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw.trim()).context("Invalid Google OAuth client JSON")?;
+    let obj = val
+        .get("installed")
+        .or_else(|| val.get("web"))
+        .unwrap_or(&val);
+    let cid = obj
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Google OAuth JSON is missing `client_id`")?
+        .to_string();
+    let csec = obj
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Google OAuth JSON is missing `client_secret`")?
+        .to_string();
+    Ok((cid, csec))
+}
+
 /// Opens `url` in Google Chrome directly on Windows (falling back to default browser if missing).
 pub fn launch_in_chrome(url: &str, chrome_override: Option<&str>) -> Result<()> {
     if let Some(chrome) = detect_chrome_path(chrome_override) {
@@ -681,5 +714,23 @@ mod tests {
         assert_eq!(saved.access_token, "g_access");
         assert_eq!(saved.refresh_token.as_deref(), Some("g_refresh"));
         assert_eq!(saved.client_secret.as_deref(), Some("g-client-secret"));
+    }
+
+    #[test]
+    fn parses_google_oauth_client_json_shapes() {
+        let desktop = r#"{"installed":{"client_id":"cid-1","client_secret":"sec-1","redirect_uris":["http://localhost"]}}"#;
+        assert_eq!(
+            parse_google_oauth_client_json(desktop).unwrap(),
+            ("cid-1".into(), "sec-1".into())
+        );
+
+        let web = r#"{"web":{"client_id":"cid-2","client_secret":"sec-2"}}"#;
+        assert_eq!(
+            parse_google_oauth_client_json(web).unwrap(),
+            ("cid-2".into(), "sec-2".into())
+        );
+
+        let flat_missing_secret = r#"{"client_id":"cid-3"}"#;
+        assert!(parse_google_oauth_client_json(flat_missing_secret).is_err());
     }
 }

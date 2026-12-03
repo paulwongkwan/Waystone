@@ -56,13 +56,72 @@ pub struct BulkUpdateReport {
     pub freshness: CatalogFreshness,
 }
 
-/// Normalizes a user-supplied URL (GitHub blob/tree/repo, raw `SKILL.md`, or JSON catalog).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillUpdateProgress {
+    pub current: usize,
+    pub total: usize,
+    pub label: String,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub failed: usize,
+}
+
+fn is_valid_repo_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+/// Normalizes a user-supplied URL or `owner/repo` shorthand (GitHub/GitLab blob/tree/repo, raw `SKILL.md`, or JSON catalog).
 pub fn normalize_github_url(raw: &str) -> Result<SkillLinkTarget> {
     let trimmed = raw.trim();
+    if !trimmed.contains("://") && !trimmed.contains(char::is_whitespace) {
+        let parts: Vec<&str> = trimmed.trim_matches('/').split('/').collect();
+        if parts.len() == 2
+            && is_valid_repo_segment(parts[0])
+            && is_valid_repo_segment(parts[1])
+            && !parts[1].to_ascii_lowercase().ends_with(".md")
+            && !parts[1].to_ascii_lowercase().ends_with(".json")
+        {
+            let owner = parts[0].to_string();
+            let repo = parts[1].trim_end_matches(".git").to_string();
+            let display_url = format!("https://github.com/{owner}/{repo}");
+            return Ok(SkillLinkTarget::GitHubTree {
+                owner,
+                repo,
+                branch: None,
+                path: String::new(),
+                display_url,
+            });
+        }
+    }
+
     let parsed = Url::parse(trimmed).with_context(|| format!("Invalid skill link URL `{trimmed}`"))?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         anyhow::bail!("Skill link URL must use http:// or https://");
+    }
+
+    if parsed.host_str() == Some("gitlab.com") {
+        let segs: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(dash_idx) = segs.iter().position(|&s| s == "-") {
+            if dash_idx >= 2
+                && segs.get(dash_idx + 1) == Some(&"blob")
+                && segs.len() >= dash_idx + 4
+            {
+                let group_repo = segs[..dash_idx].join("/");
+                let branch = segs[dash_idx + 2];
+                let rest = segs[dash_idx + 3..].join("/");
+                let raw_url = format!("https://gitlab.com/{group_repo}/-/raw/{branch}/{rest}");
+                return Ok(SkillLinkTarget::RawMarkdown {
+                    raw_url,
+                    display_url: trimmed.to_string(),
+                });
+            }
+        }
     }
 
     if parsed.host_str() == Some("github.com") {
@@ -143,15 +202,55 @@ pub async fn add_or_sync_skill_link_with_token(
     raw_url: &str,
     github_token: Option<&str>,
 ) -> Result<SkillSyncReport> {
+    add_or_sync_skill_link_with_progress(db, raw_url, github_token, |_| {}).await
+}
+
+/// Token- and progress-aware variant of [`add_or_sync_skill_link`].
+pub async fn add_or_sync_skill_link_with_progress<F>(
+    db: &Database,
+    raw_url: &str,
+    github_token: Option<&str>,
+    mut on_progress: F,
+) -> Result<SkillSyncReport>
+where
+    F: FnMut(SkillUpdateProgress),
+{
     let client = build_http_client()?;
     let target = normalize_github_url(raw_url)?;
     let mut synced = Vec::new();
 
     match target {
-        SkillLinkTarget::RawMarkdown { raw_url, .. } => {
-            let qname =
-                sync_markdown_url(&client, db, &raw_url, None, "link", true, None).await?;
+        SkillLinkTarget::RawMarkdown {
+            raw_url: raw_md_url,
+            display_url,
+        } => {
+            on_progress(SkillUpdateProgress {
+                current: 0,
+                total: 1,
+                label: display_url.clone(),
+                updated: 0,
+                unchanged: 0,
+                failed: 0,
+            });
+            let qname = sync_markdown_url(
+                &client,
+                db,
+                &raw_md_url,
+                Some(&display_url),
+                "link",
+                true,
+                None,
+            )
+            .await?;
             synced.push(qname);
+            on_progress(SkillUpdateProgress {
+                current: 1,
+                total: 1,
+                label: display_url,
+                updated: 1,
+                unchanged: 0,
+                failed: 0,
+            });
         }
         SkillLinkTarget::GitHubTree {
             owner,
@@ -160,7 +259,7 @@ pub async fn add_or_sync_skill_link_with_token(
             path,
             ..
         } => {
-            synced = sync_github_tree_with_bases(
+            synced = sync_github_tree_with_bases_progress(
                 &client,
                 db,
                 &owner,
@@ -170,18 +269,43 @@ pub async fn add_or_sync_skill_link_with_token(
                 github_token,
                 "https://api.github.com",
                 "https://raw.githubusercontent.com",
+                &mut on_progress,
             )
             .await?;
         }
         SkillLinkTarget::RemoteJsonCatalog { url } => {
+            on_progress(SkillUpdateProgress {
+                current: 0,
+                total: 1,
+                label: url.clone(),
+                updated: 0,
+                unchanged: 0,
+                failed: 0,
+            });
             let resp = client.get(&url).send().await?;
             if !resp.status().is_success() {
                 anyhow::bail!("HTTP {} fetching {}", resp.status(), url);
             }
             let body = resp.text().await?;
             synced = import_json_str(db, &body, &url)?;
+            on_progress(SkillUpdateProgress {
+                current: 1,
+                total: 1,
+                label: url,
+                updated: synced.len(),
+                unchanged: 0,
+                failed: 0,
+            });
         }
         SkillLinkTarget::DirectUrl { url } => {
+            on_progress(SkillUpdateProgress {
+                current: 0,
+                total: 1,
+                label: url.clone(),
+                updated: 0,
+                unchanged: 0,
+                failed: 0,
+            });
             let resp = client.get(&url).send().await?;
             if !resp.status().is_success() {
                 anyhow::bail!("HTTP {} fetching {}", resp.status(), url);
@@ -215,6 +339,14 @@ pub async fn add_or_sync_skill_link_with_token(
                 )?;
                 synced.push(qname);
             }
+            on_progress(SkillUpdateProgress {
+                current: 1,
+                total: 1,
+                label: url,
+                updated: synced.len(),
+                unchanged: 0,
+                failed: 0,
+            });
         }
     }
 
@@ -365,6 +497,19 @@ pub async fn update_all_linked_skills_with_token(
     configured_links: &[String],
     github_token: Option<&str>,
 ) -> Result<BulkUpdateReport> {
+    update_all_linked_skills_with_progress(db, configured_links, github_token, |_| {}).await
+}
+
+/// Token- and progress-aware variant of [`update_all_linked_skills`].
+pub async fn update_all_linked_skills_with_progress<F>(
+    db: &Database,
+    configured_links: &[String],
+    github_token: Option<&str>,
+    mut on_progress: F,
+) -> Result<BulkUpdateReport>
+where
+    F: FnMut(SkillUpdateProgress),
+{
     let mut updated = 0usize;
     let mut unchanged = 0usize;
     let mut failed = 0usize;
@@ -375,27 +520,40 @@ pub async fn update_all_linked_skills_with_token(
         .iter()
         .map(|s| s.source_url.trim().to_ascii_lowercase())
         .collect();
+
+    let pending_links: Vec<String> = configured_links
+        .iter()
+        .filter(|link| {
+            !match normalize_github_url(link) {
+                Ok(SkillLinkTarget::RawMarkdown {
+                    raw_url,
+                    display_url,
+                }) => {
+                    existing_urls.contains(&raw_url.to_ascii_lowercase())
+                        || existing_urls.contains(&display_url.to_ascii_lowercase())
+                }
+                Ok(SkillLinkTarget::DirectUrl { url }) => {
+                    existing_urls.contains(&url.to_ascii_lowercase())
+                }
+                _ => false,
+            }
+        })
+        .cloned()
+        .collect();
+
+    let total = (pending_links.len() + existing_linked.len()).max(1);
+    let mut processed = 0usize;
     let mut handled_qnames: HashSet<String> = HashSet::new();
 
-    for link in configured_links {
-        // Skip unconditional re-fetch when a single-file link is already tracked in SQLite;
-        // the `update_single_skill` loop below will update it using conditional `If-None-Match`.
-        let already_tracked_single = match normalize_github_url(link) {
-            Ok(SkillLinkTarget::RawMarkdown {
-                raw_url,
-                display_url,
-            }) => {
-                existing_urls.contains(&raw_url.to_ascii_lowercase())
-                    || existing_urls.contains(&display_url.to_ascii_lowercase())
-            }
-            Ok(SkillLinkTarget::DirectUrl { url }) => {
-                existing_urls.contains(&url.to_ascii_lowercase())
-            }
-            _ => false,
-        };
-        if already_tracked_single {
-            continue;
-        }
+    for link in &pending_links {
+        on_progress(SkillUpdateProgress {
+            current: processed,
+            total,
+            label: link.clone(),
+            updated,
+            unchanged,
+            failed,
+        });
 
         match add_or_sync_skill_link_with_token(db, link, github_token).await {
             Ok(report) => {
@@ -423,12 +581,30 @@ pub async fn update_all_linked_skills_with_token(
                 });
             }
         }
+        processed += 1;
+        on_progress(SkillUpdateProgress {
+            current: processed,
+            total,
+            label: link.clone(),
+            updated,
+            unchanged,
+            failed,
+        });
     }
 
     for item in existing_linked {
         if handled_qnames.contains(&item.qualified_name) {
+            processed += 1;
             continue;
         }
+        on_progress(SkillUpdateProgress {
+            current: processed,
+            total,
+            label: item.qualified_name.clone(),
+            updated,
+            unchanged,
+            failed,
+        });
         match update_single_skill_with_token(db, &item.qualified_name, github_token).await {
             Ok(res) => {
                 if res.status == "updated" {
@@ -441,7 +617,7 @@ pub async fn update_all_linked_skills_with_token(
             Err(err) => {
                 failed += 1;
                 results.push(SkillUpdateResult {
-                    qualified_name: item.qualified_name,
+                    qualified_name: item.qualified_name.clone(),
                     status: "failed".into(),
                     source_url: Some(item.source_url),
                     message: err.to_string(),
@@ -449,6 +625,15 @@ pub async fn update_all_linked_skills_with_token(
                 });
             }
         }
+        processed += 1;
+        on_progress(SkillUpdateProgress {
+            current: processed,
+            total,
+            label: item.qualified_name,
+            updated,
+            unchanged,
+            failed,
+        });
     }
 
     let freshness = db.bump_catalog_revision(None)?;
@@ -658,6 +843,7 @@ struct GitTreeResponse {
     tree: Vec<GitTreeEntry>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn sync_github_tree_with_bases(
     client: &reqwest::Client,
@@ -670,6 +856,38 @@ async fn sync_github_tree_with_bases(
     api_base: &str,
     raw_base: &str,
 ) -> Result<Vec<String>> {
+    let mut noop = |_| {};
+    sync_github_tree_with_bases_progress(
+        client,
+        db,
+        owner,
+        repo,
+        branch,
+        path,
+        github_token,
+        api_base,
+        raw_base,
+        &mut noop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_github_tree_with_bases_progress<F>(
+    client: &reqwest::Client,
+    db: &Database,
+    owner: &str,
+    repo: &str,
+    branch: Option<&str>,
+    path: &str,
+    github_token: Option<&str>,
+    api_base: &str,
+    raw_base: &str,
+    on_progress: &mut F,
+) -> Result<Vec<String>>
+where
+    F: FnMut(SkillUpdateProgress),
+{
     const MAX_SKILLS_PER_REPO: usize = 60;
     const MAX_SIBLINGS_PER_SKILL: usize = 20;
     const MAX_SIBLING_BYTES: u64 = 512 * 1024;
@@ -742,8 +960,17 @@ async fn sync_github_tree_with_bases(
         anyhow::bail!("No SKILL.md files found at GitHub URL `{tree_url}`");
     }
 
+    let total_blobs = skill_blobs.len().max(1);
     let mut synced = Vec::new();
-    for skill_path_in_repo in skill_blobs {
+    for (idx, skill_path_in_repo) in skill_blobs.into_iter().enumerate() {
+        on_progress(SkillUpdateProgress {
+            current: idx,
+            total: total_blobs,
+            label: skill_path_in_repo.clone(),
+            updated: synced.len(),
+            unchanged: 0,
+            failed: 0,
+        });
         let raw_skill_url =
             format!("{raw_base}/{owner}/{repo}/{resolved_branch}/{skill_path_in_repo}");
         let mut s_req = client.get(&raw_skill_url);
@@ -825,7 +1052,15 @@ async fn sync_github_tree_with_bases(
             None,
             sibling_files,
         ) {
-            synced.push(qname);
+            synced.push(qname.clone());
+            on_progress(SkillUpdateProgress {
+                current: idx + 1,
+                total: total_blobs,
+                label: qname,
+                updated: synced.len(),
+                unchanged: 0,
+                failed: 0,
+            });
         }
     }
 
@@ -942,7 +1177,7 @@ fn infer_name_from_url(url: &str) -> String {
 fn infer_owner_from_url(url: &str) -> String {
     if let Ok(u) = Url::parse(url) {
         if let Some(host) = u.host_str() {
-            if host == "raw.githubusercontent.com" || host == "github.com" {
+            if host == "raw.githubusercontent.com" || host == "github.com" || host == "gitlab.com" {
                 if let Some(owner) = u.path_segments().and_then(|mut s| s.next()) {
                     if !owner.is_empty() {
                         return owner.to_string();
@@ -976,23 +1211,44 @@ mod tests {
     fn normalizes_github_blob_and_tree_urls() {
         assert_eq!(
             normalize_github_url(
-                "https://github.com/paulwongkwan/Waystone/blob/main/assets/default-plugins/time/SKILL.md"
+                "https://github.com/cloudflare/skills/blob/main/skills/cloudflare/SKILL.md"
             )
             .unwrap(),
             SkillLinkTarget::RawMarkdown {
-                raw_url: "https://raw.githubusercontent.com/paulwongkwan/Waystone/main/assets/default-plugins/time/SKILL.md".into(),
-                display_url: "https://github.com/paulwongkwan/Waystone/blob/main/assets/default-plugins/time/SKILL.md".into(),
+                raw_url: "https://raw.githubusercontent.com/cloudflare/skills/main/skills/cloudflare/SKILL.md".into(),
+                display_url: "https://github.com/cloudflare/skills/blob/main/skills/cloudflare/SKILL.md".into(),
             }
         );
 
         assert_eq!(
-            normalize_github_url("https://github.com/paulwongkwan/Waystone").unwrap(),
+            normalize_github_url("https://github.com/cloudflare/skills").unwrap(),
             SkillLinkTarget::GitHubTree {
-                owner: "paulwongkwan".into(),
-                repo: "Waystone".into(),
+                owner: "cloudflare".into(),
+                repo: "skills".into(),
                 branch: None,
                 path: String::new(),
-                display_url: "https://github.com/paulwongkwan/Waystone".into(),
+                display_url: "https://github.com/cloudflare/skills".into(),
+            }
+        );
+
+        assert_eq!(
+            normalize_github_url("cloudflare/skills").unwrap(),
+            SkillLinkTarget::GitHubTree {
+                owner: "cloudflare".into(),
+                repo: "skills".into(),
+                branch: None,
+                path: String::new(),
+                display_url: "https://github.com/cloudflare/skills".into(),
+            }
+        );
+
+        assert_eq!(
+            normalize_github_url("https://gitlab.com/acme/tools/-/blob/main/skills/demo/SKILL.md")
+                .unwrap(),
+            SkillLinkTarget::RawMarkdown {
+                raw_url: "https://gitlab.com/acme/tools/-/raw/main/skills/demo/SKILL.md".into(),
+                display_url: "https://gitlab.com/acme/tools/-/blob/main/skills/demo/SKILL.md"
+                    .into(),
             }
         );
     }
@@ -1052,8 +1308,16 @@ mod tests {
 
         // Bump server to v2 -> update_single_skill fetches new version
         version.store(2, Ordering::Relaxed);
+        let mut events = Vec::new();
+        let bulk = update_all_linked_skills_with_progress(&db, &[], None, |p| events.push(p))
+            .await
+            .unwrap();
+        assert_eq!(bulk.updated, 1);
+        assert!(events.iter().any(|p| p.total == 1 && p.current == 1 && p.updated == 1));
+
+        // Still v2 -> update_single_skill hits 304 unchanged
         let u2 = update_single_skill(&db, "acme/remote-demo").await.unwrap();
-        assert_eq!(u2.status, "updated");
+        assert_eq!(u2.status, "unchanged");
 
         let cat = crate::SkillCatalog::new(db);
         let detail = cat.get_skill("acme/remote-demo", true, false).unwrap().unwrap();

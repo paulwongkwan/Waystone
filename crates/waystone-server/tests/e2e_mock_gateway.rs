@@ -1028,13 +1028,14 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     let (_, res_read) = agent
         .rpc(
             "resources/read",
-            json!({"uri": "skill://waystone/timezone-scheduling"}),
+            json!({"uri": "skill://stripe/stripe-best-practices"}),
         )
         .await;
     assert!(res_read["result"]["contents"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("Timezone"));
+        .to_lowercase()
+        .contains("stripe"));
 
     let (_, res_missing) = agent
         .rpc(

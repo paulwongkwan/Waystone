@@ -393,12 +393,35 @@ mod tests {
     async fn skill_api_routes_all_work_without_collision() {
         let (app, gw, _dir) = test_router_with_gw();
 
+        for (qname, tag) in [("acme/alpha-skill", "alpha"), ("acme/beta-skill", "beta")] {
+            gw.db()
+                .upsert_skill(&waystone_core::SkillIndexEntry {
+                    qualified_name: qname.into(),
+                    name: qname.split('/').nth(1).unwrap().into(),
+                    owner: "acme".into(),
+                    description: format!("Skill for {tag}"),
+                    category: None,
+                    tags: vec![tag.into()],
+                    version: None,
+                    license: None,
+                    plugin_id: None,
+                    source: "local".into(),
+                    source_url: None,
+                    etag: None,
+                    skill_path: None,
+                    inline_content: Some(format!("# {qname}")),
+                    available: true,
+                    files: vec![],
+                })
+                .unwrap();
+        }
+
         // 1. GET /api/skills with repeated tags (OR semantics)
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/skills?tag=time&tag=fetch&sort=name&page=1&page_size=5")
+                    .uri("/api/skills?tag=alpha&tag=beta&sort=name&page=1&page_size=5")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -414,7 +437,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/skills/waystone/timezone-scheduling?include_content=true")
+                    .uri("/api/skills/stripe/stripe-best-practices?include_content=true")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -471,7 +494,7 @@ mod tests {
                     .uri("/api/skills/metadata")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"qualified_names":["waystone/timezone-scheduling","waystone/timezone-scheduling","missing/one"]}"#,
+                        r#"{"qualified_names":["stripe/stripe-best-practices","stripe/stripe-best-practices","missing/one"]}"#,
                     ))
                     .unwrap(),
             )
@@ -484,7 +507,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/skills/facets?tag=time&tag=fetch")
+                    .uri("/api/skills/facets?tag=alpha&tag=beta")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -516,7 +539,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/api/skills/waystone/timezone-scheduling")
+                    .uri("/api/skills/stripe/stripe-best-practices")
                     .body(Body::empty())
                     .unwrap(),
             )

@@ -44,6 +44,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
     #[serde(default)]
     pub launch_on_startup: bool,
     #[serde(default)]
@@ -70,6 +72,15 @@ fn default_true() -> bool {
     true
 }
 
+fn default_language() -> String {
+    "en".to_string()
+}
+
+pub fn is_zh_hk(lang: &str) -> bool {
+    let l = lang.trim().to_ascii_lowercase();
+    l == "zh-hk" || l == "zh_hk" || l == "zh-hant-hk"
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let mut plugins = BTreeMap::new();
@@ -90,6 +101,7 @@ impl Default for AppConfig {
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             minimize_to_tray: true,
             dark_mode: true,
+            language: default_language(),
             launch_on_startup: false,
             watched_skill_dirs: default_skill_dirs(),
             linked_skill_urls: Vec::new(),
@@ -271,8 +283,28 @@ install_router_skill = false
 
         let cfg = AppConfig::load_from_path(&cfg_path).unwrap();
         assert_eq!(cfg.port, 47200);
+        assert_eq!(cfg.language, "en");
         assert_eq!(cfg.agent_prefs["claude-code"].transport, AgentTransport::Stdio);
         assert!(cfg.agent_prefs["claude-code"].install_router_skill);
         assert_eq!(cfg.agent_prefs["antigravity"].transport, AgentTransport::Http);
+    }
+
+    #[test]
+    fn language_defaults_to_en_persists_zh_hk_and_is_zh_hk_matches_variants() {
+        assert!(is_zh_hk("zh-HK"));
+        assert!(is_zh_hk("zh_hk"));
+        assert!(is_zh_hk("ZH-HANT-HK"));
+        assert!(!is_zh_hk("en"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.language, "en");
+        cfg.language = "zh-HK".to_string();
+        cfg.save_to_path(&cfg_path).unwrap();
+
+        let loaded = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(loaded.language, "zh-HK");
+        assert!(is_zh_hk(&loaded.language));
     }
 }

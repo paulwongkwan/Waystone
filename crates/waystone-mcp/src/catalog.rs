@@ -4,289 +4,228 @@ use waystone_skills::parse_skill_markdown;
 
 struct EmbeddedSkill {
     plugin_id: &'static str,
+    owner: &'static str,
     rel_dir: &'static str,
-    repo_rel_path: &'static str,
+    source_url: &'static str,
     markdown: &'static str,
 }
 
-const WAYSTONE_RAW_BASE: &str =
-    "https://raw.githubusercontent.com/paulwongkwan/Waystone/main/assets/default-plugins";
-
 const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     EmbeddedSkill {
-        plugin_id: "filesystem",
-        rel_dir: "safe-workspace-exploration",
-        repo_rel_path: "filesystem/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/filesystem/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "fetch",
-        rel_dir: "web-doc-research",
-        repo_rel_path: "fetch/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/fetch/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "time",
-        rel_dir: "timezone-scheduling",
-        repo_rel_path: "time/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/time/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "windows-diagnostics",
-        rel_dir: "windows-env-triage",
-        repo_rel_path: "windows-diagnostics/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/windows-diagnostics/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "memory",
-        rel_dir: "knowledge-graph-memory",
-        repo_rel_path: "memory/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/memory/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "sequential-thinking",
-        rel_dir: "structured-problem-solving",
-        repo_rel_path: "sequential-thinking/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/sequential-thinking/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "context7",
-        rel_dir: "live-library-docs",
-        repo_rel_path: "context7/SKILL.md",
+        owner: "upstash",
+        rel_dir: "context7-docs",
+        source_url: "https://raw.githubusercontent.com/upstash/context7/master/packages/pi/skills/context7-docs/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/context7/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "playwright",
-        rel_dir: "browser-e2e-automation",
-        repo_rel_path: "playwright/SKILL.md",
+        owner: "microsoft",
+        rel_dir: "playwright-cli",
+        source_url: "https://raw.githubusercontent.com/microsoft/playwright-cli/main/skills/playwright-cli/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/playwright/SKILL.md"),
     },
     EmbeddedSkill {
-        plugin_id: "git",
-        rel_dir: "git-history-and-diff-review",
-        repo_rel_path: "git/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/git/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "cloudflare-docs",
-        rel_dir: "cloudflare-docs-lookup",
-        repo_rel_path: "cloudflare-docs/SKILL.md",
+        owner: "cloudflare",
+        rel_dir: "agents-sdk",
+        source_url: "https://raw.githubusercontent.com/cloudflare/skills/main/skills/agents-sdk/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/cloudflare-docs/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "github",
-        rel_dir: "github-pr-review",
-        repo_rel_path: "github/pr-review/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/github/pr-review/SKILL.md"),
+        owner: "github",
+        rel_dir: "issue-backlog-triage",
+        source_url: "https://raw.githubusercontent.com/github/github-mcp-server/main/pkg/skills/catalog/skills/issue-backlog-triage/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/github/issue-backlog-triage/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "github",
-        rel_dir: "github-issue-triage",
-        repo_rel_path: "github/issue-triage/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/github/issue-triage/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "linear",
-        rel_dir: "linear-issue-workflow",
-        repo_rel_path: "linear/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/linear/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "notion",
-        rel_dir: "notion-knowledge-sync",
-        repo_rel_path: "notion/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/notion/SKILL.md"),
+        owner: "github",
+        rel_dir: "codebase-exploration",
+        source_url: "https://raw.githubusercontent.com/github/github-mcp-server/main/pkg/skills/catalog/skills/codebase-exploration/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/github/codebase-exploration/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "sentry",
-        rel_dir: "sentry-error-triage",
-        repo_rel_path: "sentry/SKILL.md",
+        owner: "getsentry",
+        rel_dir: "code-review",
+        source_url: "https://raw.githubusercontent.com/getsentry/skills/main/skills/code-review/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/sentry/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "chrome-devtools",
-        rel_dir: "chrome-devtools-debugging",
-        repo_rel_path: "chrome-devtools/SKILL.md",
+        owner: "ChromeDevTools",
+        rel_dir: "chrome-devtools",
+        source_url: "https://raw.githubusercontent.com/ChromeDevTools/chrome-devtools-mcp/main/skills/chrome-devtools/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/chrome-devtools/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "cloudflare",
-        rel_dir: "cloudflare-platform-ops",
-        repo_rel_path: "cloudflare/SKILL.md",
+        owner: "cloudflare",
+        rel_dir: "cloudflare",
+        source_url: "https://raw.githubusercontent.com/cloudflare/skills/main/skills/cloudflare/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/cloudflare/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "stripe",
-        rel_dir: "stripe-payments-ops",
-        repo_rel_path: "stripe/SKILL.md",
+        owner: "stripe",
+        rel_dir: "stripe-best-practices",
+        source_url: "https://raw.githubusercontent.com/stripe/ai/main/providers/agent-plugins/plugin/skills/stripe-best-practices/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/stripe/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "firebase",
-        rel_dir: "firebase-app-development",
-        repo_rel_path: "firebase/SKILL.md",
+        owner: "firebase",
+        rel_dir: "firebase-basics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-basics/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/firebase/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "figma",
+        owner: "figma",
         rel_dir: "figma-design-to-code",
-        repo_rel_path: "figma/SKILL.md",
+        source_url: "https://raw.githubusercontent.com/figma/mcp-server-guide/main/skills-figquery/figma-design-to-code/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/figma/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "supabase",
-        rel_dir: "supabase-postgres-workflow",
-        repo_rel_path: "supabase/SKILL.md",
+        owner: "supabase",
+        rel_dir: "supabase-postgres-best-practices",
+        source_url: "https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase-postgres-best-practices/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/supabase/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "netlify",
-        rel_dir: "netlify-deploy-ops",
-        repo_rel_path: "netlify/SKILL.md",
+        owner: "netlify",
+        rel_dir: "netlify-config",
+        source_url: "https://raw.githubusercontent.com/netlify/context-and-tools/main/skills/netlify-config/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/netlify/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "gemini-api-docs",
-        rel_dir: "gemini-api-development",
-        repo_rel_path: "gemini-api-docs/SKILL.md",
+        owner: "google-gemini",
+        rel_dir: "gemini-api-dev",
+        source_url: "https://raw.githubusercontent.com/google-gemini/gemini-skills/main/skills/gemini-api-dev/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/gemini-api-docs/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "mongodb-atlas",
-        rel_dir: "mongodb-atlas-queries",
-        repo_rel_path: "mongodb-atlas/SKILL.md",
+        owner: "mongodb",
+        rel_dir: "mongodb-natural-language-querying",
+        source_url: "https://raw.githubusercontent.com/mongodb/agent-skills/main/plugins/mongodb-atlas/skills/mongodb-natural-language-querying/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/mongodb-atlas/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-gmail",
-        rel_dir: "google-gmail-ops",
-        repo_rel_path: "google-gmail/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-gmail",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-gmail/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-gmail/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-drive",
-        rel_dir: "google-drive-ops",
-        repo_rel_path: "google-drive/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-drive",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-drive/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-drive/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-docs",
-        rel_dir: "google-docs-ops",
-        repo_rel_path: "google-docs/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-docs",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-docs/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-docs/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-sheets",
-        rel_dir: "google-sheets-ops",
-        repo_rel_path: "google-sheets/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-sheets",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-sheets/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-sheets/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-slides",
-        rel_dir: "google-slides-ops",
-        repo_rel_path: "google-slides/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-slides",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-slides/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-slides/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-calendar",
-        rel_dir: "google-calendar-ops",
-        repo_rel_path: "google-calendar/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-calendar",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-calendar/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-calendar/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-chat",
-        rel_dir: "google-chat-ops",
-        repo_rel_path: "google-chat/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-chat",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-chat/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-chat/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-tasks",
-        rel_dir: "google-tasks-ops",
-        repo_rel_path: "google-tasks/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-tasks",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-tasks/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-tasks/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "google-people",
-        rel_dir: "google-people-ops",
-        repo_rel_path: "google-people/SKILL.md",
+        owner: "googleworkspace",
+        rel_dir: "gws-people",
+        source_url: "https://raw.githubusercontent.com/googleworkspace/cli/main/skills/gws-people/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/google-people/SKILL.md"),
     },
     EmbeddedSkill {
-        plugin_id: "gitlab",
-        rel_dir: "gitlab-dev-workflow",
-        repo_rel_path: "gitlab/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/gitlab/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "anthropic-docs",
-        rel_dir: "anthropic-docs-lookup",
-        repo_rel_path: "anthropic-docs/SKILL.md",
+        owner: "anthropics",
+        rel_dir: "claude-api",
+        source_url: "https://raw.githubusercontent.com/anthropics/skills/main/skills/claude-api/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/anthropic-docs/SKILL.md"),
     },
     EmbeddedSkill {
-        plugin_id: "deepwiki",
-        rel_dir: "deepwiki-repo-research",
-        repo_rel_path: "deepwiki/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/deepwiki/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "atlassian",
-        rel_dir: "atlassian-jira-confluence",
-        repo_rel_path: "atlassian/SKILL.md",
+        owner: "atlassian",
+        rel_dir: "atlassian-mcp-code-search",
+        source_url: "https://raw.githubusercontent.com/atlassian/atlassian-mcp-server/main/skills/atlassian-mcp-code-search/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/atlassian/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "vercel",
-        rel_dir: "vercel-deploy-ops",
-        repo_rel_path: "vercel/SKILL.md",
+        owner: "vercel-labs",
+        rel_dir: "deploy-to-vercel",
+        source_url: "https://raw.githubusercontent.com/vercel-labs/agent-skills/main/skills/deploy-to-vercel/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/vercel/SKILL.md"),
     },
     EmbeddedSkill {
-        plugin_id: "clickup",
-        rel_dir: "clickup-task-workflow",
-        repo_rel_path: "clickup/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/clickup/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "intercom",
-        rel_dir: "intercom-support-triage",
-        repo_rel_path: "intercom/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/intercom/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "posthog",
-        rel_dir: "posthog-analytics-ops",
-        repo_rel_path: "posthog/SKILL.md",
+        owner: "PostHog",
+        rel_dir: "analyzing-funnel-correlation",
+        source_url: "https://raw.githubusercontent.com/PostHog/skills/main/skills/omnibus/analyzing-funnel-correlation/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/posthog/SKILL.md"),
     },
     EmbeddedSkill {
-        plugin_id: "paypal",
-        rel_dir: "paypal-commerce-ops",
-        repo_rel_path: "paypal/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/paypal/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "square",
-        rel_dir: "square-payments-ops",
-        repo_rel_path: "square/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/square/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "neon",
-        rel_dir: "neon-postgres-ops",
-        repo_rel_path: "neon/SKILL.md",
+        owner: "neondatabase",
+        rel_dir: "neon-postgres",
+        source_url: "https://raw.githubusercontent.com/neondatabase/agent-skills/main/plugins/antigravity/skills/neon-postgres/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/neon/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "prisma",
-        rel_dir: "prisma-database-ops",
-        repo_rel_path: "prisma/SKILL.md",
+        owner: "prisma",
+        rel_dir: "prisma-cli",
+        source_url: "https://raw.githubusercontent.com/prisma/skills/main/prisma-cli/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/prisma/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "webflow",
-        rel_dir: "webflow-site-ops",
-        repo_rel_path: "webflow/SKILL.md",
+        owner: "webflow",
+        rel_dir: "site-audit",
+        source_url: "https://raw.githubusercontent.com/webflow/webflow-skills/main/plugins/webflow-skills/skills/site-audit/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/webflow/SKILL.md"),
     },
 ];
@@ -302,7 +241,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             runtime: PluginRuntime::Builtin,
             default_enabled: true,
             custom: false,
-            bundled_skill_names: vec!["waystone/safe-workspace-exploration".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Enter semicolon-separated Windows folders the Filesystem server may access (e.g. C:\\Projects;D:\\Docs). Sensitive paths (Windows, System32, .ssh, .aws, .kube) are always blocked.".into(),
             ),
@@ -317,7 +256,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             runtime: PluginRuntime::Builtin,
             default_enabled: true,
             custom: false,
-            bundled_skill_names: vec!["waystone/web-doc-research".into()],
+            bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -330,7 +269,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             runtime: PluginRuntime::Builtin,
             default_enabled: true,
             custom: false,
-            bundled_skill_names: vec!["waystone/timezone-scheduling".into()],
+            bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -343,7 +282,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             runtime: PluginRuntime::Builtin,
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/windows-env-triage".into()],
+            bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -360,7 +299,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/knowledge-graph-memory".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Optional: set MEMORY_FILE_PATH to a permanent local .jsonl file path (e.g. C:\\Users\\<you>\\Documents\\memory.jsonl) so npx cache clears do not wipe stored entities and relations.".into(),
             ),
@@ -382,7 +321,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/structured-problem-solving".into()],
+            bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -399,7 +338,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/live-library-docs".into()],
+            bundled_skill_names: vec!["upstash/context7-docs".into()],
             setup_instructions: Some(
                 "Works without an API key. For higher rate limits and private repositories:\n1. Sign in at context7.com/dashboard and create a free API key.\n2. Paste it into CONTEXT7_API_KEY below (encrypted via Windows DPAPI).".into(),
             ),
@@ -413,12 +352,12 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             category: "Browser".into(),
             runtime: PluginRuntime::Stdio {
                 command: "npx".into(),
-                args: vec!["-y".into(), "@playwright/mcp".into()],
+                args: vec!["-y".into(), "@playwright/mcp@latest".into()],
                 env_keys: vec![],
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/browser-e2e-automation".into()],
+            bundled_skill_names: vec!["microsoft/playwright-cli".into()],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -435,7 +374,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/git-history-and-diff-review".into()],
+            bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -451,7 +390,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/cloudflare-docs-lookup".into()],
+            bundled_skill_names: vec!["cloudflare/agents-sdk".into()],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -471,8 +410,8 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec![
-                "waystone/github-pr-review".into(),
-                "waystone/github-issue-triage".into(),
+                "github/issue-backlog-triage".into(),
+                "github/codebase-exploration".into(),
             ],
             setup_instructions: Some(
                 "1. Open GitHub > Settings > Developer settings > Personal access tokens (Fine-grained or Classic).\n2. Fine-grained PAT: grant Contents, Issues, and Pull Requests (Read & write) on your target repositories. Classic PAT: select repo (plus workflow / read:org if needed).\n3. Generate the token and paste it into GITHUB_PAT below (encrypted via Windows DPAPI).".into(),
@@ -496,7 +435,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/linear-issue-workflow".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
@@ -519,7 +458,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/notion-knowledge-sync".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
@@ -542,7 +481,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/sentry-error-triage".into()],
+            bundled_skill_names: vec!["getsentry/code-review".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
@@ -561,7 +500,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/chrome-devtools-debugging".into()],
+            bundled_skill_names: vec!["ChromeDevTools/chrome-devtools".into()],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -582,7 +521,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/cloudflare-platform-ops".into()],
+            bundled_skill_names: vec!["cloudflare/cloudflare".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
@@ -605,7 +544,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/stripe-payments-ops".into()],
+            bundled_skill_names: vec!["stripe/stripe-best-practices".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.\nNote: Stripe OAuth sessions expire after 14 days; click Reconnect when prompted.".into(),
             ),
@@ -624,7 +563,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/firebase-app-development".into()],
+            bundled_skill_names: vec!["Google LLC/firebase-basics".into()],
             setup_instructions: Some(
                 "Uses your local Firebase CLI login (no API key required):\n1. Run `npx -y firebase-tools@latest login` once in PowerShell and complete Google sign-in.\n2. Enable this server and click Refresh Tools.".into(),
             ),
@@ -647,7 +586,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/figma-design-to-code".into()],
+            bundled_skill_names: vec!["figma/figma-design-to-code".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
@@ -670,7 +609,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/supabase-postgres-workflow".into()],
+            bundled_skill_names: vec!["supabase/supabase-postgres-best-practices".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
@@ -693,7 +632,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/netlify-deploy-ops".into()],
+            bundled_skill_names: vec!["netlify/netlify-config".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
@@ -711,7 +650,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/gemini-api-development".into()],
+            bundled_skill_names: vec!["google-gemini/gemini-api-dev".into()],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -728,7 +667,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/mongodb-atlas-queries".into()],
+            bundled_skill_names: vec!["mongodb/mongodb-natural-language-querying".into()],
             setup_instructions: Some(
                 "1. Open MongoDB Atlas > Database > Connect > Drivers (or use your local MongoDB URI).\n2. Copy the URI: mongodb+srv://<user>:<password>@<cluster>.mongodb.net/<db>?retryWrites=true&w=majority (or mongodb://127.0.0.1:27017/<db>).\n3. Paste it into MDB_MCP_CONNECTION_STRING below (encrypted via Windows DPAPI; passed via environment variable, never CLI args).".into(),
             ),
@@ -758,7 +697,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-gmail-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-gmail".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -784,7 +723,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-drive-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-drive".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -812,7 +751,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-docs-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-docs".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -840,7 +779,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-sheets-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-sheets".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -868,7 +807,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-slides-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-slides".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -896,7 +835,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-calendar-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-calendar".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -926,7 +865,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-chat-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-chat".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback. For write operations (sending messages), also configure the Chat app in Google Cloud Console > Google Chat API > Configuration.\n3. Paste your shared Google OAuth Client ID and Client Secret below, click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -952,7 +891,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-tasks-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-tasks".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -979,7 +918,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/google-people-ops".into()],
+            bundled_skill_names: vec!["googleworkspace/gws-people".into()],
             setup_instructions: Some(
                 "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
             ),
@@ -1005,7 +944,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/gitlab-dev-workflow".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize GitLab.com via OAuth 2.0 Dynamic Client Registration (mcp scope). Optionally enter a pre-registered OAuth Client ID/Secret or fine-grained PAT with MCP Execute permission below. For GitLab Self-Managed, add https://<host>/api/v4/mcp via '+ Add Custom Server'.".into(),
             ),
@@ -1018,12 +957,12 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             description: "Official Anthropic developer documentation remote MCP server for Messages API, tool use, and MCP specs.".into(),
             category: "Docs".into(),
             runtime: PluginRuntime::RemoteHttp {
-                url: "https://docs.claude.com/mcp".into(),
+                url: "https://platform.claude.com/docs/mcp".into(),
                 auth_mode: AuthMode::None,
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/anthropic-docs-lookup".into()],
+            bundled_skill_names: vec!["anthropics/claude-api".into()],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -1039,7 +978,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/deepwiki-repo-research".into()],
+            bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
             secret_required: false,
@@ -1060,7 +999,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/atlassian-jira-confluence".into()],
+            bundled_skill_names: vec!["atlassian/atlassian-mcp-code-search".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a custom OAuth client or API token below.".into(),
             ),
@@ -1083,7 +1022,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/vercel-deploy-ops".into()],
+            bundled_skill_names: vec!["vercel/deploy-to-vercel".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize Vercel via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a token below as fallback.".into(),
             ),
@@ -1106,7 +1045,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/clickup-task-workflow".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize ClickUp via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure an API token below as fallback.".into(),
             ),
@@ -1129,7 +1068,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/intercom-support-triage".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize Intercom via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a bearer token below as fallback.".into(),
             ),
@@ -1152,7 +1091,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/posthog-analytics-ops".into()],
+            bundled_skill_names: vec!["PostHog/analyzing-funnel-correlation".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize PostHog via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a personal API key below as fallback.".into(),
             ),
@@ -1175,7 +1114,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/paypal-commerce-ops".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize PayPal via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
@@ -1198,7 +1137,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/square-payments-ops".into()],
+            bundled_skill_names: vec![],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize Square via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
@@ -1221,7 +1160,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/neon-postgres-ops".into()],
+            bundled_skill_names: vec!["neondatabase/neon-postgres".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize Neon via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a Neon API key below as fallback.".into(),
             ),
@@ -1244,7 +1183,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/prisma-database-ops".into()],
+            bundled_skill_names: vec!["prisma/prisma-cli".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize Prisma via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
@@ -1267,7 +1206,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["waystone/webflow-site-ops".into()],
+            bundled_skill_names: vec!["webflow/webflow-mcp:site-audit".into()],
             setup_instructions: Some(
                 "Click 'Sign in with Chrome' to authorize Webflow via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
@@ -1277,9 +1216,10 @@ pub fn default_plugins() -> Vec<PluginManifest> {
     ]
 }
 
-/// Syncs bundled plugin `SKILL.md` files into `%APPDATA%\Waystone\plugins\...` and SQLite.
-/// Skills belonging to disabled plugins remain indexed with `available = false`.
+/// Syncs verified external official `SKILL.md` playbooks into `%APPDATA%\Waystone\plugins\...` and SQLite.
+/// Legacy Waystone-repo placeholder skills are pruned automatically.
 pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: &[PluginManifest]) -> Result<()> {
+    let _ = db.prune_legacy_waystone_skills();
     let base_dir = waystone_data_dir().join("plugins");
 
     for item in BUNDLED_SKILLS {
@@ -1303,16 +1243,14 @@ pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: 
         let mut entry = parse_skill_markdown(
             &effective_md,
             item.rel_dir,
-            "waystone",
-            "plugin:bundled",
+            item.owner,
+            "plugin:external",
             Some(skill_file.to_string_lossy().into_owned()),
             Some(item.plugin_id.to_string()),
             plugin_enabled,
             Some(effective_md.clone()),
         )?;
-        if entry.source_url.is_none() {
-            entry.source_url = Some(format!("{WAYSTONE_RAW_BASE}/{}", item.repo_rel_path));
-        }
+        entry.source_url = Some(item.source_url.to_string());
         db.upsert_skill(&entry)?;
     }
     db.bump_catalog_revision(None)?;
@@ -1323,6 +1261,46 @@ pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: 
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn external_skills_have_no_waystone_repo_urls_and_match_manifests() {
+        assert_eq!(BUNDLED_SKILLS.len(), 31);
+        let plugins = default_plugins();
+        let mut parsed_names = std::collections::HashSet::new();
+
+        for item in BUNDLED_SKILLS {
+            assert_ne!(item.owner, "waystone");
+            assert!(item.source_url.starts_with("https://raw.githubusercontent.com/"));
+            assert!(
+                !item.source_url.to_ascii_lowercase().contains("paulwongkwan/waystone"),
+                "Skill `{}` still points to Waystone repo",
+                item.rel_dir
+            );
+            let parsed = parse_skill_markdown(
+                item.markdown,
+                item.rel_dir,
+                item.owner,
+                "plugin:external",
+                None,
+                Some(item.plugin_id.to_string()),
+                true,
+                None,
+            )
+            .unwrap();
+            assert_ne!(parsed.owner, "waystone");
+            parsed_names.insert((item.plugin_id, parsed.qualified_name));
+        }
+
+        for m in plugins {
+            for bname in &m.bundled_skill_names {
+                assert!(
+                    parsed_names.contains(&(m.id.as_str(), bname.clone())),
+                    "Manifest `{}` references missing external skill `{bname}`",
+                    m.id
+                );
+            }
+        }
+    }
 
     #[test]
     fn catalog_plugins_have_icons_clean_names_and_token_instructions() {

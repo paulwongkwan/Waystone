@@ -27,6 +27,14 @@ struct RunningStdio {
     last_used: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginAuthRequirement {
+    Ready,
+    NeedsGoogleOAuthCredentials,
+    NeedsOAuthLogin,
+    NeedsRequiredSecret,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginRuntimeState {
     pub manifest: PluginManifest,
@@ -683,10 +691,13 @@ impl McpGateway {
                     .map(|v| !v.trim().is_empty())
                     .unwrap_or(false),
                 PluginRuntime::Stdio { env_keys, .. } => env_keys
-                    .first()
-                    .and_then(|k| self.vault.get(&format!("secret:{}:{k}", m.id)))
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false),
+                    .iter()
+                    .any(|k| {
+                        self.vault
+                            .get(&format!("secret:{}:{k}", m.id))
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false)
+                    }),
                 _ => false,
             };
             let indexed_tools = self
@@ -1023,6 +1034,70 @@ impl McpGateway {
         self.plugin_errors.read().unwrap().get(plugin_id).cloned()
     }
 
+    pub fn plugin_auth_requirement(&self, plugin_id: &str) -> PluginAuthRequirement {
+        let Some(manifest) = self
+            .all_manifests()
+            .into_iter()
+            .find(|m| m.id == plugin_id)
+        else {
+            return PluginAuthRequirement::Ready;
+        };
+
+        match &manifest.runtime {
+            PluginRuntime::RemoteHttp {
+                auth_mode: AuthMode::OAuth2 { .. },
+                ..
+            } => {
+                let has_pat = self
+                    .vault
+                    .get(&format!("pat:{plugin_id}"))
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                if self.vault.has_oauth_token(plugin_id) || has_pat {
+                    return PluginAuthRequirement::Ready;
+                }
+                if plugin_id.starts_with("google-")
+                    && (self.resolved_oauth_client_id(plugin_id).is_none()
+                        || !self.has_oauth_client_secret(plugin_id))
+                {
+                    return PluginAuthRequirement::NeedsGoogleOAuthCredentials;
+                }
+                PluginAuthRequirement::NeedsOAuthLogin
+            }
+            PluginRuntime::RemoteHttp {
+                auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                ..
+            } if manifest.secret_required => {
+                let configured = self
+                    .vault
+                    .get(&format!("secret:{plugin_id}:{secret_key}"))
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                if configured {
+                    PluginAuthRequirement::Ready
+                } else {
+                    PluginAuthRequirement::NeedsRequiredSecret
+                }
+            }
+            PluginRuntime::Stdio { env_keys, .. }
+                if manifest.secret_required && !env_keys.is_empty() =>
+            {
+                let configured = env_keys.iter().any(|k| {
+                    self.vault
+                        .get(&format!("secret:{plugin_id}:{k}"))
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false)
+                });
+                if configured {
+                    PluginAuthRequirement::Ready
+                } else {
+                    PluginAuthRequirement::NeedsRequiredSecret
+                }
+            }
+            _ => PluginAuthRequirement::Ready,
+        }
+    }
+
     /// Completes the OAuth callback, refreshes and indexes tools for the authenticated plugin,
     /// clears or records any refresh error, and notifies listeners.
     pub async fn complete_oauth_callback(
@@ -1058,7 +1133,11 @@ impl McpGateway {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {
                     "tools": { "listChanged": true },
-                    "resources": { "subscribe": false, "listChanged": true }
+                    "prompts": { "listChanged": true },
+                    "resources": { "subscribe": false, "listChanged": true },
+                    "experimental": {
+                        "io.modelcontextprotocol/skills": { "directoryRead": true }
+                    }
                 },
                 "serverInfo": {
                     "name": "Waystone",
@@ -1079,39 +1158,154 @@ impl McpGateway {
                 let call_res = self.handle_meta_tool_call(name, args).await;
                 Ok(serde_json::to_value(call_res).unwrap_or(Value::Null))
             }
-            "resources/list" => {
-                let list = self
-                    .skills
-                    .list_skills(&SkillListQuery {
-                        page: 1,
-                        page_size: 100,
-                        ..Default::default()
-                    })
-                    .unwrap_or_else(|_| waystone_skills::SkillListResponse {
-                        items: vec![],
-                        total: 0,
-                        page: 1,
-                        page_size: 100,
-                        has_more: false,
-                        freshness: waystone_core::CatalogFreshness {
-                            indexed_at: Utc::now().to_rfc3339(),
-                            catalog_revision: 1,
-                            stale: false,
-                            sources_count: 0,
-                        },
-                    });
-                let resources: Vec<Value> = list
+            "prompts/list" => {
+                let list = self.list_active_skills_for_rpc();
+                let prompts: Vec<Value> = list
                     .items
                     .into_iter()
                     .map(|s| {
                         json!({
-                            "uri": format!("skill://{}", s.qualified_name),
                             "name": s.qualified_name,
                             "description": s.description,
-                            "mimeType": "text/markdown"
+                            "arguments": []
                         })
                     })
                     .collect();
+                Ok(json!({ "prompts": prompts }))
+            }
+            "prompts/get" => {
+                let name = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match self.skills.resolve_qualified_name(name) {
+                    Ok(SkillResolution::Found(resolved)) => {
+                        match self.skills.get_skill(&resolved, true, true) {
+                            Ok(Some(detail)) => {
+                                let raw = detail.content.unwrap_or_default();
+                                let body = strip_frontmatter_body(&raw);
+                                Ok(json!({
+                                    "description": detail.description,
+                                    "messages": [{
+                                        "role": "user",
+                                        "content": {
+                                            "type": "text",
+                                            "text": body
+                                        }
+                                    }]
+                                }))
+                            }
+                            Ok(None) => Err(anyhow::anyhow!("Prompt skill not found: {name}")),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Ok(SkillResolution::Ambiguous(cands)) => Err(anyhow::anyhow!(
+                        "Prompt `{name}` is ambiguous: {}",
+                        cands.join(", ")
+                    )),
+                    Ok(SkillResolution::NotFound) => {
+                        Err(anyhow::anyhow!("Prompt skill not found: {name}"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "skills/list" => {
+                let list = self.list_active_skills_for_rpc();
+                let skills: Vec<Value> = list
+                    .items
+                    .into_iter()
+                    .map(|s| {
+                        let files_manifest: Vec<Value> = self
+                            .db
+                            .with_conn(|c| Database::get_skill_files(c, &s.qualified_name))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|f| {
+                                json!({
+                                    "uri": format!("skill://{}/{}", s.qualified_name, f.rel_path),
+                                    "relPath": f.rel_path,
+                                    "sizeBytes": f.size_bytes,
+                                    "sha256": f.sha256
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "uri": format!("skill://{}/SKILL.md", s.qualified_name),
+                            "name": s.name,
+                            "qualifiedName": s.qualified_name,
+                            "description": s.description,
+                            "owner": s.owner,
+                            "resources": files_manifest
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "skills": skills }))
+            }
+            "skills/get" => {
+                let raw_name = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| {
+                        p.get("uri")
+                            .or_else(|| p.get("qualifiedName"))
+                            .or_else(|| p.get("qualified_name"))
+                            .or_else(|| p.get("name"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let stripped = raw_name.strip_prefix("skill://").unwrap_or(raw_name);
+                let normalized = stripped.strip_suffix("/SKILL.md").unwrap_or(stripped);
+                match self.skills.resolve_qualified_name(normalized) {
+                    Ok(SkillResolution::Found(resolved)) => {
+                        match self.skills.get_skill(&resolved, true, true) {
+                            Ok(Some(detail)) => Ok(json!({
+                                "uri": format!("skill://{}/SKILL.md", detail.qualified_name),
+                                "name": detail.name,
+                                "qualifiedName": detail.qualified_name,
+                                "description": detail.description,
+                                "owner": detail.owner,
+                                "content": detail.content.unwrap_or_default(),
+                                "resources": detail.files
+                            })),
+                            Ok(None) => Err(anyhow::anyhow!("Skill not found: {raw_name}")),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Ok(SkillResolution::Ambiguous(cands)) => Err(anyhow::anyhow!(
+                        "Skill `{raw_name}` is ambiguous: {}",
+                        cands.join(", ")
+                    )),
+                    Ok(SkillResolution::NotFound) => {
+                        Err(anyhow::anyhow!("Skill not found: {raw_name}"))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "resources/list" => {
+                let list = self.list_active_skills_for_rpc();
+                let mut resources: Vec<Value> = Vec::new();
+                for s in list.items {
+                    resources.push(json!({
+                        "uri": format!("skill://{}/SKILL.md", s.qualified_name),
+                        "name": s.qualified_name,
+                        "description": s.description,
+                        "mimeType": "text/markdown"
+                    }));
+                    if let Ok(files) = self
+                        .db
+                        .with_conn(|c| Database::get_skill_files(c, &s.qualified_name))
+                    {
+                        for f in files {
+                            resources.push(json!({
+                                "uri": format!("skill://{}/{}", s.qualified_name, f.rel_path),
+                                "name": format!("{}/{}", s.qualified_name, f.rel_path),
+                                "mimeType": "text/plain"
+                            }));
+                        }
+                    }
+                }
                 Ok(json!({ "resources": resources }))
             }
             "resources/read" => {
@@ -1121,27 +1315,49 @@ impl McpGateway {
                     .and_then(|p| p.get("uri"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let raw_qname = uri.strip_prefix("skill://").unwrap_or(uri);
-                match self.skills.resolve_qualified_name(raw_qname) {
+                self.read_skill_resource_uri(uri)
+            }
+            "resources/directory/read" => {
+                let uri = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("uri"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let stripped = uri
+                    .strip_prefix("skill://")
+                    .unwrap_or(uri)
+                    .trim_end_matches('/');
+                let q = stripped.strip_suffix("/SKILL.md").unwrap_or(stripped);
+                match self.skills.resolve_qualified_name(q) {
                     Ok(SkillResolution::Found(resolved)) => {
-                        match self.skills.get_skill(&resolved, true, true) {
-                            Ok(Some(detail)) => Ok(json!({
-                                "contents": [{
-                                    "uri": format!("skill://{}", detail.qualified_name),
-                                    "mimeType": "text/markdown",
-                                    "text": detail.content.unwrap_or_default()
-                                }]
-                            })),
-                            Ok(None) => Err(anyhow::anyhow!("Skill resource not found: {raw_qname}")),
+                        match self.skills.get_skill(&resolved, false, false) {
+                            Ok(Some(detail)) => {
+                                let mut entries = vec![json!({
+                                    "uri": format!("skill://{}/SKILL.md", detail.qualified_name),
+                                    "name": "SKILL.md",
+                                    "type": "file"
+                                })];
+                                for f in detail.files {
+                                    entries.push(json!({
+                                        "uri": format!("skill://{}/{}", detail.qualified_name, f.rel_path),
+                                        "name": f.rel_path,
+                                        "sizeBytes": f.size_bytes,
+                                        "type": "file"
+                                    }));
+                                }
+                                Ok(json!({ "entries": entries }))
+                            }
+                            Ok(None) => Err(anyhow::anyhow!("Skill directory not found: {uri}")),
                             Err(e) => Err(e),
                         }
                     }
                     Ok(SkillResolution::Ambiguous(cands)) => Err(anyhow::anyhow!(
-                        "Skill resource `{raw_qname}` is ambiguous: {}",
+                        "Skill `{uri}` is ambiguous: {}",
                         cands.join(", ")
                     )),
                     Ok(SkillResolution::NotFound) => {
-                        Err(anyhow::anyhow!("Skill resource not found: {raw_qname}"))
+                        Err(anyhow::anyhow!("Skill directory not found: {uri}"))
                     }
                     Err(e) => Err(e),
                 }
@@ -1165,6 +1381,79 @@ impl McpGateway {
         match result {
             Ok(val) => Some(JsonRpcResponse::ok(id, val)),
             Err(err) => Some(JsonRpcResponse::err(id, -32603, err.to_string())),
+        }
+    }
+
+    fn list_active_skills_for_rpc(&self) -> waystone_skills::SkillListResponse {
+        self.skills
+            .list_skills(&SkillListQuery {
+                filter: SkillFilter {
+                    available_only: Some(true),
+                    ..Default::default()
+                },
+                page: 1,
+                page_size: 100,
+                ..Default::default()
+            })
+            .unwrap_or_else(|_| waystone_skills::SkillListResponse {
+                items: vec![],
+                total: 0,
+                page: 1,
+                page_size: 100,
+                has_more: false,
+                freshness: waystone_core::CatalogFreshness {
+                    indexed_at: Utc::now().to_rfc3339(),
+                    catalog_revision: 1,
+                    stale: false,
+                    sources_count: 0,
+                },
+            })
+    }
+
+    fn read_skill_resource_uri(&self, uri: &str) -> Result<Value> {
+        let stripped = uri.strip_prefix("skill://").unwrap_or(uri);
+        let base_qname = stripped.strip_suffix("/SKILL.md").unwrap_or(stripped);
+
+        if let Ok(SkillResolution::Found(resolved)) = self.skills.resolve_qualified_name(base_qname) {
+            return match self.skills.get_skill(&resolved, true, true) {
+                Ok(Some(detail)) => Ok(json!({
+                    "contents": [{
+                        "uri": format!("skill://{}", detail.qualified_name),
+                        "mimeType": "text/markdown",
+                        "text": detail.content.unwrap_or_default()
+                    }]
+                })),
+                Ok(None) => Err(anyhow::anyhow!("Skill resource not found: {base_qname}")),
+                Err(e) => Err(e),
+            };
+        }
+
+        // Check supporting file URI pattern: `skill://<owner>/<name>/<rel_path>`
+        let parts: Vec<&str> = stripped.splitn(3, '/').collect();
+        if parts.len() == 3 {
+            let candidate_qname = format!("{}/{}", parts[0], parts[1]);
+            let rel_path = parts[2];
+            if let Ok(SkillResolution::Found(resolved)) =
+                self.skills.resolve_qualified_name(&candidate_qname)
+            {
+                if let Some(text) = self.skills.read_skill_file(&resolved, rel_path)? {
+                    return Ok(json!({
+                        "contents": [{
+                            "uri": format!("skill://{resolved}/{rel_path}"),
+                            "mimeType": "text/plain",
+                            "text": text
+                        }]
+                    }));
+                }
+            }
+        }
+
+        match self.skills.resolve_qualified_name(base_qname) {
+            Ok(SkillResolution::Ambiguous(cands)) => Err(anyhow::anyhow!(
+                "Skill resource `{base_qname}` is ambiguous: {}",
+                cands.join(", ")
+            )),
+            _ => Err(anyhow::anyhow!("Skill resource not found: {base_qname}")),
         }
     }
 
@@ -1771,7 +2060,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "get_skill".into(),
             description: Some(
-                "Load the full `SKILL.md` playbook and metadata for a qualified skill name (e.g. `waystone/safe-workspace-exploration`) or unambiguous short name."
+                "Load the full `SKILL.md` playbook and metadata for a qualified skill name (e.g. `stripe/stripe-best-practices`) or unambiguous short name."
                     .into(),
             ),
             input_schema: json!({
@@ -1784,6 +2073,34 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
             }),
         },
     ]
+}
+
+fn strip_frontmatter_body(md: &str) -> &str {
+    let trimmed = md.trim_start_matches('\u{feff}');
+    let rest = if let Some(r) = trimmed.strip_prefix("---\r\n") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("---\n") {
+        r
+    } else {
+        return trimmed.trim();
+    };
+    let end = rest
+        .find("\n---\r\n")
+        .map(|i| i + 5)
+        .or_else(|| rest.find("\n---\n").map(|i| i + 4))
+        .or_else(|| rest.find("\r\n---\r\n").map(|i| i + 6))
+        .or_else(|| rest.find("\r\n---\n").map(|i| i + 5));
+    match end {
+        Some(offset) => {
+            let body = rest[offset..].trim();
+            if body.is_empty() {
+                trimmed.trim()
+            } else {
+                body
+            }
+        }
+        None => trimmed.trim(),
+    }
 }
 
 fn slugify_plugin_id(raw: &str) -> String {
@@ -2108,8 +2425,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn gateway_search_tools_call_tool_and_skill_meta_tools() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let _lock = DATA_DIR_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
         let mut cfg = AppConfig::default();
@@ -2182,7 +2514,33 @@ mod tests {
         assert!(!call_res.is_error);
         assert!(call_res.content[0].text.as_ref().unwrap().contains("UTC"));
 
-        // search_skills + get_skill (both qualified and unambiguous short name) increments usage
+        // Auth requirement gate checks
+        assert_eq!(
+            gw.plugin_auth_requirement("filesystem"),
+            PluginAuthRequirement::Ready
+        );
+        assert_eq!(
+            gw.plugin_auth_requirement("google-gmail"),
+            PluginAuthRequirement::NeedsGoogleOAuthCredentials
+        );
+        assert_eq!(
+            gw.plugin_auth_requirement("stripe"),
+            PluginAuthRequirement::NeedsOAuthLogin
+        );
+        assert_eq!(
+            gw.plugin_auth_requirement("github"),
+            PluginAuthRequirement::NeedsRequiredSecret
+        );
+
+        // search_skills + get_skill + prompts/list + prompts/get + skills/list + skills/get
+        gw.update_config(|c| {
+            c.plugins.entry("stripe".into()).or_default().enabled = true;
+        })
+        .unwrap();
+        gw.db()
+            .set_plugin_skills_availability("stripe", true)
+            .unwrap();
+
         let skill_call = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
@@ -2190,7 +2548,7 @@ mod tests {
                 method: "tools/call".into(),
                 params: Some(json!({
                     "name": "get_skill",
-                    "arguments": { "qualified_name": "waystone/timezone-scheduling" }
+                    "arguments": { "qualified_name": "stripe/stripe-best-practices" }
                 })),
             })
             .await
@@ -2199,7 +2557,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(text.contains("waystone/timezone-scheduling"));
+        assert!(text.contains("stripe/stripe-best-practices"));
 
         let short_skill_call = gw
             .handle_rpc(JsonRpcRequest {
@@ -2208,7 +2566,7 @@ mod tests {
                 method: "tools/call".into(),
                 params: Some(json!({
                     "name": "get_skill",
-                    "arguments": { "qualified_name": "timezone-scheduling" }
+                    "arguments": { "qualified_name": "stripe-best-practices" }
                 })),
             })
             .await
@@ -2217,8 +2575,74 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(short_text.contains("waystone/timezone-scheduling"));
+        assert!(short_text.contains("stripe/stripe-best-practices"));
         assert_eq!(gw.skills().get_stats().unwrap().total_invocations, 2);
+
+        let prompts_list = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(4)),
+                method: "prompts/list".into(),
+                params: None,
+            })
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(prompts_list["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "stripe/stripe-best-practices"));
+
+        let prompt_get = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(5)),
+                method: "prompts/get".into(),
+                params: Some(json!({ "name": "stripe/stripe-best-practices" })),
+            })
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(!prompt_get["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+
+        let skills_ext_list = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(6)),
+                method: "skills/list".into(),
+                params: None,
+            })
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(skills_ext_list["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["qualifiedName"] == "stripe/stripe-best-practices"));
+
+        let skills_ext_get = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(7)),
+                method: "skills/get".into(),
+                params: Some(json!({ "uri": "skill://stripe/stripe-best-practices/SKILL.md" })),
+            })
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(
+            skills_ext_get["qualifiedName"].as_str(),
+            Some("stripe/stripe-best-practices")
+        );
     }
 
     static DATA_DIR_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
