@@ -176,7 +176,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::broadcast;
     use tower::ServiceExt;
-    use waystone_core::{AppConfig, Database, SecretVault};
+    use waystone_core::{AppConfig, Database, PluginUserConfig, SecretVault, ToolRecord};
     use waystone_mcp::McpGateway;
 
     use crate::build_router;
@@ -186,7 +186,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
-        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.plugins.insert(
+            "cloudflare-docs".into(),
+            PluginUserConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let gw = McpGateway::new(db.clone(), cfg, vault).unwrap();
+        db.replace_plugin_tools(
+            "cloudflare-docs",
+            &[ToolRecord {
+                qualified_name: "cloudflare-docs__search_docs".into(),
+                plugin_id: "cloudflare-docs".into(),
+                tool_name: "search_docs".into(),
+                description: "Search timezone and developer documentation".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                updated_at: "2026-12-03T00:00:00Z".into(),
+            }],
+        )
+        .unwrap();
         let (tx, _) = broadcast::channel(8);
         let (show_tx, _) = broadcast::channel(8);
         let app = build_router(AppState {
@@ -247,7 +267,7 @@ mod tests {
             Some(session_id.as_str())
         );
 
-        // 3. POST /mcp tools/call search_tools -> finds time__get_current_time
+        // 3. POST /mcp tools/call search_tools -> finds cloudflare-docs__search_docs
         let search_resp = app
             .clone()
             .oneshot(
@@ -276,7 +296,7 @@ mod tests {
         assert!(v["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("time__get_current_time"));
+            .contains("cloudflare-docs__search_docs"));
 
         // 4. GET /mcp: 405 with Allow header for SSE Accept, 200 JSON otherwise
         let get_sse = app

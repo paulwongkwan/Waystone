@@ -1,24 +1,39 @@
+<p align="center">
+  <img src="assets/banner.png" alt="Waystone — Native MCP Gateway & Skill Hub" width="100%" />
+</p>
+
 <div align="center">
 
-<img src="assets/icon.png" width="88" height="88" alt="Waystone Logo" />
-
-# Waystone
-
-**Slim, Native Windows Skill & MCP Gateway in Pure Rust**  
+**Slim, Native Cross-Platform Skill & MCP Gateway in Pure Rust**  
 *(No Docker · No WSL · No WebView2)*
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Beta Release](https://img.shields.io/badge/release-v0.1.0--beta.2-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
-[![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Fluent-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
-[![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-46%20Servers-10B981?style=for-the-badge)](#-46-official-mcp-servers-with-official-icons)
-[![External Skills](https://img.shields.io/badge/Skills-31%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-5-skills-catalog-skills-tab)
+[![Release](https://img.shields.io/badge/release-v0.1.0--beta.4-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4)
+[![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
+[![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
+[![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-26%20Servers-10B981?style=for-the-badge)](#-26-official-mcp-servers-with-official-icons)
+[![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-5-skills-catalog-skills-tab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
 </div>
 
-Waystone gives Windows AI coding agents a single, lightweight discovery gateway for **Model Context Protocol (MCP) tools** and **Agent Skills (`SKILL.md`)** without flooding your agent's context window or keeping dozens of idle Node.js / Python background processes running.
+Waystone gives **Windows** and **macOS (Apple Silicon)** AI coding agents a single, lightweight control plane for **Model Context Protocol (MCP) tools** and **Agent Skills (`SKILL.md`)** without flooding your agent's context window or keeping dozens of idle background processes running.
+
+---
+
+## 🤔 What is an MCP Gateway — and Why Do You Need One?
+
+An **MCP Gateway** is a single local proxy and control plane that sits between your AI clients (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Gemini CLI, Antigravity, Codex CLI, Cline, Zed) and all of your MCP servers & Agent Skills. Instead of configuring every server separately inside every editor, every AI client connects to **one endpoint** (`http://127.0.0.1:18964/mcp` or `waystone stdio`).
+
+| Challenge Without a Gateway | With Waystone MCP Gateway |
+| :--- | :--- |
+| **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **On-Demand Discovery (`search_tools` / `search_skills`)** — Clients see just 6 compact meta-tools backed by hybrid **BM25 + SQLite FTS5** search and load schemas only when needed. |
+| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 26+ official MCP servers + custom servers once in Waystone and 1-click connect up to **10 AI clients** (with automatic `.waystone.bak` backups). |
+| **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
+| **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`) or **macOS Keychain (AES-256-GCM)**, alongside centralized OAuth 2.1 + PKCE sign-in. |
+| **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Playground & Logs** — Toggle **Safe Mode (Read-Only)**, disable or flag individual tools for **Interactive Human Approval**, test inputs in the **Tool Playground**, and inspect live `stderr` + SQLite audit logs. |
 
 ---
 
@@ -27,7 +42,7 @@ Waystone gives Windows AI coding agents a single, lightweight discovery gateway 
 <p align="center">
   <img src="assets/screenshots/catalog-en-dark.png" alt="Waystone Dark Mode — English Catalog" width="92%" />
   <br />
-  <sub><b>Dark Theme (English)</b> — 46 official MCP servers, instant search, category filters, and live Gateway status (~20 MB RAM).</sub>
+  <sub><b>Dark Theme (English)</b> — Curated official MCP servers, instant search, category filters, and live Gateway status (~20 MB RAM).</sub>
 </p>
 
 <table>
@@ -35,12 +50,12 @@ Waystone gives Windows AI coding agents a single, lightweight discovery gateway 
     <td width="50%" align="center">
       <img src="assets/screenshots/catalog-en-light.png" alt="Waystone Light Mode — English Catalog" width="100%" />
       <br />
-      <sub><b>Light Theme (English)</b> — Fluent light palette persisted in <code>config.toml</code>.</sub>
+      <sub><b>Light Theme (English)</b> — Native light palette persisted in <code>config.toml</code>.</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/screenshots/catalog-zh-hk.png" alt="Waystone Traditional Chinese Hong Kong Catalog" width="100%" />
       <br />
-      <sub><b>繁體中文（香港）</b> — Full Traditional Chinese UI across Settings, Catalog, Clients, Skills, and System Tray.</sub>
+      <sub><b>繁體中文（香港）</b> — Full Traditional Chinese UI across Settings, Catalog, Clients, Skills, and System Tray / Menu Bar.</sub>
     </td>
   </tr>
 </table>
@@ -51,23 +66,23 @@ Waystone gives Windows AI coding agents a single, lightweight discovery gateway 
 
 ```mermaid
 flowchart LR
-    subgraph Clients["10 Supported Windows AI Clients"]
+    subgraph Clients["10 Supported Windows & macOS AI Clients"]
         CC["Claude Code / Desktop"]
         VSC["VS Code / Cursor / Windsurf"]
         GEM["Gemini CLI / Antigravity"]
         OT["Codex CLI / Cline / Zed"]
     end
 
-    subgraph GW["Waystone Gateway (127.0.0.1:47200/mcp & stdio)"]
+    subgraph GW["Waystone Gateway (127.0.0.1:18964/mcp & stdio)"]
         DISC["search_tools & search_skills<br/>(BM25 + SQLite FTS5)"]
-        AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI Secrets Vault"]
+        SAFE["Safety Policy, Approval Modal<br/>& Tool Playground / Logs"]
+        AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI / macOS Keychain Vault"]
         PROJ["AI Client Skill Projection<br/>(~/.claude, ~/.gemini/antigravity, ~/.agents)"]
     end
 
-    subgraph Servers["46 Official MCP Servers + 31 External Skills"]
-        BI["Built-in Rust (4)<br/>filesystem · fetch · time · windows-diagnostics"]
-        ST["Lazy npx / uvx Stdio (8)<br/>Spawned on call_tool, idle-reaped"]
-        OA["Remote HTTP & OAuth 2.1 (25)<br/>Docs · GitHub · GitLab · Stripe · Linear..."]
+    subgraph Servers["26 Official MCP Servers + 36 External Skills"]
+        ST["Lazy npx / uvx Stdio (5)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB"]
+        OA["Remote HTTP & OAuth 2.1 (12)<br/>Docs · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
     end
 
@@ -80,81 +95,59 @@ flowchart LR
 
 ## ✨ Highlights
 
-- 🖥️ **Native Windows Fluent UI & System Tray** *(Slint Software Renderer + Win32 Tray)*:
-  - Pure Rust native binary (~15–28 MB RAM with window open, ~4–8 MB minimized to tray).
-  - Bilingual UI (**English** & **繁體中文（香港）**), **Dark / Light** themes, **Minimize to Tray**, **Start with Windows**, and auto-dismissing status toast notifications (4s info, 8s error, 15s background actions).
-- 🧩 **46 Curated Official MCP Servers (Zero Docker)**:
-  - **4 Built-in Rust servers** (0 extra RAM), **8 lazy-spawned `npx` / `uvx` stdio servers** (`CREATE_NO_WINDOW` + Windows Job Object cleanup), **4 public no-auth Remote HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **19 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace remote servers** with clickable **Source** links and instant catalog refresh on `mcp-add` / `mcp-remove`.
-- 🔐 **Auth-Before-Enable Gating & Windows DPAPI Vault**:
+- 🖥️ **Native Cross-Platform Desktop UI & Tray / Menu Bar** *(Slint Software Renderer)*:
+  - Pure Rust native binary for **Windows (x64)** and **macOS (Apple Silicon arm64)** — ~15–28 MB RAM with window open, ~4–8 MB minimized.
+  - Bilingual UI (**English** & **繁體中文（香港）**), **Dark / Light** themes, **Minimize to System Tray / Menu Bar**, **Start on Login** (Windows Registry / macOS `LaunchAgent`), and auto-dismissing status banners.
+- 🧩 **26 Curated Official MCP Servers (Zero Docker)**:
+  - **5 lazy-spawned `npx` / `uvx` stdio servers** (Windows Job Object / Unix PGID process supervision + isolated `npx` runtime working directory), **3 public no-auth Docs HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **7 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace remote servers** with clickable **Source** links and instant catalog refresh on `mcp-add` / `mcp-remove`.
+- 🛡️ **Per-Tool Safety Gate, Approval Modal, Playground & Live Logs**:
+  - Enable **Safe Mode (Read-Only)** per server to block write/destructive calls, pause individual tools, require interactive desktop **Human-in-the-Loop Approval** with live JSON argument previews, test any tool interactively in the **Tool Playground**, and read live `stderr` logs.
+- 🔐 **Auth-Before-Enable Gating, Multi-Account OAuth & Encrypted Vault**:
   - Prevents enabling unauthenticated OAuth or secret-required servers until signed in or configured.
-  - Supports RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 + PKCE `S256` via Google Chrome (plus one-click Google Workspace OAuth sign-in via relay or custom GCP Client override) and encrypts all tokens/secrets with Windows DPAPI (`CryptProtectData`) in `secrets.bin`.
-- 📚 **31 Verified External Skills + Custom Links & Client Projection**:
-  - Ships verified upstream external `SKILL.md` playbooks (no Waystone-hosted placeholders).
-  - Add custom skills by link (`owner/repo`, GitHub/GitLab URL, raw `SKILL.md`, or JSON catalog) with a live progress bar.
-  - Expose active skills via MCP `prompts/list` + `prompts/get`, `resources/list` + `resources/read`, `io.modelcontextprotocol/skills` (`skills/list`, `skills/get`, `resources/directory/read`), REST API (`/api/skills/...`), or opt-in file projection to **Claude Code**, **Antigravity**, and **`.agents`**.
+  - Supports multi-account Chrome OAuth 2.1 + PKCE `S256` switching and encrypts all tokens/secrets in `secrets.bin` via **Windows DPAPI** on Windows or **macOS Keychain + AES-256-GCM** on macOS.
+- 🔄 **SHA-256 Verified In-App Auto-Updater**:
+  - Checks GitHub Releases (auto or manual), downloads the platform installer (`-x64-setup.exe` on Windows, `-macos-arm64.dmg` on Apple Silicon macOS), and verifies it against `SHA256SUMS.txt` before launching.
+- 📚 **36 Verified External Skills (Including All 15 Official Firebase Agent Skills)**:
+  - Ships verified upstream `SKILL.md` playbooks and imports custom skills (`owner/repo`, GitHub/GitLab URL, raw `SKILL.md`, or JSON catalog) with live sync progress.
+  - Exposes skills via MCP `prompts/*`, `resources/*`, `io.modelcontextprotocol/skills`, REST API (`/api/skills/...`), and opt-in safe projection to **Claude Code**, **Antigravity**, and **`.agents`**.
 - 🔌 **1-Click AI Client Integration**:
-  - Auto-detects **10 Windows AI clients** and writes clean atomic configs (with `.waystone.bak` backup).
+  - Auto-detects **10 Windows / macOS AI clients** and writes clean atomic configs (creating a `.waystone.bak` backup automatically).
 
 ---
 
-## 🧩 46 Official MCP Servers (With Official Icons)
+## 🧩 26 Official MCP Servers (With Official Icons)
 
-### Built-in Rust Servers (4) — Zero External Runtime
-
-| Icon | Server | Category | Notes |
-| :---: | :--- | :--- | :--- |
-| <img src="assets/plugin-icons/filesystem.svg" width="22" height="22" alt="Filesystem" /> | **Filesystem** (`filesystem`) | Core | Sandboxed local file read/list/search across allowed folders |
-| <img src="assets/plugin-icons/fetch.svg" width="22" height="22" alt="Web Fetch" /> | **Web Fetch** (`fetch`) | Web | HTTP/HTTPS fetch with clean HTML-to-Markdown/text conversion |
-| <img src="assets/plugin-icons/time.svg" width="22" height="22" alt="Time" /> | **Time & Timezones** (`time`) | Utilities | Current UTC/local clock and IANA timezone conversion |
-| <img src="assets/plugin-icons/windows-diagnostics.svg" width="22" height="22" alt="Windows Diagnostics" /> | **Windows Diagnostics** (`windows-diagnostics`) | Windows | Read-only OS/RAM stats, process list, clipboard, and port check |
-
-### Local `npx` / `uvx` Stdio Servers (8) — Lazy-Spawned & Idle-Reaped
+### Local `npx` / `uvx` Stdio Servers (5) — Lazy-Spawned & Idle-Reaped
 
 | Icon | Server | Runtime | Notes |
 | :---: | :--- | :--- | :--- |
 | <img src="assets/plugin-icons/playwright.svg" width="22" height="22" alt="Playwright" /> | **Playwright** (`playwright`) | `npx @playwright/mcp@latest` | Automated Chromium/Edge browser driving & DOM snapshots |
 | <img src="assets/plugin-icons/chrome-devtools.svg" width="22" height="22" alt="Chrome DevTools" /> | **Chrome DevTools** (`chrome-devtools`) | `npx chrome-devtools-mcp@latest` | Live Chrome tabs, console logs, network, CSS & Lighthouse |
-| <img src="assets/plugin-icons/context7.png" width="22" height="22" alt="Context7" /> | **Context7** (`context7`) | `npx @upstash/context7-mcp` | Up-to-date framework & SDK documentation (optional `CONTEXT7_API_KEY`) |
-| <img src="assets/plugin-icons/memory.svg" width="22" height="22" alt="Memory" /> | **Memory Knowledge Graph** (`memory`) | `npx @modelcontextprotocol/server-memory` | Persistent entity/relation knowledge graph (optional `MEMORY_FILE_PATH`) |
-| <img src="assets/plugin-icons/sequential-thinking.svg" width="22" height="22" alt="Sequential Thinking" /> | **Sequential Thinking** (`sequential-thinking`) | `npx @modelcontextprotocol/server-sequential-thinking` | Structured step-by-step reflective reasoning |
 | <img src="assets/plugin-icons/git.svg" width="22" height="22" alt="Git" /> | **Git** (`git`) | `uvx mcp-server-git` | Repository status, commit logs, diffs & branches |
-| <img src="assets/plugin-icons/firebase.svg" width="22" height="22" alt="Firebase" /> | **Firebase** (`firebase`) | `npx firebase-tools@latest mcp` | Firestore, Auth, Security Rules & Hosting (via Firebase CLI login) |
+| <img src="assets/plugin-icons/firebase.svg" width="22" height="22" alt="Firebase" /> | **Firebase** (`firebase`) | `npx -y firebase-tools@latest mcp` | Firestore, Auth, Realtime DB, Hosting, Security Rules & Crashlytics (+ all 15 official `firebase/agent-skills`) |
 | <img src="assets/plugin-icons/mongodb-atlas.svg" width="22" height="22" alt="MongoDB Atlas" /> | **MongoDB Atlas** (`mongodb-atlas`) | `npx mongodb-mcp-server@latest` | Collections, schemas & queries (`MDB_MCP_CONNECTION_STRING` required) |
 
-### Public No-Auth Remote HTTP Servers (4)
+### Public No-Auth Remote HTTP Servers (3)
 
 | Icon | Server | Category | Endpoint |
 | :---: | :--- | :--- | :--- |
 | <img src="assets/plugin-icons/cloudflare-docs.svg" width="22" height="22" alt="Cloudflare Docs" /> | **Cloudflare Docs** (`cloudflare-docs`) | Docs | `https://docs.mcp.cloudflare.com/mcp` |
 | <img src="assets/plugin-icons/gemini-api-docs.svg" width="22" height="22" alt="Gemini API Docs" /> | **Gemini API Docs** (`gemini-api-docs`) | Docs | `https://gemini-api-docs-mcp.dev` |
 | <img src="assets/plugin-icons/anthropic-docs.svg" width="22" height="22" alt="Anthropic Docs" /> | **Anthropic Docs** (`anthropic-docs`) | Docs | `https://platform.claude.com/docs/mcp` |
-| <img src="assets/plugin-icons/deepwiki.svg" width="22" height="22" alt="DeepWiki" /> | **DeepWiki** (`deepwiki`) | Docs | `https://mcp.deepwiki.com/mcp` |
 
-### Remote Authenticated MCP Servers (21) — API Keys, Bearer PAT & OAuth 2.1 + DCR
+### Remote Authenticated MCP Servers (9) — API Keys, Bearer PAT & OAuth 2.1 + DCR
 
 | Icon | Server | Auth | Category |
 | :---: | :--- | :--- | :--- |
 | <img src="assets/plugin-icons/google-developer-knowledge.svg" width="22" height="22" alt="Google Developer Knowledge" /> | **Google Developer Knowledge** (`google-developer-knowledge`) | Header (`X-Goog-Api-Key`) | Docs |
 | <img src="assets/readme-icons/github.svg" width="22" height="22" alt="GitHub" /> | **GitHub** (`github`) | Bearer (`GITHUB_PAT`) | VCS |
 | <img src="assets/plugin-icons/gitlab.svg" width="22" height="22" alt="GitLab" /> | **GitLab** (`gitlab`) | OAuth 2.1 + DCR / PAT | VCS |
-| <img src="assets/plugin-icons/linear.svg" width="22" height="22" alt="Linear" /> | **Linear** (`linear`) | OAuth 2.1 + DCR / PAT | Productivity |
-| <img src="assets/readme-icons/notion.svg" width="22" height="22" alt="Notion" /> | **Notion** (`notion`) | OAuth 2.1 + DCR / PAT | Productivity |
 | <img src="assets/plugin-icons/atlassian.svg" width="22" height="22" alt="Atlassian" /> | **Atlassian** (`atlassian`) | OAuth 2.1 + DCR / Token | Productivity |
-| <img src="assets/plugin-icons/clickup.svg" width="22" height="22" alt="ClickUp" /> | **ClickUp** (`clickup`) | OAuth 2.1 + DCR / PAT | Productivity |
-| <img src="assets/plugin-icons/sentry.svg" width="22" height="22" alt="Sentry" /> | **Sentry** (`sentry`) | OAuth 2.1 + DCR / PAT | Observability |
-| <img src="assets/plugin-icons/posthog.svg" width="22" height="22" alt="PostHog" /> | **PostHog** (`posthog`) | OAuth 2.1 + DCR / Key | Observability |
 | <img src="assets/plugin-icons/cloudflare.svg" width="22" height="22" alt="Cloudflare" /> | **Cloudflare** (`cloudflare`) | OAuth 2.1 + DCR / PAT | Cloud |
-| <img src="assets/plugin-icons/netlify.svg" width="22" height="22" alt="Netlify" /> | **Netlify** (`netlify`) | OAuth 2.1 + DCR / PAT | Cloud |
-| <img src="assets/readme-icons/vercel.svg" width="22" height="22" alt="Vercel" /> | **Vercel** (`vercel`) | OAuth 2.1 + DCR / Token | Cloud |
 | <img src="assets/plugin-icons/figma.svg" width="22" height="22" alt="Figma" /> | **Figma** (`figma`) | OAuth 2.1 + DCR / PAT | Design |
-| <img src="assets/plugin-icons/webflow.svg" width="22" height="22" alt="Webflow" /> | **Webflow** (`webflow`) | OAuth 2.1 + DCR | Design |
-| <img src="assets/plugin-icons/supabase.svg" width="22" height="22" alt="Supabase" /> | **Supabase** (`supabase`) | OAuth 2.1 + DCR / PAT | Database |
-| <img src="assets/plugin-icons/neon.svg" width="22" height="22" alt="Neon" /> | **Neon** (`neon`) | OAuth 2.1 + DCR / Key | Database |
-| <img src="assets/plugin-icons/prisma.svg" width="22" height="22" alt="Prisma" /> | **Prisma** (`prisma`) | OAuth 2.1 + DCR | Database |
 | <img src="assets/plugin-icons/stripe.svg" width="22" height="22" alt="Stripe" /> | **Stripe** (`stripe`) | OAuth 2.1 + DCR / PAT | Payments |
 | <img src="assets/plugin-icons/paypal.svg" width="22" height="22" alt="PayPal" /> | **PayPal** (`paypal`) | OAuth 2.1 + DCR | Payments |
 | <img src="assets/readme-icons/square.svg" width="22" height="22" alt="Square" /> | **Square** (`square`) | OAuth 2.1 + DCR | Payments |
-| <img src="assets/plugin-icons/intercom.svg" width="22" height="22" alt="Intercom" /> | **Intercom** (`intercom`) | OAuth 2.1 + DCR / Token | Support |
 
 ### Google Workspace Official Remote MCP Servers (9) — 1-Click Chrome OAuth
 
@@ -176,122 +169,118 @@ flowchart LR
 
 ## 📦 Installation
 
-### Option 1: Windows Installer *(Recommended)*
+### Windows 10 / 11 (x64)
 
-1. Download **`Waystone-0.1.0-beta.2-x64-setup.exe`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2).
-2. Run the installer (per-user install, no Administrator privileges required by default).
-3. Optional installer tasks:
-   - Create a Desktop shortcut.
-   - Start Waystone minimized to system tray on Windows sign-in.
-4. Launch **Waystone** from the Start Menu. Uninstalling via Windows **Installed Apps** cleanly removes application shortcuts and startup entry.
+1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.4-x64-setup.exe`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.4-x64-portable.zip`**, extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 
-### Option 2: Portable ZIP
+### macOS (Apple Silicon `arm64`, macOS 13+)
 
-1. Download **`Waystone-0.1.0-beta.2-x64-portable.zip`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2).
-2. Extract to any folder (e.g., `D:\Tools\Waystone\`).
-3. Run `waystone.exe`. Settings and databases still live cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+1. Download **`Waystone-0.1.0-beta.4-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4).
+2. Open the `.dmg` and drag **`Waystone.app`** into **Applications**.
+3. **First-launch Gatekeeper note *(ad-hoc signed build)***: Because this open-source build is ad-hoc signed without a paid Apple Developer ID certificate, macOS Gatekeeper may quarantine the downloaded app on first launch. Run in Terminal:
+   ```bash
+   xattr -cr /Applications/Waystone.app
+   ```
+   *(Or **Right-click → Open** on `Waystone.app`.)*
 
-### Option 3: Build from Source (Windows)
+### Build from Source (Windows & macOS)
 
 **Build requirements**:
-- Rust toolchain (`rustup` / `cargo` 1.80+) with MSVC build tools
-- Optional (for creating the `.exe` installer): [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`)
+- Rust toolchain (`rustup` / `cargo` 1.80+) — MSVC build tools on Windows, or Xcode Command Line Tools on macOS
+- Optional Windows installer packaging: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`)
 
 ```powershell
+# Windows
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.4"
 ```
 
-To build both the Windows installer (`.exe`) and portable archive (`.zip`):
-
-```powershell
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.2"
+```bash
+# macOS (Apple Silicon)
+cargo test --workspace
+./scripts/build-macos-dmg.sh 0.1.0-beta.4
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*
 
 | Plugin Type | Prerequisite |
 | :--- | :--- |
-| Built-in Rust (`filesystem`, `fetch`, `time`, `windows-diagnostics`) | None |
-| Node.js stdio servers (`playwright`, `memory`, `sequential-thinking`, `context7`, `chrome-devtools`, `firebase`, `mongodb-atlas`) | [Node.js 20+](https://nodejs.org/) (`npx` in `PATH`) |
-| Python `uvx` stdio server (`git`) | [`uv` / `uvx`](https://docs.astral.sh/uv/) (`uvx.exe`) |
-| Remote OAuth / Google Workspace | Google Chrome (for OAuth browser sign-in) |
+| Node.js stdio servers (`playwright`, `chrome-devtools`, `firebase`, `mongodb-atlas`) | [Node.js 20+](https://nodejs.org/) (`npx` in `PATH`) |
+| Python `uvx` stdio server (`git`) | [`uv` / `uvx`](https://docs.astral.sh/uv/) (`uvx` / `uvx.exe`) |
+| Remote OAuth / Google Workspace | Google Chrome (for OAuth browser sign-in; falls back to default browser on macOS) |
 
 ---
 
 ## 🚀 Quick Start Guide
 
-### 1. Launch & System Tray
+### 1. Launch & System Tray / Menu Bar
 
-- Opening `waystone.exe` launches the GUI, system tray icon, and local MCP & Skill gateway at `http://127.0.0.1:47200/mcp`.
-- Closing the window when **Minimize to Tray** is enabled keeps Waystone running in the notification area (~4–8 MB RAM). Double-click the tray icon or run `waystone.exe` again to restore and focus the existing window.
-- Right-click the tray icon to jump straight to any tab (**Catalog**, **My Catalog**, **Clients**, **Skills**, **Gateway**, **Settings**), toggle **Start with Windows**, or **Quit**.
+- Opening Waystone launches the GUI, tray / menu bar icon, and local MCP & Skill gateway at `http://127.0.0.1:18964/mcp`.
+- Closing (or minimizing on Windows) when **Minimize to Tray / Menu Bar** is enabled keeps Waystone running quietly in the background (~4–8 MB RAM). Double-click the tray icon / open menu bar or run `waystone` again to restore and focus the window.
+- Right-click (Windows) or click (macOS) the tray icon to jump to any tab, toggle **Start on Login**, or **Quit**.
 
 ### 2. Connect Your AI Clients (**Clients** Tab)
 
-Waystone scans your user profile and `%APPDATA%` for installed AI clients:
+Waystone scans your user profile and OS application support directories for 10 AI clients:
 
-| Client | Config File Written | Key |
-| :--- | :--- | :--- |
-| **Claude Code** | `%USERPROFILE%\.claude.json` | `mcpServers` |
-| **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | `mcpServers` |
-| **VS Code** | `%APPDATA%\Code\User\mcp.json` | `servers` |
-| **Cursor** | `%USERPROFILE%\.cursor\mcp.json` | `mcpServers` |
-| **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `mcpServers` |
-| **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | `mcpServers` |
-| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` | `mcpServers` |
-| **OpenAI Codex CLI** | `%USERPROFILE%\.codex\config.toml` | `mcp_servers` |
-| **Cline** | `%APPDATA%\Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` | `mcpServers` |
-| **Zed** | `%APPDATA%\Zed\settings.json` | `context_servers` |
+| Client | Windows Config Path | macOS Config Path | Key |
+| :--- | :--- | :--- | :--- |
+| **Claude Code** | `%USERPROFILE%\.claude.json` | `~/.claude.json` | `mcpServers` |
+| **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | `~/Library/Application Support/Claude/claude_desktop_config.json` | `mcpServers` |
+| **VS Code** | `%APPDATA%\Code\User\mcp.json` | `~/Library/Application Support/Code/User/mcp.json` | `servers` |
+| **Cursor** | `%USERPROFILE%\.cursor\mcp.json` | `~/.cursor/mcp.json` | `mcpServers` |
+| **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
+| **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | `~/.gemini/settings.json` | `mcpServers` |
+| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` | `~/.gemini/config/mcp_config.json` | `mcpServers` |
+| **OpenAI Codex CLI** | `%USERPROFILE%\.codex\config.toml` | `~/.codex/config.toml` | `mcp_servers` |
+| **Cline** | `%APPDATA%\Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` | `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `mcpServers` |
+| **Zed** | `%APPDATA%\Zed\settings.json` | `~/.config/zed/settings.json` | `context_servers` |
 
-For each detected client, choose **Streamable HTTP** (`http://127.0.0.1:47200/mcp`, default) or **Stdio** (`waystone.exe stdio`), optionally enable **Install Router Skill**, and toggle **Connected** ON.
+For each detected client, choose **Streamable HTTP** (`http://127.0.0.1:18964/mcp`, default) or **Stdio** (`waystone stdio`), optionally enable **Install Router Skill**, and toggle **Connected** ON.
 
-### 3. Enable & Configure MCP Servers (**Catalog** & **My Catalog** Tabs)
+### 3. Enable, Configure & Inspect Servers (**Catalog** & **My Catalog** Tabs)
 
-- **No-Auth Servers** *(Built-in, `npx`/`uvx` without required key, and public docs HTTP)*: Flip **Enable** ON to immediately index tools.
-- **API Key / Secret Servers** (`github`, `mongodb-atlas`): Flipping **Enable** opens the config drawer asking for the required secret (`GITHUB_PAT`, `MDB_MCP_CONNECTION_STRING`), encrypts it via DPAPI, and enables the server.
-- **OAuth 2.1 + DCR Servers** (`linear`, `notion`, `gitlab`, `figma`, `stripe`, `sentry`, `cloudflare`, `atlassian`, `vercel`, `neon`, `supabase`, `netlify`, etc.):
-  1. Flip **Enable** ON — Waystone prompts **Sign in with Chrome & Enable** (or **Configure / Token** to enter a fallback PAT).
-  2. Complete sign-in in Chrome; Waystone exchanges the PKCE code, saves tokens in `secrets.bin`, enables the server, and indexes its tools automatically.
+- **No-Auth Servers** *(`npx`/`uvx` without required key and public docs HTTP)*: Flip **Enable** ON to immediately index tools.
+- **API Key / Secret Servers** (`github`, `mongodb-atlas`, `google-developer-knowledge`): Flipping **Enable** opens the config drawer asking for the required key, encrypts it into `secrets.bin`, and enables the server.
+- **OAuth 2.1 + DCR & Multi-Account Servers** (`gitlab`, `figma`, `stripe`, `cloudflare`, `atlassian`, `paypal`, `square`):
+  1. Flip **Enable** ON — Waystone prompts **Sign in with Chrome & Enable** (or open **Accounts & Setup** to add/switch labeled OAuth accounts or configure a fallback PAT).
+  2. Complete sign-in in Chrome; Waystone exchanges the PKCE code, stores tokens encrypted on disk, enables the server, and indexes tools automatically.
+- **Inspect & Test** *(Tool Policy, Approval Gate, Playground & Logs)*:
+  - Toggle **Safe Mode (Read-Only)** on any server, enable/pause individual tools, or flag tools to require interactive **Human Approval**.
+  - Use **Playground** to run any indexed tool directly with prefilled sample JSON, and inspect live `stderr` server output under **Logs**.
 - **Custom MCP Servers**: Click **+ Add Custom Server** to add either a single Stdio/HTTP server or paste a full `mcpServers` / `servers` / `context_servers` JSON block.
 
 ### 4. 🔐 Google Workspace MCP Setup (Through Chrome)
 
-All **9 Google Workspace servers** work out of the box via Waystone's stateless PKCE OAuth relay (tokens stay encrypted locally in Windows DPAPI — zero Client Secret required):
+All **9 Google Workspace servers** work out of the box via Waystone's PKCE OAuth relay (tokens stay encrypted locally — zero Client Secret required):
 
 1. Flip **Enable** on any Google Workspace server (or click **Sign in with Chrome**).
-2. Approve the requested permissions in Google Chrome *(until full Google app verification is completed, click **Advanced → Go to Waystone (unsafe)** to proceed)*.
-3. *(Optional BYO GCP Project)* Open **Configure** to override with your own Google Cloud OAuth 2.0 Client ID & Client Secret (or paste `client_secret_*.json` directly — shared across all 9 Workspace servers).
+2. Approve the requested permissions in Google Chrome *(if testing before full Google verification completes, click **Advanced → Go to Waystone (unsafe)**)*.
+3. *(Optional BYO GCP Project)* Open **Accounts & Setup** to override with your own Google Cloud OAuth 2.0 Client ID & Client Secret (or paste `client_secret_*.json` directly — shared across all 9 Workspace servers).
 
 ### 5. 📚 Skills Catalog (**Skills** Tab)
 
-- **Built-in External Skills**: Waystone ships 31 curated skills sourced from upstream official repositories (`cloudflare`, `github`, `microsoft/playwright-cli`, `anthropics`, `stripe`, `googleworkspace/cli`, `figma`, `supabase`, `netlify`, `vercel-labs`, `getsentry`, `PostHog`, `neondatabase`, `prisma`, `mongodb`, `firebase`, `upstash/context7`, `ChromeDevTools`, `atlassian`, `google-gemini`, `webflow`).
-- **Add Custom Skill by Link**: Paste any of the following in the **Add Custom Skill by Link** bar:
-  - GitHub shorthand: `owner/repo`
-  - GitHub or GitLab tree / file / blob URL
-  - Direct raw `SKILL.md` URL
-  - JSON skill catalog URL  
-  A live progress bar tracks sync progress (`current / total` + updated/unchanged/failed counts).
-- **Watched Folders**: Add local directories containing `SKILL.md` folders for live file watching.
-- **AI Agent Interaction & Projection**:
-  - Toggle **Active (Prompts & Resources)** ON/OFF per skill to control visibility on `/mcp`.
-  - Click **Claude Code**, **Antigravity**, or **`.agents`** projection chips to copy/remove Waystone-managed skill directories (`~/.claude/skills/`, `~/.gemini/antigravity/skills/`, `~/.agents/skills/`) cleanly without overwriting unmanaged user files.
+- **Built-in External Skills**: Ships **36 curated upstream `SKILL.md` playbooks**, including all **15 official Firebase Agent Skills** (`extension-to-functions-codebase`, `firebase-ai-logic-basics`, `firebase-analytics`, `firebase-app-hosting-basics`, `firebase-auth-basics`, `firebase-basics`, `firebase-crashlytics`, `firebase-data-connect`, `firebase-firestore`, `firebase-hosting-basics`, `firebase-remote-config-basics`, `firebase-security-rules-auditor`, `firebase-ssr`, `firestore-rules-creation`, `xcode-project-setup`), alongside `cloudflare`, `github`, `microsoft/playwright-cli`, `anthropics`, `stripe`, `googleworkspace/cli`, `figma`, `mongodb`, `ChromeDevTools`, `atlassian`, and `google-gemini`.
+- **Add Custom Skill by Link**: Paste `owner/repo`, a GitHub/GitLab tree/file/blob URL, raw `SKILL.md` URL, or JSON skill catalog URL with live progress tracking.
+- **Watched Folders & Client Projection**: Watch local skill directories and click **Claude Code**, **Antigravity**, or **`.agents`** chips to project/remove Waystone-managed skills safely without overwriting unmanaged files.
 
 ---
 
 ## ⚙️ Settings & Data Storage
 
-By default, all mutable state lives in **`%APPDATA%\Waystone\`**:
+By default, all mutable state lives in **`%APPDATA%\Waystone\`** on Windows or **`~/Library/Application Support/Waystone/`** on macOS:
 
 | File / Folder | Purpose |
 | :--- | :--- |
-| `config.toml` | Port (`47200`), language (`en` / `zh-HK`), theme, tray/startup preferences, enabled plugins, linked skill URLs, watched folders, client prefs |
+| `config.toml` | Port (`18964`), language (`en` / `zh-HK`), theme, tray/startup & approval preferences, enabled plugins, linked skill URLs, watched folders, client prefs |
 | `waystone.db` | SQLite FTS5 / metadata database for cached MCP tool schemas, Skills, projections, and gateway audit logs |
-| `secrets.bin` | Windows DPAPI (`CryptProtectData`) encrypted OAuth tokens, client secrets, PATs, and server environment variables |
-| `plugins\` | Cached external `SKILL.md` snapshots per catalog server |
-| `linked-skills\` | Synced custom skill repositories and sidecar files |
-| `data_dir.txt` *(in default AppData)* | Pointer file created when you choose a custom Data Directory in the **Settings** tab |
+| `secrets.bin` | Encrypted OAuth tokens, client secrets, PATs, and server environment variables (**Windows DPAPI** on Windows; **macOS Keychain + AES-256-GCM** on macOS) |
+| `plugins/` | Cached external `SKILL.md` snapshots per catalog server |
+| `linked-skills/` | Synced custom skill repositories and sidecar files |
+| `data_dir.txt` *(in default app data dir)* | Pointer file created when you choose a custom Data Directory in the **Settings** tab |
 
 You can change the Data Directory in **Settings**, or override it per-process with the `WAYSTONE_DATA_DIR` environment variable.
 
@@ -301,19 +290,21 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 
 ### CLI Modes
 
-- `waystone.exe` — Launch GUI + System Tray + Streamable HTTP & Skill Gateway (`http://127.0.0.1:47200`).
-- `waystone.exe --minimized` — Start minimized in the system tray (used by Startup registration).
-- `waystone.exe --port <PORT>` — Override the listening localhost port.
-- `waystone.exe daemon` — Run the HTTP MCP (`/mcp`) and Skill Gateway headlessly without GUI.
-- `waystone.exe stdio` — Lightweight stdio JSON-RPC bridge for AI clients that require stdio transport (auto-starts daemon if not running).
-- `waystone.exe sync-routers` — Refresh Waystone router skills on connected AI clients.
+*(Use `waystone.exe` on Windows or `/Applications/Waystone.app/Contents/MacOS/waystone` / `waystone` on macOS.)*
+
+- `waystone` — Launch GUI + System Tray / Menu Bar + Streamable HTTP & Skill Gateway (`http://127.0.0.1:18964`).
+- `waystone --minimized` — Start minimized in the system tray / menu bar (used by Login Startup registration).
+- `waystone --port <PORT>` — Override the listening localhost port.
+- `waystone daemon` — Run the HTTP MCP (`/mcp`) and Skill Gateway headlessly without GUI.
+- `waystone stdio` — Lightweight stdio JSON-RPC bridge for AI clients that require stdio transport (auto-starts daemon if not running).
+- `waystone sync-routers` — Refresh Waystone router skills on connected AI clients.
 
 ### MCP Gateway Endpoints (`POST /mcp` or `stdio`)
 
 - **Discovery & Execution Meta-Tools**: `search_tools`, `call_tool`, `search_skills`, `get_skill`, `mcp-add`, `mcp-remove`
 - **Skill Channels**: `prompts/list`, `prompts/get`, `resources/list`, `resources/read` (including sidecar files), and `skills/list` / `skills/get` / `resources/directory/read` (`io.modelcontextprotocol/skills`)
 
-### Skill Gateway REST API (`http://127.0.0.1:47200/api/skills...`)
+### Skill Gateway REST API (`http://127.0.0.1:18964/api/skills...`)
 
 - `GET /api/skills` — Hybrid search, filter (`owner`, `category`, `tags`, `available`), sort (`name` / `usage`), paginate
 - `GET /api/skills/{qualifiedName}` — Full skill detail and files
@@ -326,10 +317,10 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 
 ## 🛠️ Troubleshooting
 
-- **Stdio server fails on first enable (`npx` / `uvx`)**: Ensure [Node.js 20+](https://nodejs.org/) or [`uv`](https://docs.astral.sh/uv/) is installed. If an earlier interrupted `npx` download left a broken cache directory in `%LOCALAPPDATA%\npm-cache\_npx`, clear that stale `_npx` subfolder and click **Refresh Tools**.
-- **Playwright opens no browser yet**: Enabling **Playwright** indexes tools (`browser_*`); Chromium only launches when an AI agent calls a browser tool.
-- **"Google hasn't verified this app" during Workspace OAuth**: Expected when your Google Cloud OAuth consent screen is in **Testing** mode — click **Advanced → Go to \<App Name\> (unsafe)** with your test user account.
-- **Port `47200` already in use**: Change the gateway port in **Settings** (or pass `--port <PORT>`).
+- **macOS says "Waystone is damaged" or Gatekeeper blocks opening**: The release `.dmg` is ad-hoc signed. Run `xattr -cr /Applications/Waystone.app` in Terminal or **Right-click → Open**.
+- **Stdio server fails on first enable (`npx` / `uvx`)**: Ensure [Node.js 20+](https://nodejs.org/) or [`uv`](https://docs.astral.sh/uv/) is installed. Waystone isolates `npx` in a neutral working directory so stale home-folder `node_modules` packages (such as old `firebase-tools`) cannot shadow `@latest`, and on macOS it automatically searches Homebrew (`/opt/homebrew/bin`), `nvm`, `volta`, `asdf`, and `mise` shims. On Windows, if an interrupted `npx` install left a stale folder in `%LOCALAPPDATA%\npm-cache\_npx`, delete it and click **Refresh Tools**.
+- **Playwright opens no browser yet**: Enabling **Playwright** indexes tools (`browser_*`); Chromium only launches when an AI agent or Playground calls a browser tool.
+- **Port `18964` already in use**: Change the gateway port in **Settings** (or pass `--port <PORT>`).
 
 ---
 

@@ -12,13 +12,6 @@ struct EmbeddedSkill {
 
 const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     EmbeddedSkill {
-        plugin_id: "context7",
-        owner: "upstash",
-        rel_dir: "context7-docs",
-        source_url: "https://raw.githubusercontent.com/upstash/context7/master/packages/pi/skills/context7-docs/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/context7/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "playwright",
         owner: "microsoft",
         rel_dir: "playwright-cli",
@@ -47,13 +40,6 @@ const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
         markdown: include_str!("../../../assets/default-plugins/github/codebase-exploration/SKILL.md"),
     },
     EmbeddedSkill {
-        plugin_id: "sentry",
-        owner: "getsentry",
-        rel_dir: "code-review",
-        source_url: "https://raw.githubusercontent.com/getsentry/skills/main/skills/code-review/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/sentry/SKILL.md"),
-    },
-    EmbeddedSkill {
         plugin_id: "chrome-devtools",
         owner: "ChromeDevTools",
         rel_dir: "chrome-devtools",
@@ -77,9 +63,107 @@ const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     EmbeddedSkill {
         plugin_id: "firebase",
         owner: "firebase",
+        rel_dir: "extension-to-functions-codebase",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/extension-to-functions-codebase/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/extension-to-functions-codebase/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-ai-logic-basics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-ai-logic-basics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-ai-logic-basics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-analytics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-analytics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-analytics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-app-hosting-basics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-app-hosting-basics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-app-hosting-basics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-auth-basics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-auth-basics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-auth-basics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
         rel_dir: "firebase-basics",
         source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-basics/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/firebase/SKILL.md"),
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-basics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-crashlytics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-crashlytics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-crashlytics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-data-connect-basics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-data-connect-basics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-data-connect-basics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-firestore",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-firestore/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-firestore/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-hosting-basics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-hosting-basics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-hosting-basics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-remote-config-basics",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-remote-config-basics/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-remote-config-basics/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-security-rules-auditor",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-security-rules-auditor/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-security-rules-auditor/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firebase-ssr",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firebase-ssr/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firebase-ssr/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "firestore-rules-creation",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/firestore-rules-creation/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/firestore-rules-creation/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "firebase",
+        owner: "firebase",
+        rel_dir: "xcode-project-setup",
+        source_url: "https://raw.githubusercontent.com/firebase/agent-skills/main/skills/xcode-project-setup/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/firebase/xcode-project-setup/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "figma",
@@ -87,20 +171,6 @@ const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
         rel_dir: "figma-design-to-code",
         source_url: "https://raw.githubusercontent.com/figma/mcp-server-guide/main/skills-figquery/figma-design-to-code/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/figma/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "supabase",
-        owner: "supabase",
-        rel_dir: "supabase-postgres-best-practices",
-        source_url: "https://raw.githubusercontent.com/supabase/agent-skills/main/skills/supabase-postgres-best-practices/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/supabase/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "netlify",
-        owner: "netlify",
-        rel_dir: "netlify-config",
-        source_url: "https://raw.githubusercontent.com/netlify/context-and-tools/main/skills/netlify-config/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/netlify/SKILL.md"),
     },
     EmbeddedSkill {
         plugin_id: "gemini-api-docs",
@@ -193,41 +263,6 @@ const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
         source_url: "https://raw.githubusercontent.com/atlassian/atlassian-mcp-server/main/skills/atlassian-mcp-code-search/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/atlassian/SKILL.md"),
     },
-    EmbeddedSkill {
-        plugin_id: "vercel",
-        owner: "vercel-labs",
-        rel_dir: "deploy-to-vercel",
-        source_url: "https://raw.githubusercontent.com/vercel-labs/agent-skills/main/skills/deploy-to-vercel/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/vercel/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "posthog",
-        owner: "PostHog",
-        rel_dir: "analyzing-funnel-correlation",
-        source_url: "https://raw.githubusercontent.com/PostHog/skills/main/skills/omnibus/analyzing-funnel-correlation/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/posthog/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "neon",
-        owner: "neondatabase",
-        rel_dir: "neon-postgres",
-        source_url: "https://raw.githubusercontent.com/neondatabase/agent-skills/main/plugins/antigravity/skills/neon-postgres/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/neon/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "prisma",
-        owner: "prisma",
-        rel_dir: "prisma-cli",
-        source_url: "https://raw.githubusercontent.com/prisma/skills/main/prisma-cli/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/prisma/SKILL.md"),
-    },
-    EmbeddedSkill {
-        plugin_id: "webflow",
-        owner: "webflow",
-        rel_dir: "site-audit",
-        source_url: "https://raw.githubusercontent.com/webflow/webflow-skills/main/plugins/webflow-skills/skills/site-audit/SKILL.md",
-        markdown: include_str!("../../../assets/default-plugins/webflow/SKILL.md"),
-    },
 ];
 
 pub const GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID: &str =
@@ -275,133 +310,6 @@ fn google_workspace_plugin(
 /// Returns the curated catalog of official MCP servers.
 pub fn default_plugins() -> Vec<PluginManifest> {
     vec![
-        PluginManifest {
-            id: "filesystem".into(),
-            name: "Filesystem".into(),
-            description: "Safe sandboxed read, list, search, and metadata tools for local directories.".into(),
-            category: "Core".into(),
-            runtime: PluginRuntime::Builtin,
-            default_enabled: true,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: Some(
-                "Enter semicolon-separated folders the Filesystem server may access (e.g. C:\\Projects;D:\\Docs on Windows or ~/Projects on macOS). Sensitive OS/credential directories (.ssh, .aws, .kube, Keychains, System32) are always blocked.".into(),
-            ),
-            setup_url: None,
-            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/filesystem.rs".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "fetch".into(),
-            name: "Web Fetch".into(),
-            description: "Fetch HTTP/HTTPS pages and convert HTML cleanly into stripped Markdown/text.".into(),
-            category: "Web".into(),
-            runtime: PluginRuntime::Builtin,
-            default_enabled: true,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: None,
-            setup_url: None,
-            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/fetch.rs".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "time".into(),
-            name: "Time & Timezones".into(),
-            description: "Current UTC/local clock and IANA timezone conversions.".into(),
-            category: "Utilities".into(),
-            runtime: PluginRuntime::Builtin,
-            default_enabled: true,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: None,
-            setup_url: None,
-            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/time.rs".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "windows-diagnostics".into(),
-            name: if cfg!(target_os = "macos") {
-                "System Diagnostics".into()
-            } else {
-                "Windows Diagnostics".into()
-            },
-            description: "Read-only OS/RAM stats, process list, clipboard text, and port check.".into(),
-            category: if cfg!(target_os = "macos") {
-                "Utilities".into()
-            } else {
-                "Windows".into()
-            },
-            runtime: PluginRuntime::Builtin,
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: None,
-            setup_url: None,
-            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/windiag.rs".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "memory".into(),
-            name: "Memory Knowledge Graph".into(),
-            description: "Official MCP persistent entity/relation knowledge graph server (npx).".into(),
-            category: "Memory".into(),
-            runtime: PluginRuntime::Stdio {
-                command: "npx".into(),
-                args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()],
-                env_keys: vec!["MEMORY_FILE_PATH".into()],
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: Some(
-                "Optional: set MEMORY_FILE_PATH to a permanent local .jsonl file path (e.g. C:\\Users\\<you>\\Documents\\memory.jsonl) so npx cache clears do not wipe stored entities and relations.".into(),
-            ),
-            setup_url: Some("https://github.com/modelcontextprotocol/servers/tree/main/src/memory".into()),
-            source_url: Some("https://github.com/modelcontextprotocol/servers/tree/main/src/memory".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "sequential-thinking".into(),
-            name: "Sequential Thinking".into(),
-            description: "Official MCP structured reflective reasoning server (npx).".into(),
-            category: "Reasoning".into(),
-            runtime: PluginRuntime::Stdio {
-                command: "npx".into(),
-                args: vec![
-                    "-y".into(),
-                    "@modelcontextprotocol/server-sequential-thinking".into(),
-                ],
-                env_keys: vec![],
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: None,
-            setup_url: None,
-            source_url: Some("https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "context7".into(),
-            name: "Context7".into(),
-            description: "Up-to-date framework & SDK documentation lookup via Upstash Context7 (npx).".into(),
-            category: "Docs".into(),
-            runtime: PluginRuntime::Stdio {
-                command: "npx".into(),
-                args: vec!["-y".into(), "@upstash/context7-mcp".into()],
-                env_keys: vec!["CONTEXT7_API_KEY".into()],
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["upstash/context7-docs".into()],
-            setup_instructions: Some(
-                "Works without an API key. For higher rate limits and private repositories:\n1. Sign in at context7.com/dashboard and create a free API key.\n2. Paste it into CONTEXT7_API_KEY below (encrypted via Windows DPAPI).".into(),
-            ),
-            setup_url: Some("https://context7.com/dashboard".into()),
-            source_url: Some("https://github.com/upstash/context7".into()),
-            secret_required: false,
-        },
         PluginManifest {
             id: "playwright".into(),
             name: "Playwright".into(),
@@ -481,78 +389,6 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             secret_required: true,
         },
         PluginManifest {
-            id: "linear".into(),
-            name: "Linear".into(),
-            description: "Official Linear remote MCP server for issues, cycles, and projects.".into(),
-            category: "Productivity".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.linear.app/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec!["read".into(), "write".into()],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
-            ),
-            setup_url: Some("https://linear.app/docs/mcp".into()),
-            source_url: Some("https://linear.app/docs/mcp".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "notion".into(),
-            name: "Notion".into(),
-            description: "Official Notion remote MCP server for pages, wikis, and databases.".into(),
-            category: "Productivity".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.notion.com/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
-            ),
-            setup_url: Some("https://developers.notion.com/docs/mcp".into()),
-            source_url: Some("https://developers.notion.com/guides/mcp/overview".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "sentry".into(),
-            name: "Sentry".into(),
-            description: "Official Sentry remote MCP server for issue traces and error triage.".into(),
-            category: "Observability".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.sentry.dev/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["getsentry/code-review".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
-            ),
-            setup_url: Some("https://docs.sentry.io/product/sentry-mcp/".into()),
-            source_url: Some("https://docs.sentry.io/product/sentry-mcp/".into()),
-            secret_required: false,
-        },
-        PluginManifest {
             id: "chrome-devtools".into(),
             name: "Chrome DevTools".into(),
             description: "Inspect live Chrome tabs, console logs, network requests, CSS, and Lighthouse audits.".into(),
@@ -621,7 +457,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
         PluginManifest {
             id: "firebase".into(),
             name: "Firebase".into(),
-            description: "Official Firebase MCP for Firestore, Auth, Security Rules, and Hosting (npx).".into(),
+            description: "Official Firebase MCP for Firestore, Auth, Realtime Database, Hosting, Cloud Messaging, Security Rules, and Crashlytics (npx).".into(),
             category: "Cloud".into(),
             runtime: PluginRuntime::Stdio {
                 command: "npx".into(),
@@ -630,11 +466,27 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             },
             default_enabled: false,
             custom: false,
-            bundled_skill_names: vec!["Google LLC/firebase-basics".into()],
+            bundled_skill_names: vec![
+                "Google LLC/extension-to-functions-codebase".into(),
+                "Google LLC/firebase-ai-logic-basics".into(),
+                "Google LLC/firebase-analytics".into(),
+                "Google LLC/firebase-app-hosting-basics".into(),
+                "Google LLC/firebase-auth-basics".into(),
+                "Google LLC/firebase-basics".into(),
+                "Google LLC/firebase-crashlytics".into(),
+                "Google LLC/firebase-data-connect".into(),
+                "Google LLC/firebase-firestore".into(),
+                "Google LLC/firebase-hosting-basics".into(),
+                "Google LLC/firebase-remote-config-basics".into(),
+                "Google LLC/firebase-security-rules-auditor".into(),
+                "Google LLC/firebase-ssr".into(),
+                "Google LLC/firestore-rules-creation".into(),
+                "Google LLC/xcode-project-setup".into(),
+            ],
             setup_instructions: Some(
-                "Uses your local Firebase CLI login (no API key required):\n1. Run `npx -y firebase-tools@latest login` once in PowerShell and complete Google sign-in.\n2. Enable this server and click Refresh Tools.".into(),
+                "Uses your local Firebase CLI authentication (no API key required):\n1. Run `npx -y firebase-tools@latest login` in terminal (or invoke the `firebase_login` MCP tool) to complete Google sign-in.\n2. Enable this server and click Refresh Tools.\n3. Optional CLI flags in config.toml: --dir <project_path>, --only firestore,auth.".into(),
             ),
-            setup_url: Some("https://firebase.google.com/docs/cli".into()),
+            setup_url: Some("https://firebase.google.com/docs/ai-assistance/mcp-server".into()),
             source_url: Some("https://firebase.google.com/docs/ai-assistance/mcp-server".into()),
             secret_required: false,
         },
@@ -660,54 +512,6 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             ),
             setup_url: Some("https://developers.figma.com/docs/figma-mcp-server/".into()),
             source_url: Some("https://developers.figma.com/docs/figma-mcp-server/".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "supabase".into(),
-            name: "Supabase".into(),
-            description: "Query Supabase Postgres schemas, migrations, RLS policies, and Edge Functions.".into(),
-            category: "Database".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.supabase.com/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["supabase/supabase-postgres-best-practices".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
-            ),
-            setup_url: Some("https://supabase.com/docs/guides/getting-started/mcp".into()),
-            source_url: Some("https://supabase.com/docs/guides/ai-tools/mcp".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "netlify".into(),
-            name: "Netlify".into(),
-            description: "Manage Netlify sites, builds, deploys, and Edge Functions via remote OAuth MCP.".into(),
-            category: "Cloud".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.netlify.com/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["netlify/netlify-config".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
-            ),
-            setup_url: Some("https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/".into()),
-            source_url: Some("https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -940,23 +744,6 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             secret_required: false,
         },
         PluginManifest {
-            id: "deepwiki".into(),
-            name: "DeepWiki".into(),
-            description: "Public DeepWiki remote MCP server for exploring GitHub repository wikis and architecture explanations.".into(),
-            category: "Docs".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.deepwiki.com/mcp".into(),
-                auth_mode: AuthMode::None,
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: None,
-            setup_url: None,
-            source_url: Some("https://docs.devin.ai/work-with-devin/deepwiki-mcp".into()),
-            secret_required: false,
-        },
-        PluginManifest {
             id: "atlassian".into(),
             name: "Atlassian".into(),
             description: "Official Atlassian remote OAuth MCP server for Jira issues, projects, and Confluence pages.".into(),
@@ -978,102 +765,6 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             ),
             setup_url: Some("https://support.atlassian.com/rovo/docs/getting-started-with-the-atlassian-remote-mcp-server/".into()),
             source_url: Some("https://support.atlassian.com/rovo/docs/getting-started-with-the-atlassian-remote-mcp-server/".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "vercel".into(),
-            name: "Vercel".into(),
-            description: "Official Vercel remote OAuth MCP server for projects, deployments, build logs, and domains.".into(),
-            category: "Cloud".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.vercel.com".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["vercel/deploy-to-vercel".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize Vercel via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a token below as fallback.".into(),
-            ),
-            setup_url: Some("https://vercel.com/docs/mcp/vercel-mcp".into()),
-            source_url: Some("https://vercel.com/docs/agent-resources/vercel-mcp".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "clickup".into(),
-            name: "ClickUp".into(),
-            description: "Official ClickUp remote OAuth MCP server for tasks, lists, spaces, and docs.".into(),
-            category: "Productivity".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.clickup.com/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize ClickUp via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure an API token below as fallback.".into(),
-            ),
-            setup_url: Some("https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server".into()),
-            source_url: Some("https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "intercom".into(),
-            name: "Intercom".into(),
-            description: "Official Intercom remote OAuth MCP server for support conversations, contacts, and Help Center.".into(),
-            category: "Support".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.intercom.com/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec![],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize Intercom via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a bearer token below as fallback.".into(),
-            ),
-            setup_url: Some("https://developers.intercom.com/docs/guides/mcp".into()),
-            source_url: Some("https://developers.intercom.com/docs/guides/mcp".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "posthog".into(),
-            name: "PostHog".into(),
-            description: "Official PostHog remote OAuth MCP server for product analytics, feature flags, and insights.".into(),
-            category: "Observability".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.posthog.com/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["PostHog/analyzing-funnel-correlation".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize PostHog via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a personal API key below as fallback.".into(),
-            ),
-            setup_url: Some("https://posthog.com/docs/model-context-protocol".into()),
-            source_url: Some("https://posthog.com/docs/model-context-protocol".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1124,86 +815,15 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             source_url: Some("https://developer.squareup.com/docs/mcp".into()),
             secret_required: false,
         },
-        PluginManifest {
-            id: "neon".into(),
-            name: "Neon".into(),
-            description: "Official Neon remote OAuth MCP server for serverless Postgres projects, branches, and SQL.".into(),
-            category: "Database".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.neon.tech/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["neondatabase/neon-postgres".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize Neon via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a Neon API key below as fallback.".into(),
-            ),
-            setup_url: Some("https://neon.com/docs/ai/neon-mcp-server".into()),
-            source_url: Some("https://neon.com/docs/ai/neon-mcp-server".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "prisma".into(),
-            name: "Prisma".into(),
-            description: "Official Prisma remote OAuth MCP server for Prisma Postgres instances, schemas, and queries.".into(),
-            category: "Database".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.prisma.io/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["prisma/prisma-cli".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize Prisma via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
-            ),
-            setup_url: Some("https://www.prisma.io/docs/postgres/integrations/mcp-server".into()),
-            source_url: Some("https://www.prisma.io/docs/ai/tools/mcp-server".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "webflow".into(),
-            name: "Webflow".into(),
-            description: "Official Webflow remote OAuth MCP server for sites, CMS collections, and page workflows.".into(),
-            category: "Design".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://mcp.webflow.com/mcp".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![],
-                    client_id: None,
-                    authorization_endpoint: None,
-                    token_endpoint: None,
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["webflow/webflow-mcp:site-audit".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize Webflow via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
-            ),
-            setup_url: Some("https://developers.webflow.com/data/docs/ai-tools".into()),
-            source_url: Some("https://developers.webflow.com/mcp/reference/overview".into()),
-            secret_required: false,
-        },
     ]
 }
 
-/// Syncs verified external official `SKILL.md` playbooks into `%APPDATA%\Waystone\plugins\...` and SQLite.
-/// Legacy Waystone-repo placeholder skills are pruned automatically.
+/// Syncs verified external official `SKILL.md` playbooks into Waystone's plugins folder and SQLite.
+/// Legacy Waystone-repo placeholder skills and removed catalog skills are pruned automatically.
 pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: &[PluginManifest]) -> Result<()> {
     let _ = db.prune_legacy_waystone_skills();
     let base_dir = waystone_data_dir().join("plugins");
+    let mut keep_qnames = Vec::with_capacity(BUNDLED_SKILLS.len());
 
     for item in BUNDLED_SKILLS {
         let plugin_enabled = manifests
@@ -1215,7 +835,7 @@ pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: 
         let skill_dir = base_dir.join(item.plugin_id).join("skills").join(item.rel_dir);
         let skill_file = skill_dir.join("SKILL.md");
         let _ = std::fs::create_dir_all(&skill_dir);
-        if !skill_file.exists() {
+        if std::fs::read_to_string(&skill_file).ok().as_deref() != Some(item.markdown) {
             let _ = std::fs::write(&skill_file, item.markdown);
         }
 
@@ -1234,8 +854,10 @@ pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: 
             Some(effective_md.clone()),
         )?;
         entry.source_url = Some(item.source_url.to_string());
+        keep_qnames.push(entry.qualified_name.clone());
         db.upsert_skill(&entry)?;
     }
+    let _ = db.remove_skills_by_source_not_in("plugin:external", &keep_qnames);
     db.bump_catalog_revision(None)?;
     Ok(())
 }
@@ -1247,7 +869,7 @@ mod tests {
 
     #[test]
     fn external_skills_have_no_waystone_repo_urls_and_match_manifests() {
-        assert_eq!(BUNDLED_SKILLS.len(), 31);
+        assert_eq!(BUNDLED_SKILLS.len(), 36);
         let plugins = default_plugins();
         let mut parsed_names = std::collections::HashSet::new();
 
@@ -1289,7 +911,7 @@ mod tests {
     fn catalog_plugins_have_icons_clean_names_and_token_instructions() {
         let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/plugin-icons");
         let plugins = default_plugins();
-        assert_eq!(plugins.len(), 46);
+        assert_eq!(plugins.len(), 26);
 
         for m in plugins {
             // Clean names: never embed third-party agent names in default catalog display names

@@ -1,24 +1,39 @@
+<p align="center">
+  <img src="assets/banner.png" alt="Waystone — 原生 MCP Gateway 與技能中樞" width="100%" />
+</p>
+
 <div align="center">
 
-<img src="assets/icon.png" width="88" height="88" alt="Waystone 標誌" />
-
-# Waystone
-
-**純 Rust 打造的輕量級 Windows 原生 Skill 及 MCP Gateway**  
+**純 Rust 打造的輕量級跨平台 Skill 及 MCP Gateway**  
 *（毋須 Docker · 毋須 WSL · 毋須 WebView2）*
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![測試版發佈](https://img.shields.io/badge/發佈-v0.1.0--beta.2-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2)
-[![支援平台](https://img.shields.io/badge/平台-Windows%2010%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
-[![技術架構](https://img.shields.io/badge/Rust-Slint%20Fluent-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
-[![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-46%20個伺服器-10B981?style=for-the-badge)](#-46-個官方-mcp-伺服器目錄官方圖示總覽)
-[![外部官方技能](https://img.shields.io/badge/技能庫-31%20項外部官方技能-8B5CF6?style=for-the-badge)](#-5-技能目錄技能庫分頁)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.4-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4)
+[![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
+[![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
+[![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-26%20個伺服器-10B981?style=for-the-badge)](#-26-個官方-mcp-伺服器目錄官方圖示總覽)
+[![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-5-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
 </div>
 
-Waystone 為 Windows 上的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具** 及 **Agent Skills (`SKILL.md`)** 探索閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。
+Waystone 為 **Windows** 與 **macOS（Apple Silicon）** 的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具** 及 **Agent Skills (`SKILL.md`)** 統一閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。
+
+---
+
+## 🤔 甚麼是 MCP Gateway？為甚麼你需要閘道？
+
+**MCP Gateway（MCP 閘道）** 是部署在本機的單一控制平面與探索代理，統一管理你所有的 MCP 伺服器與 Agent Skills。你毋須在每個 AI 編輯器重複設定相同的伺服器和權杖，只需讓 Claude Code、Claude Desktop、Cursor、VS Code、Windsurf、Gemini CLI、Antigravity、Codex CLI、Cline 與 Zed 全部連向 **同一個端點**（`http://127.0.0.1:18964/mcp` 或 `waystone stdio`）。
+
+| 沒有閘道時的常見痛點 | 使用 Waystone MCP Gateway 後 |
+| :--- | :--- |
+| **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **按需探索（`search_tools` / `search_skills`）** — 用戶端只載入 6 個精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 混合搜尋即時取用真正需要的工具。 |
+| **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 26+ 個官方與自訂 MCP 伺服器，一鍵連接多達 **10 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
+| **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
+| **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI** 或 **macOS 鑰匙圈 AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
+| **缺乏執行把關與除錯視角** — AI 代理直接調用寫入／刪除工具卻無人工審查或紀錄。 | **安全審查閘道、測試場與即時日誌** — 支援 **唯讀模式（Safe Mode）**、個別工具停用、高風險工具 **互動式人工審批彈窗**、**工具測試場（Playground）** 及 `stderr` 即時日誌。 |
 
 ---
 
@@ -27,7 +42,7 @@ Waystone 為 Windows 上的 AI 編程助手提供單一、超輕量的 **Model C
 <p align="center">
   <img src="assets/screenshots/catalog-zh-hk.png" alt="Waystone 繁體中文（香港）深色主題介面" width="92%" />
   <br />
-  <sub><b>繁體中文（香港）深色主題</b> — 46 個官方 MCP 伺服器目錄、即時搜尋篩選與閘道狀態監察（約 20 MB RAM）。</sub>
+  <sub><b>繁體中文（香港）深色主題</b> — 精選官方 MCP 伺服器目錄、即時搜尋篩選與閘道狀態監察（約 20 MB RAM）。</sub>
 </p>
 
 <table>
@@ -40,7 +55,7 @@ Waystone 為 Windows 上的 AI 編程助手提供單一、超輕量的 **Model C
     <td width="50%" align="center">
       <img src="assets/screenshots/catalog-en-light.png" alt="Waystone 淺色主題" width="100%" />
       <br />
-      <sub><b>淺色主題</b> — 原生 Fluent 淺色外觀並持久儲存於 <code>config.toml</code>。</sub>
+      <sub><b>淺色主題</b> — 原生淺色外觀並持久儲存於 <code>config.toml</code>。</sub>
     </td>
   </tr>
 </table>
@@ -51,23 +66,23 @@ Waystone 為 Windows 上的 AI 編程助手提供單一、超輕量的 **Model C
 
 ```mermaid
 flowchart LR
-    subgraph Clients["10 款支援的 Windows AI 用戶端"]
+    subgraph Clients["10 款支援的 Windows 與 macOS AI 用戶端"]
         CC["Claude Code / Desktop"]
         VSC["VS Code / Cursor / Windsurf"]
         GEM["Gemini CLI / Antigravity"]
         OT["Codex CLI / Cline / Zed"]
     end
 
-    subgraph GW["Waystone 閘道 (127.0.0.1:47200/mcp 及 stdio)"]
+    subgraph GW["Waystone 閘道 (127.0.0.1:18964/mcp 及 stdio)"]
         DISC["search_tools 及 search_skills<br/>(BM25 + SQLite FTS5 混合搜尋)"]
-        AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI 加密保險庫"]
+        SAFE["安全策略、互動審批彈窗<br/>工具測試場及即時日誌"]
+        AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI / macOS 鑰匙圈保險庫"]
         PROJ["AI 用戶端技能投影<br/>(~/.claude, ~/.gemini/antigravity, ~/.agents)"]
     end
 
-    subgraph Servers["46 個官方 MCP 伺服器 + 31 項外部官方技能"]
-        BI["內置 Rust (4)<br/>filesystem · fetch · time · windows-diagnostics"]
-        ST["延遲啟動 npx / uvx Stdio (8)<br/>按需啟動、閒置自動回收"]
-        OA["遠端 HTTP 與 OAuth 2.1 (25)<br/>文件 · GitHub · GitLab · Stripe · Linear..."]
+    subgraph Servers["26 個官方 MCP 伺服器 + 36 項外部官方技能"]
+        ST["延遲啟動 npx / uvx Stdio (5)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB"]
+        OA["遠端 HTTP 與 OAuth 2.1 (12)<br/>文件 · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
     end
 
@@ -80,81 +95,59 @@ flowchart LR
 
 ## ✨ 核心特色
 
-- 🖥️ **原生 Windows Fluent 介面與系統匣** *（Slint 軟件渲染 + Win32 系統匣）*：
-  - 純 Rust 單一執行檔（開啟視窗約 15–28 MB RAM；縮小至系統匣約 4–8 MB）。
-  - 支援 **繁體中文（香港）** 與 **English**、**深色／淺色主題**、**縮小至系統匣**、**開機自動啟動**，以及自動消失的狀態通知橫幅（一般提示 4 秒、錯誤 8 秒、背景操作 15 秒）。
-- 🧩 **46 個官方 MCP 伺服器目錄（免 Docker）**：
-  - **4 個內置 Rust 伺服器**（零額外執行環境）、**8 個延遲啟動 `npx` / `uvx` stdio 伺服器**（`CREATE_NO_WINDOW` 隱藏視窗 + Windows Job Object 自動清理）、**4 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**19 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace 遠端伺服器**，每個伺服器均提供可點擊的 **官方來源** 連結，並在代理呼叫 `mcp-add` / `mcp-remove` 時即時同步目錄。
-- 🔐 **啟用前驗證把關與 Windows DPAPI 加密保險庫**：
-  - 需要登入或金鑰的伺服器必須完成認證／設定後才會正式啟用。
-  - 支援 RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 + PKCE `S256` 透過 Google Chrome 登入（Google Workspace 支援一鍵 Chrome 登入或自訂 GCP 用戶端覆寫），並以 Windows DPAPI（`CryptProtectData`）加密儲存於 `secrets.bin`。
-- 📚 **31 項已驗證外部官方技能 ＋ 自訂連結與用戶端投影**：
-  - 所有內建技能均來自各官方上游外部儲存庫（不依賴 Waystone 佔位檔案）。
-  - 支援 `owner/repo`、GitHub / GitLab 連結、Raw `SKILL.md` 或 JSON 目錄連結匯入，並顯示即時同步進度條。
-  - 支援 MCP `prompts/list` + `prompts/get`、`resources/list` + `resources/read`、`io.modelcontextprotocol/skills`（`skills/list`、`skills/get`、`resources/directory/read`）、REST API（`/api/skills/...`）及一鍵投影至 **Claude Code**、**Antigravity** 與 **`.agents`**。
+- 🖥️ **原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
+  - 同一套 Rust 程式碼編譯原生支援 **Windows（x64）** 及 **macOS（Apple Silicon arm64）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
+  - 支援 **繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**、**開機自動啟動**（Windows Registry / macOS `LaunchAgent`），以及自動消失的狀態通知橫幅。
+- 🧩 **26 個精選官方 MCP 伺服器目錄（免 Docker）**：
+  - **5 個延遲啟動 `npx` / `uvx` stdio 伺服器**（Windows Job Object / Unix PGID 程序管理，並隔離 `npx` 工作目錄避免舊版全域／家目錄套件干擾）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace 遠端伺服器**，支援 **官方來源** 連結與 `mcp-add` / `mcp-remove` 即時目錄同步。
+- 🛡️ **每工具安全審查、互動審批彈窗、測試場與即時日誌**：
+  - 可為任何伺服器開啟 **唯讀模式（Safe Mode）** 封鎖寫入操作、逐一開關工具、標記工具執行前須經 **人工審批彈窗確認**（附參數 JSON 預覽），並透過 **工具測試場（Playground）** 測試工具與檢視 `stderr` 即時日誌。
+- 🔐 **啟用前驗證把關、多帳戶 OAuth 與加密保險庫**：
+  - 必須先完成登入／設定才會正式啟用需認證的伺服器，支援多帳戶標籤切換與一鍵重新連線。
+  - 所有 Token 與金鑰均以 **Windows DPAPI**（`CryptProtectData`）或 **macOS 鑰匙圈（AES-256-GCM）** 加密儲存於 `secrets.bin`。
+- 🔄 **內建 SHA-256 驗證自動更新器**：
+  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（`-x64-setup.exe` 或 `-macos-arm64.dmg`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝。
+- 📚 **36 項已驗證外部官方技能（包含全數 15 項官方 Firebase Agent Skills）**：
+  - 內建來自官方上游儲存庫的 `SKILL.md` 指南，並支援 `owner/repo`、GitHub / GitLab、Raw `SKILL.md` 或 JSON 目錄連結匯入（附即時進度條）。
+  - 支援 MCP `prompts/*`、`resources/*`、`io.modelcontextprotocol/skills`、REST API（`/api/skills/...`）及一鍵安全投影至 **Claude Code**、**Antigravity** 與 **`.agents`**。
 - 🔌 **一鍵連接本機 AI 用戶端**：
-  - 自動偵測 **10 款 Windows AI 開發工具**並原子化寫入設定（先備份 `.waystone.bak`）。
+  - 自動偵測 **10 款 Windows / macOS AI 開發工具**並原子化寫入設定（先備份 `.waystone.bak`）。
 
 ---
 
-## 🧩 46 個官方 MCP 伺服器目錄（官方圖示總覽）
+## 🧩 26 個官方 MCP 伺服器目錄（官方圖示總覽）
 
-### 內置 Rust 伺服器（4 個）— 零外部執行環境
-
-| 圖示 | 伺服器名稱 | 分類 | 說明 |
-| :---: | :--- | :--- | :--- |
-| <img src="assets/plugin-icons/filesystem.svg" width="22" height="22" alt="Filesystem" /> | **Filesystem** (`filesystem`) | Core | 安全沙盒讀取、列出與搜尋指定 Windows 資料夾 |
-| <img src="assets/plugin-icons/fetch.svg" width="22" height="22" alt="Web Fetch" /> | **Web Fetch** (`fetch`) | Web | 抓取 HTTP/HTTPS 網頁並轉為乾淨 Markdown／純文字 |
-| <img src="assets/plugin-icons/time.svg" width="22" height="22" alt="Time" /> | **Time & Timezones** (`time`) | Utilities | UTC／本機時間查詢與 IANA 時區換算 |
-| <img src="assets/plugin-icons/windows-diagnostics.svg" width="22" height="22" alt="Windows Diagnostics" /> | **Windows Diagnostics** (`windows-diagnostics`) | Windows | 唯讀 Windows 系統資源、程序清單、剪貼簿與連接埠檢查 |
-
-### 本機 `npx` / `uvx` Stdio 伺服器（8 個）— 按需啟動、閒置自動回收
+### 本機 `npx` / `uvx` Stdio 伺服器（5 個）— 按需啟動、閒置自動回收
 
 | 圖示 | 伺服器名稱 | 執行指令 | 說明 |
 | :---: | :--- | :--- | :--- |
 | <img src="assets/plugin-icons/playwright.svg" width="22" height="22" alt="Playwright" /> | **Playwright** (`playwright`) | `npx @playwright/mcp@latest` | 自動化 Chromium/Edge 瀏覽器操作與 DOM 快照 |
 | <img src="assets/plugin-icons/chrome-devtools.svg" width="22" height="22" alt="Chrome DevTools" /> | **Chrome DevTools** (`chrome-devtools`) | `npx chrome-devtools-mcp@latest` | 檢查即時 Chrome 分頁、Console、網路封包與 Lighthouse |
-| <img src="assets/plugin-icons/context7.png" width="22" height="22" alt="Context7" /> | **Context7** (`context7`) | `npx @upstash/context7-mcp` | 最新框架與 SDK 官方文件查詢（可選 `CONTEXT7_API_KEY`） |
-| <img src="assets/plugin-icons/memory.svg" width="22" height="22" alt="Memory" /> | **Memory Knowledge Graph** (`memory`) | `npx @modelcontextprotocol/server-memory` | 持久化實體／關聯知識圖譜（可選 `MEMORY_FILE_PATH`） |
-| <img src="assets/plugin-icons/sequential-thinking.svg" width="22" height="22" alt="Sequential Thinking" /> | **Sequential Thinking** (`sequential-thinking`) | `npx @modelcontextprotocol/server-sequential-thinking` | 結構化分步推理輔助工具 |
 | <img src="assets/plugin-icons/git.svg" width="22" height="22" alt="Git" /> | **Git** (`git`) | `uvx mcp-server-git` | 儲存庫狀態、Commit 歷史、Diff 與分支操作 |
-| <img src="assets/plugin-icons/firebase.svg" width="22" height="22" alt="Firebase" /> | **Firebase** (`firebase`) | `npx firebase-tools@latest mcp` | Firestore、Auth、Security Rules 與 Hosting（使用本機 CLI 登入） |
+| <img src="assets/plugin-icons/firebase.svg" width="22" height="22" alt="Firebase" /> | **Firebase** (`firebase`) | `npx -y firebase-tools@latest mcp` | Firestore、Auth、Realtime DB、Hosting、安全規則與 Crashlytics（內附全部 15 項官方 `firebase/agent-skills`） |
 | <img src="assets/plugin-icons/mongodb-atlas.svg" width="22" height="22" alt="MongoDB Atlas" /> | **MongoDB Atlas** (`mongodb-atlas`) | `npx mongodb-mcp-server@latest` | 集合、Schema 與查詢（須填寫 `MDB_MCP_CONNECTION_STRING`） |
 
-### 免驗證遠端文件 HTTP 伺服器（4 個）
+### 免驗證遠端文件 HTTP 伺服器（3 個）
 
 | 圖示 | 伺服器名稱 | 分類 | 端點網址 |
 | :---: | :--- | :--- | :--- |
 | <img src="assets/plugin-icons/cloudflare-docs.svg" width="22" height="22" alt="Cloudflare Docs" /> | **Cloudflare Docs** (`cloudflare-docs`) | Docs | `https://docs.mcp.cloudflare.com/mcp` |
 | <img src="assets/plugin-icons/gemini-api-docs.svg" width="22" height="22" alt="Gemini API Docs" /> | **Gemini API Docs** (`gemini-api-docs`) | Docs | `https://gemini-api-docs-mcp.dev` |
 | <img src="assets/plugin-icons/anthropic-docs.svg" width="22" height="22" alt="Anthropic Docs" /> | **Anthropic Docs** (`anthropic-docs`) | Docs | `https://platform.claude.com/docs/mcp` |
-| <img src="assets/plugin-icons/deepwiki.svg" width="22" height="22" alt="DeepWiki" /> | **DeepWiki** (`deepwiki`) | Docs | `https://mcp.deepwiki.com/mcp` |
 
-### 需要認證的遠端 MCP 伺服器（21 個）— API 金鑰、Bearer PAT 與 OAuth 2.1 + DCR
+### 需要認證的遠端 MCP 伺服器（9 個）— API 金鑰、Bearer PAT 與 OAuth 2.1 + DCR
 
 | 圖示 | 伺服器名稱 | 驗證方式 | 分類 |
 | :---: | :--- | :--- | :--- |
 | <img src="assets/plugin-icons/google-developer-knowledge.svg" width="22" height="22" alt="Google Developer Knowledge" /> | **Google Developer Knowledge** (`google-developer-knowledge`) | Header (`X-Goog-Api-Key`) | Docs |
 | <img src="assets/readme-icons/github.svg" width="22" height="22" alt="GitHub" /> | **GitHub** (`github`) | Bearer (`GITHUB_PAT`) | VCS |
 | <img src="assets/plugin-icons/gitlab.svg" width="22" height="22" alt="GitLab" /> | **GitLab** (`gitlab`) | OAuth 2.1 + DCR / PAT | VCS |
-| <img src="assets/plugin-icons/linear.svg" width="22" height="22" alt="Linear" /> | **Linear** (`linear`) | OAuth 2.1 + DCR / PAT | Productivity |
-| <img src="assets/readme-icons/notion.svg" width="22" height="22" alt="Notion" /> | **Notion** (`notion`) | OAuth 2.1 + DCR / PAT | Productivity |
 | <img src="assets/plugin-icons/atlassian.svg" width="22" height="22" alt="Atlassian" /> | **Atlassian** (`atlassian`) | OAuth 2.1 + DCR / Token | Productivity |
-| <img src="assets/plugin-icons/clickup.svg" width="22" height="22" alt="ClickUp" /> | **ClickUp** (`clickup`) | OAuth 2.1 + DCR / PAT | Productivity |
-| <img src="assets/plugin-icons/sentry.svg" width="22" height="22" alt="Sentry" /> | **Sentry** (`sentry`) | OAuth 2.1 + DCR / PAT | Observability |
-| <img src="assets/plugin-icons/posthog.svg" width="22" height="22" alt="PostHog" /> | **PostHog** (`posthog`) | OAuth 2.1 + DCR / Key | Observability |
 | <img src="assets/plugin-icons/cloudflare.svg" width="22" height="22" alt="Cloudflare" /> | **Cloudflare** (`cloudflare`) | OAuth 2.1 + DCR / PAT | Cloud |
-| <img src="assets/plugin-icons/netlify.svg" width="22" height="22" alt="Netlify" /> | **Netlify** (`netlify`) | OAuth 2.1 + DCR / PAT | Cloud |
-| <img src="assets/readme-icons/vercel.svg" width="22" height="22" alt="Vercel" /> | **Vercel** (`vercel`) | OAuth 2.1 + DCR / Token | Cloud |
 | <img src="assets/plugin-icons/figma.svg" width="22" height="22" alt="Figma" /> | **Figma** (`figma`) | OAuth 2.1 + DCR / PAT | Design |
-| <img src="assets/plugin-icons/webflow.svg" width="22" height="22" alt="Webflow" /> | **Webflow** (`webflow`) | OAuth 2.1 + DCR | Design |
-| <img src="assets/plugin-icons/supabase.svg" width="22" height="22" alt="Supabase" /> | **Supabase** (`supabase`) | OAuth 2.1 + DCR / PAT | Database |
-| <img src="assets/plugin-icons/neon.svg" width="22" height="22" alt="Neon" /> | **Neon** (`neon`) | OAuth 2.1 + DCR / Key | Database |
-| <img src="assets/plugin-icons/prisma.svg" width="22" height="22" alt="Prisma" /> | **Prisma** (`prisma`) | OAuth 2.1 + DCR | Database |
 | <img src="assets/plugin-icons/stripe.svg" width="22" height="22" alt="Stripe" /> | **Stripe** (`stripe`) | OAuth 2.1 + DCR / PAT | Payments |
 | <img src="assets/plugin-icons/paypal.svg" width="22" height="22" alt="PayPal" /> | **PayPal** (`paypal`) | OAuth 2.1 + DCR | Payments |
 | <img src="assets/readme-icons/square.svg" width="22" height="22" alt="Square" /> | **Square** (`square`) | OAuth 2.1 + DCR | Payments |
-| <img src="assets/plugin-icons/intercom.svg" width="22" height="22" alt="Intercom" /> | **Intercom** (`intercom`) | OAuth 2.1 + DCR / Token | Support |
 
 ### Google Workspace 官方遠端 MCP 伺服器（9 個）— 一鍵 Chrome OAuth 登入
 
@@ -176,122 +169,119 @@ flowchart LR
 
 ## 📦 安裝方式
 
-### 方法一：使用 Windows 安裝程式 *（建議）*
+### Windows 10 / 11（x64）
 
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2) 下載 **`Waystone-0.1.0-beta.2-x64-setup.exe`**。
-2. 執行安裝程式（預設為單一使用者安裝，毋須系統管理員權限）。
-3. 安裝時可選擇：
-   - 建立桌面捷徑。
-   - 登入 Windows 時自動於背景系統匣啟動 Waystone。
-4. 從「開始」功能表啟動 **Waystone**。如需解除安裝，於 Windows「已安裝的應用程式」解除安裝即可清除捷徑與開機啟動項目。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4) 下載 **`Waystone-0.1.0-beta.4-x64-setup.exe`**。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.4-x64-portable.zip`**，解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
-### 方法二：免安裝便攜版 ZIP
+### macOS（Apple Silicon `arm64`，macOS 13+）
 
-1. 下載 **`Waystone-0.1.0-beta.2-x64-portable.zip`**（[GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2)）。
-2. 解壓縮至任意資料夾（例如 `D:\Tools\Waystone\`）。
-3. 執行 `waystone.exe`。設定檔與資料庫同樣會儲存於 `%APPDATA%\Waystone\`（或你指定的自訂資料目錄）。
+1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4) 下載 **`Waystone-0.1.0-beta.4-macos-arm64.dmg`**。
+2. 開啟 `.dmg` 並將 **`Waystone.app`** 拖曳至 **應用程式（Applications）** 資料夾。
+3. **首次啟動 Gatekeeper 說明 *（Ad-hoc 簽章版本）***：由於此開源版本採用 Ad-hoc 簽章（無付費 Apple Developer ID 憑證），首次開啟若遭 macOS 攔截，請於終端機執行一次：
+   ```bash
+   xattr -cr /Applications/Waystone.app
+   ```
+   *（或在 `Waystone.app` 上按 **右鍵 → 打開（Open）**。）*
 
-### 方法三：從原始碼建置（Windows）
+### 從原始碼建置（Windows 與 macOS）
 
 **建置需求**：
-- Rust 工具鏈（`rustup` / `cargo` 1.80+）與 MSVC 建置工具
-- 選用（如要編譯 `.exe` 安裝檔）：[Inno Setup 6](https://jrsoftware.org/isinfo.php)（`ISCC.exe`）
+- Rust 工具鏈（`rustup` / `cargo` 1.80+）— Windows 須安裝 MSVC 建置工具；macOS 須安裝 Xcode Command Line Tools
+- 選用（編譯 Windows `.exe` 安裝檔）：[Inno Setup 6](https://jrsoftware.org/isinfo.php)（`ISCC.exe`）
 
 ```powershell
+# Windows
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.4"
 ```
 
-建置 Windows 安裝檔（`.exe`）及便攜版（`.zip`）：
-
-```powershell
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.2"
+```bash
+# macOS (Apple Silicon)
+cargo test --workspace
+./scripts/build-macos-dmg.sh 0.1.0-beta.4
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*
 
 | MCP 伺服器類型 | 前置需求 |
 | :--- | :--- |
-| 內置 Rust（`filesystem`、`fetch`、`time`、`windows-diagnostics`） | 無 |
-| Node.js stdio 伺服器（`playwright`、`memory`、`sequential-thinking`、`context7`、`chrome-devtools`、`firebase`、`mongodb-atlas`） | [Node.js 20+](https://nodejs.org/)（`npx` 須在 `PATH` 內） |
-| Python `uvx` stdio 伺服器（`git`） | [`uv` / `uvx`](https://docs.astral.sh/uv/)（`uvx.exe`） |
-| 遠端 OAuth / Google Workspace | Google Chrome（用於 OAuth 瀏覽器登入） |
+| Node.js stdio 伺服器（`playwright`、`chrome-devtools`、`firebase`、`mongodb-atlas`） | [Node.js 20+](https://nodejs.org/)（`npx` 須在 `PATH` 內） |
+| Python `uvx` stdio 伺服器（`git`） | [`uv` / `uvx`](https://docs.astral.sh/uv/)（`uvx` / `uvx.exe`） |
+| 遠端 OAuth / Google Workspace | Google Chrome（用於 OAuth 瀏覽器登入；macOS 若未安裝則回退至系統預設瀏覽器） |
 
 ---
 
 ## 🚀 快速上手指南
 
-### 1. 啟動與系統匣操作
+### 1. 啟動與系統匣／選單列操作
 
-- 執行 `waystone.exe` 會同時開啟介面、系統匣圖示及本機閘道 `http://127.0.0.1:47200/mcp`。
-- 若於設定啟用了「縮小至系統匣」，關閉主視窗只會縮入右下角通知區域（僅佔約 4–8 MB RAM）；按兩下系統匣圖示或再次執行 `waystone.exe` 會喚回現有視窗。
-- 右鍵點擊系統匣圖示可快速切換各頁面（**伺服器目錄**、**我的目錄**、**AI 用戶端**、**技能庫**、**閘道**、**設定**）、切換「開機自動啟動」，或「結束」。
+- 啟動 Waystone 會同時開啟介面、系統匣／選單列圖示及本機閘道 `http://127.0.0.1:18964/mcp`。
+- 啟用「最小化至系統匣／選單列」後，關閉視窗會轉入背景待機（僅佔約 4–8 MB RAM）；點擊系統匣或選單列圖示即可快速切換分頁、開關 **開機／登入自動啟動** 或 **結束 Waystone**。
 
 ### 2. 連接 AI 用戶端（**AI 用戶端** 分頁）
 
-Waystone 會自動掃描以下 10 款用戶端設定檔位置：
+Waystone 會自動掃描以下 10 款 Windows / macOS 用戶端設定檔位置：
 
-| 用戶端 | 設定檔路徑 | JSON / TOML 欄位 |
-| :--- | :--- | :--- |
-| **Claude Code** | `%USERPROFILE%\.claude.json` | `mcpServers` |
-| **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | `mcpServers` |
-| **VS Code** | `%APPDATA%\Code\User\mcp.json` | `servers` |
-| **Cursor** | `%USERPROFILE%\.cursor\mcp.json` | `mcpServers` |
-| **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `mcpServers` |
-| **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | `mcpServers` |
-| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` | `mcpServers` |
-| **OpenAI Codex CLI** | `%USERPROFILE%\.codex\config.toml` | `mcp_servers` |
-| **Cline** | `%APPDATA%\Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` | `mcpServers` |
-| **Zed** | `%APPDATA%\Zed\settings.json` | `context_servers` |
+| 用戶端 | Windows 設定檔路徑 | macOS 設定檔路徑 | 欄位 |
+| :--- | :--- | :--- | :--- |
+| **Claude Code** | `%USERPROFILE%\.claude.json` | `~/.claude.json` | `mcpServers` |
+| **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | `~/Library/Application Support/Claude/claude_desktop_config.json` | `mcpServers` |
+| **VS Code** | `%APPDATA%\Code\User\mcp.json` | `~/Library/Application Support/Code/User/mcp.json` | `servers` |
+| **Cursor** | `%USERPROFILE%\.cursor\mcp.json` | `~/.cursor/mcp.json` | `mcpServers` |
+| **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
+| **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | `~/.gemini/settings.json` | `mcpServers` |
+| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` | `~/.gemini/config/mcp_config.json` | `mcpServers` |
+| **OpenAI Codex CLI** | `%USERPROFILE%\.codex\config.toml` | `~/.codex/config.toml` | `mcp_servers` |
+| **Cline** | `%APPDATA%\Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` | `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `mcpServers` |
+| **Zed** | `%APPDATA%\Zed\settings.json` | `~/.config/zed/settings.json` | `context_servers` |
 
-在偵測到的用戶端上選擇 **Streamable HTTP**（`http://127.0.0.1:47200/mcp`，預設）或 **Stdio**（`waystone.exe stdio`），亦可選擇是否安裝「Waystone 路由技能」，再切換「已連接」即可。
+在偵測到的用戶端上選擇 **Streamable HTTP**（`http://127.0.0.1:18964/mcp`，預設）或 **Stdio**（`waystone stdio`），亦可選擇是否安裝「Waystone 路由技能」，再切換 **已連接** 即可。
 
-### 3. 啟用與設定 MCP 伺服器（**伺服器目錄**／**我的目錄** 分頁）
+### 3. 啟用、設定與檢查伺服器（**伺服器目錄**／**我的目錄** 分頁）
 
-- **免驗證伺服器** *（內置、無需必填金鑰的 `npx`/`uvx`、公開文件 HTTP）*：直接開啟 **啟用** 開關即可索引工具。
-- **金鑰／權杖伺服器**（`github`、`mongodb-atlas`）：點擊 **啟用** 會開啟設定抽屜要求輸入必填金鑰（`GITHUB_PAT` 或 `MDB_MCP_CONNECTION_STRING`），儲存後會經 DPAPI 加密並自動啟用。
-- **OAuth 2.1 + DCR 伺服器**（`linear`、`notion`、`gitlab`、`figma`、`stripe`、`sentry`、`cloudflare`、`atlassian`、`vercel`、`neon`、`supabase`、`netlify` 等）：
-  1. 點擊 **啟用** 後會提示 **使用 Chrome 登入並啟用**（或點「設定指南／權杖」改用後備 PAT）。
+- **免驗證伺服器** *（無需必填金鑰的 `npx`/`uvx`、公開文件 HTTP）*：直接開啟 **啟用** 開關即可索引工具。
+- **金鑰／權杖伺服器**（`github`、`mongodb-atlas`、`google-developer-knowledge`）：點擊 **啟用** 會開啟設定抽屜要求輸入必填金鑰，儲存後經系統級加密並自動啟用。
+- **OAuth 2.1 + DCR 與多帳戶伺服器**（`gitlab`、`figma`、`stripe`、`cloudflare`、`atlassian`、`paypal`、`square`）：
+  1. 點擊 **啟用** 後會提示 **使用 Chrome 登入並啟用**（或進入 **帳戶與設定** 新增／切換多個已標籤 OAuth 帳戶，或改用後備 PAT）。
   2. 於 Chrome 完成授權後，Waystone 會自動交換 Token、加密寫入 `secrets.bin`、啟用伺服器並索引工具。
+- **檢查與測試** *（工具策略、審批彈窗、測試場與即時日誌）*：
+  - 可開啟單一伺服器的 **唯讀模式（Safe Mode）**、開關特定工具、設定高風險工具須經 **人工審批彈窗** 放行。
+  - 在 **測試場（Playground）** 預填範例 JSON 直接試跑工具，並於 **日誌（Logs）** 檢視伺服器即時 `stderr` 輸出。
 - **自訂 MCP 伺服器**：點擊 **+ 新增自訂伺服器**，可填寫單一 Stdio/HTTP 設定或直接貼上 `mcpServers` / `servers` / `context_servers` JSON。
 
 ### 4. 🔐 Google Workspace MCP 設定（透過 Chrome 登入）
 
-所有 **9 個 Google Workspace 伺服器**已預設透過 Waystone 的無狀態 PKCE OAuth 中繼服務實現開箱即用（Token 僅以 Windows DPAPI 加密儲存於本機，毋須填寫 Client Secret）：
+所有 **9 個 Google Workspace 伺服器**已預設透過 Waystone 的 PKCE OAuth 中繼服務實現開箱即用（Token 僅加密儲存於本機，毋須填寫 Client Secret）：
 
 1. 點擊任一 Google Workspace 伺服器的 **啟用**（或按 **使用 Chrome 登入**）。
-2. 於 Chrome 確認授權權限 *（在完整 Google 應用程式驗證完成前，請點「進階 → 前往 Waystone（不安全）」繼續）*。
-3. *（選用自訂 GCP 專案）* 開啟 **設定指南／配置** 即可覆寫為你自己的 Google Cloud OAuth 2.0 Client ID 與 Client Secret（或直接貼上 `client_secret_*.json`，9 個 Workspace 伺服器共用）。
+2. 於 Chrome 確認授權權限 *（若在完整 Google 應用程式審查通過前使用測試模式，請點「進階 → 前往 Waystone（不安全）」繼續）*。
+3. *（選用自訂 GCP 專案）* 開啟 **帳戶與設定** 即可覆寫為你自己的 Google Cloud OAuth 2.0 Client ID 與 Client Secret（或直接貼上 `client_secret_*.json`，9 個 Workspace 伺服器共用）。
 
 ### 5. 📚 技能目錄（**技能庫** 分頁）
 
-- **官方外部技能**：內置 31 個來自各官方上游 GitHub 儲存庫的 `SKILL.md`（Cloudflare、GitHub、Microsoft Playwright、Anthropic、Stripe、Google Workspace CLI、Figma、Supabase、Netlify、Vercel、Sentry、PostHog、Neon、Prisma、MongoDB、Firebase、Context7、Chrome DevTools、Atlassian、Gemini API、Webflow）。
-- **以連結新增自訂技能**：在頂部「以連結新增自訂技能」列輸入：
-  - `owner/repo` 簡寫
-  - GitHub / GitLab tree、blob 或 raw `SKILL.md` 網址
-  - JSON 技能目錄網址  
-  匯入與批量檢查更新時會顯示即時進度條（已完成／總數與更新結果統計）。
-- **AI 用戶端互動與投影**：
-  - 每項技能可切換 **啟用中（Prompts / Resources）**，控制是否透過 MCP `prompts/list`、`prompts/get`、`resources/list`、`resources/read` 及 `io.modelcontextprotocol/skills` 提供給 AI 代理。
-  - 可選擇性點擊 **Claude Code**、**Antigravity** 或 **`.agents`** 按鈕將技能安全投影至各用戶端目錄（`~/.claude/skills/`、`~/.gemini/antigravity/skills/`、`~/.agents/skills/`），並僅管理由 Waystone 建立的技能資料夾，不會覆寫你原有檔案。
+- **官方外部技能**：內置 **36 個來自各官方上游 GitHub 儲存庫的 `SKILL.md`**，完整收錄 **15 項官方 Firebase Agent Skills**（`extension-to-functions-codebase`、`firebase-ai-logic-basics`、`firebase-analytics`、`firebase-app-hosting-basics`、`firebase-auth-basics`、`firebase-basics`、`firebase-crashlytics`、`firebase-data-connect`、`firebase-firestore`、`firebase-hosting-basics`、`firebase-remote-config-basics`、`firebase-security-rules-auditor`、`firebase-ssr`、`firestore-rules-creation`、`xcode-project-setup`），以及 Cloudflare、GitHub、Playwright、Anthropic、Stripe、Google Workspace、Figma、MongoDB、Chrome DevTools、Atlassian 與 Gemini API。
+- **以連結新增自訂技能**：輸入 `owner/repo`、GitHub / GitLab tree/blob/raw 網址或 JSON 技能目錄網址，即時顯示匯入與更新進度。
+- **AI 用戶端互動與投影**：控制各技能是否透過 MCP Prompts / Resources 提供給代理，並可安全投影至 **Claude Code**、**Antigravity** 或 **`.agents`** 目錄而不會覆寫你原有的未管理檔案。
 
 ---
 
 ## ⚙️ 設定與資料儲存位置
 
-預設所有設定與快取均儲存於 **`%APPDATA%\Waystone\`**：
+預設所有設定與快取均儲存於 Windows 的 **`%APPDATA%\Waystone\`** 或 macOS 的 **`~/Library/Application Support/Waystone/`**：
 
 | 檔案／資料夾 | 用途 |
 | :--- | :--- |
-| `config.toml` | 閘道連接埠（`47200`）、語言（`en` / `zh-HK`）、主題、系統匣及開機啟動選項、已啟用伺服器、技能連結與監看資料夾 |
+| `config.toml` | 閘道連接埠（`18964`）、語言（`en` / `zh-HK`）、主題、系統匣／選單列及開機啟動選項、工具審批策略、已啟用伺服器、技能連結與監看資料夾 |
 | `waystone.db` | SQLite FTS5 資料庫，儲存 MCP 工具目錄、技能內容與索引、投影紀錄及閘道調用日誌 |
-| `secrets.bin` | 經 Windows DPAPI（`CryptProtectData`）加密的 OAuth Token、Client Secret、PAT 與環境變數金鑰 |
-| `plugins\` | 官方外部 `SKILL.md` 本機快取 |
-| `linked-skills\` | 透過連結匯入的自訂技能及附屬檔案 |
-| `data_dir.txt` *(位於預設 AppData)* | 於 **設定** 頁面自訂資料目錄時寫入的路徑指標檔 |
+| `secrets.bin` | 經加密儲存的 OAuth Token、Client Secret、PAT 與環境變數金鑰（Windows 使用 **DPAPI**；macOS 使用 **鑰匙圈 + AES-256-GCM**） |
+| `plugins/` | 官方外部 `SKILL.md` 本機快取 |
+| `linked-skills/` | 透過連結匯入的自訂技能及附屬檔案 |
+| `data_dir.txt` *(位於預設資料目錄)* | 於 **設定** 頁面自訂資料目錄時寫入的路徑指標檔 |
 
-你亦可隨時於 **設定** 頁面更改資料目錄，或透過 `WAYSTONE_DATA_DIR` 環境變數覆寫（適合多環境或隔離測試）。
+你亦可隨時於 **設定** 頁面更改資料目錄，或透過 `WAYSTONE_DATA_DIR` 環境變數覆寫。
 
 ---
 
@@ -299,19 +289,21 @@ Waystone 會自動掃描以下 10 款用戶端設定檔位置：
 
 ### CLI 執行模式
 
-- `waystone.exe` — 啟動完整 Windows 介面、系統匣與 HTTP/Skill 閘道（`http://127.0.0.1:47200`）。
-- `waystone.exe --minimized` — 啟動後直接縮小至系統匣（開機啟動預設參數）。
-- `waystone.exe --port <PORT>` — 指定本機監聽連接埠。
-- `waystone.exe daemon` — 僅在背景無介面執行 Streamable HTTP (`/mcp`) 與 Skill Gateway。
-- `waystone.exe stdio` — 超輕量 stdio JSON-RPC 橋接模式（如閘道尚未啟動會自動喚起背景 daemon）。
-- `waystone.exe sync-routers` — 重新同步已連接 AI 用戶端的 Waystone 路由技能。
+*（Windows 使用 `waystone.exe`；macOS 使用 `/Applications/Waystone.app/Contents/MacOS/waystone` 或 `waystone`。）*
+
+- `waystone` — 啟動完整桌面介面、系統匣／選單列與 HTTP/Skill 閘道（`http://127.0.0.1:18964`）。
+- `waystone --minimized` — 啟動後直接縮小至系統匣／選單列（開機啟動預設參數）。
+- `waystone --port <PORT>` — 指定本機監聽連接埠。
+- `waystone daemon` — 僅在背景無介面執行 Streamable HTTP (`/mcp`) 與 Skill Gateway。
+- `waystone stdio` — 超輕量 stdio JSON-RPC 橋接模式（如閘道尚未啟動會自動喚起背景 daemon）。
+- `waystone sync-routers` — 重新同步已連接 AI 用戶端的 Waystone 路由技能。
 
 ### MCP 閘道端點（`POST /mcp` 或 `stdio`）
 
 - **工具與技能 Meta-Tools**：`search_tools`、`call_tool`、`search_skills`、`get_skill`、`mcp-add`、`mcp-remove`
 - **技能協定通道**：`prompts/list`、`prompts/get`、`resources/list`、`resources/read`（支援附屬檔案）、`skills/list`、`skills/get`、`resources/directory/read`（`io.modelcontextprotocol/skills`）
 
-### Skill Gateway REST API（`http://127.0.0.1:47200/api/skills...`）
+### Skill Gateway REST API（`http://127.0.0.1:18964/api/skills...`）
 
 - `GET /api/skills` — 混合搜尋、篩選（`owner`、`category`、`tags`、`available`）、排序（`name` / `usage`）與分頁
 - `GET /api/skills/{qualifiedName}` — 讀取指定技能詳情與檔案清單
@@ -324,10 +316,10 @@ Waystone 會自動掃描以下 10 款用戶端設定檔位置：
 
 ## 🛠️ 常見問題排查
 
-- **首次啟用 stdio 伺服器（`npx` / `uvx`）失敗**：請確認已安裝 [Node.js 20+](https://nodejs.org/) 或 [`uv`](https://docs.astral.sh/uv/)。若先前下載 `npx` 套件曾被中斷導致 `%LOCALAPPDATA%\npm-cache\_npx` 殘留損壞快取，刪除該損壞子資料夾後再於 Waystone 按 **重新整理工具** 即可。
-- **啟用 Playwright 後未立即開啟瀏覽器**：屬正常現象。啟用時只會向 Waystone 註冊 `browser_*` 工具，實際瀏覽器只會在 AI 代理呼叫相關工具時啟動。
-- **Google Workspace 授權出現「Google 尚未驗證這個應用程式」**：若你的 Google Cloud OAuth 同意畫面尚處於 Testing 狀態，請於 Chrome 按「進階 → 前往應用程式（不安全）」完成測試帳號登入。
-- **連接埠 `47200` 已被佔用**：於 **設定** 頁面修改連接埠，或使用 `waystone.exe --port <PORT>` 啟動。
+- **macOS 顯示「無法打開 Waystone」或「檔案已損毀」**：因為 `.dmg` 採用 Ad-hoc 簽章，請於終端機執行 `xattr -cr /Applications/Waystone.app`，或對應用程式按 **右鍵 → 打開**。
+- **首次啟用 stdio 伺服器（`npx` / `uvx`）失敗**：請確認已安裝 [Node.js 20+](https://nodejs.org/) 或 [`uv`](https://docs.astral.sh/uv/)。Waystone 會於獨立中性工作目錄啟動 `npx`，避免使用者家目錄的舊版 `node_modules`（例如舊版 `firebase-tools`）遮蔽 `@latest`；macOS 版即使由 Finder 啟動亦會自動搜尋 Homebrew（`/opt/homebrew/bin`）、`nvm`、`volta`、`asdf` 與 `mise` 路徑；Windows 若先前中斷下載導致 `%LOCALAPPDATA%\npm-cache\_npx` 殘留損壞快取，刪除後按 **重新整理工具** 即可。
+- **啟用 Playwright 後未立即開啟瀏覽器**：屬正常現象。啟用時只會註冊 `browser_*` 工具，實際瀏覽器只在 AI 代理或測試場呼叫工具時啟動。
+- **連接埠 `18964` 已被佔用**：於 **設定** 頁面修改連接埠，或使用 `waystone --port <PORT>` 啟動。
 
 ---
 

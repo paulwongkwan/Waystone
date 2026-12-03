@@ -186,6 +186,7 @@ impl StdioClient {
         let mut stdout = self.stdout.lock().await;
         let resp_fut = async {
             let mut buf = String::new();
+            let mut stdout_noise: VecDeque<String> = VecDeque::with_capacity(8);
             loop {
                 buf.clear();
                 let n = match stdout.read_line(&mut buf).await {
@@ -214,14 +215,20 @@ impl StdioClient {
                     };
                     let tail = self.stderr_tail.lock().await;
                     let err_ctx = tail.iter().cloned().collect::<Vec<_>>().join(" | ");
-                    if err_ctx.is_empty() {
-                        anyhow::bail!(
+                    let out_ctx = stdout_noise.iter().cloned().collect::<Vec<_>>().join(" | ");
+                    match (err_ctx.is_empty(), out_ctx.is_empty()) {
+                        (true, true) => anyhow::bail!(
                             "MCP server closed stdout unexpectedly ({exit_note}; check Node.js/uvx installation or npm cache)"
-                        );
-                    } else {
-                        anyhow::bail!(
+                        ),
+                        (false, true) => anyhow::bail!(
                             "MCP server closed stdout unexpectedly ({exit_note}; {err_ctx})"
-                        );
+                        ),
+                        (true, false) => anyhow::bail!(
+                            "MCP server closed stdout unexpectedly ({exit_note}; stdout: {out_ctx})"
+                        ),
+                        (false, false) => anyhow::bail!(
+                            "MCP server closed stdout unexpectedly ({exit_note}; {err_ctx}; stdout: {out_ctx})"
+                        ),
                     }
                 }
                 let trimmed = buf.trim();
@@ -235,6 +242,11 @@ impl StdioClient {
                         }
                         return Ok(resp.result.unwrap_or(Value::Null));
                     }
+                } else {
+                    if stdout_noise.len() >= 8 {
+                        stdout_noise.pop_front();
+                    }
+                    stdout_noise.push_back(trimmed.to_string());
                 }
             }
         };

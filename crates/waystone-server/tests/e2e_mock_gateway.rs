@@ -454,10 +454,6 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // Isolate config writes from real %APPDATA%\Waystone
     std::env::set_var("WAYSTONE_DATA_DIR", &data_dir);
 
-    let allowed_dir = temp.path().join("allowed_workspace");
-    std::fs::create_dir_all(&allowed_dir).unwrap();
-    std::fs::write(allowed_dir.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
-
     let mock_stdio_script = temp.path().join("mock_stdio_mcp.py");
     std::fs::write(&mock_stdio_script, MOCK_STDIO_PY).unwrap();
 
@@ -479,20 +475,12 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     let mock_http_addr = spawn_mock_http_mcp().await;
     let (mock_link_addr, mock_link_state) = spawn_mock_skill_link_server().await;
 
-    // Configure Waystone with built-ins + mock-stdio + mock-http + github (unauthenticated OAuth)
+    // Configure Waystone with mock-stdio + mock-http + gitlab (unauthenticated OAuth) + attachable custom stdio
     let mut cfg = AppConfig {
         port: 0,
         watched_skill_dirs: vec![],
         ..Default::default()
     };
-    cfg.plugins.insert(
-        "filesystem".into(),
-        PluginUserConfig {
-            enabled: true,
-            allowed_dirs: vec![allowed_dir.to_string_lossy().into_owned()],
-            ..Default::default()
-        },
-    );
     cfg.plugins.insert(
         "mock-stdio".into(),
         PluginUserConfig {
@@ -508,12 +496,33 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         },
     );
     cfg.plugins.insert(
-        "linear".into(),
+        "gitlab".into(),
         PluginUserConfig {
             enabled: true,
             ..Default::default()
         },
     );
+    cfg.custom_plugins.push(PluginManifest {
+        id: "mock-attachable".into(),
+        name: "Mock Attachable".into(),
+        description: "Disabled custom stdio server attached dynamically via mcp-add".into(),
+        category: "Testing".into(),
+        runtime: PluginRuntime::Stdio {
+            command: "python".into(),
+            args: vec![
+                "-u".into(),
+                mock_stdio_script.to_string_lossy().into_owned(),
+            ],
+            env_keys: vec![],
+        },
+        default_enabled: false,
+        custom: true,
+        bundled_skill_names: vec![],
+        setup_instructions: None,
+        setup_url: None,
+        source_url: None,
+        secret_required: false,
+    });
     cfg.custom_plugins.push(PluginManifest {
         id: "mock-stdio".into(),
         name: "Mock Stdio MCP".into(),
@@ -668,7 +677,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .await
         .unwrap();
     assert_eq!(health["status"], "ok");
-    assert!(health["indexed_tools"].as_u64().unwrap() >= 15);
+    assert!(health["indexed_tools"].as_u64().unwrap() >= 9);
 
     let show_resp = agent
         .http
@@ -824,37 +833,6 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     assert_eq!(search_obj["count"], 1);
     assert!(search_obj["tools"][0].get("input_schema").is_none());
 
-    // Built-in time tool (valid + invalid timezone)
-    let time_ok = agent
-        .call_tool("time__get_current_time", json!({"timezone": "UTC"}))
-        .await;
-    assert_eq!(time_ok["isError"], false);
-    let time_bad = agent
-        .call_tool("time__get_current_time", json!({"timezone": "Mars/Phobos"}))
-        .await;
-    assert_eq!(time_bad["isError"], true);
-
-    // Built-in filesystem tool + Windows path traversal / System32 protection
-    let fs_ok = agent
-        .call_tool(
-            "filesystem__read_file",
-            json!({"path": allowed_dir.join("hello.txt").to_string_lossy(), "start_line": 2, "max_lines": 1}),
-        )
-        .await;
-    assert_eq!(fs_ok["isError"], false);
-    assert!(fs_ok["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("line2"));
-
-    let fs_blocked = agent
-        .call_tool(
-            "filesystem__list_directory",
-            json!({"path": r"C:\Windows\System32"}),
-        )
-        .await;
-    assert_eq!(fs_blocked["isError"], true);
-
     // Mock stdio tool: lazy-spawn + DPAPI secret + colon syntax + error paths + crash respawn!
     assert_eq!(gw.running_stdio_count().await, 0);
     let stdio_echo = agent
@@ -973,9 +951,9 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         agent.meta_call("unknown_meta_tool", json!({})).await["isError"],
         true
     );
-    let linear_unauth = agent.call_tool("linear__list_issues", json!({})).await;
-    assert_eq!(linear_unauth["isError"], true);
-    assert!(linear_unauth["content"][0]["text"]
+    let gitlab_unauth = agent.call_tool("gitlab__list_issues", json!({})).await;
+    assert_eq!(gitlab_unauth["isError"], true);
+    assert!(gitlab_unauth["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("Sign in with Chrome"));
@@ -1051,7 +1029,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // 5b. Dynamic MCP Session Management (`mcp-add` & `mcp-remove` + duplicate guard)
     // =========================================================================
     let attach_res = agent
-        .meta_call("mcp-add", json!({"name": "windows-diagnostics"}))
+        .meta_call("mcp-add", json!({"name": "mock-attachable"}))
         .await;
     assert_eq!(attach_res["isError"], false);
     assert!(attach_res["content"][0]["text"]
@@ -1099,7 +1077,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .contains("already exists"));
 
     let detach_builtin = agent
-        .meta_call("mcp-remove", json!({"name": "windows-diagnostics"}))
+        .meta_call("mcp-remove", json!({"name": "mock-attachable"}))
         .await;
     assert_eq!(detach_builtin["isError"], false);
 

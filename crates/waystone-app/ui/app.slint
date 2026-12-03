@@ -199,27 +199,15 @@ component PluginIcon inherits Rectangle {
         width: 22px;
         height: 22px;
         image-fit: contain;
-        source: plugin-id == "filesystem" ? @image-url("../../../assets/plugin-icons/filesystem.svg")
-            : plugin-id == "fetch" ? @image-url("../../../assets/plugin-icons/fetch.svg")
-            : plugin-id == "time" ? @image-url("../../../assets/plugin-icons/time.svg")
-            : plugin-id == "windows-diagnostics" ? @image-url("../../../assets/plugin-icons/windows-diagnostics.svg")
-            : plugin-id == "memory" ? @image-url("../../../assets/plugin-icons/memory.svg")
-            : plugin-id == "sequential-thinking" ? @image-url("../../../assets/plugin-icons/sequential-thinking.svg")
-            : plugin-id == "context7" ? @image-url("../../../assets/plugin-icons/context7.png")
-            : plugin-id == "playwright" ? @image-url("../../../assets/plugin-icons/playwright.svg")
+        source: plugin-id == "playwright" ? @image-url("../../../assets/plugin-icons/playwright.svg")
             : plugin-id == "git" ? @image-url("../../../assets/plugin-icons/git.svg")
             : plugin-id == "cloudflare-docs" ? @image-url("../../../assets/plugin-icons/cloudflare-docs.svg")
             : plugin-id == "github" ? @image-url("../../../assets/plugin-icons/github.svg")
-            : plugin-id == "linear" ? @image-url("../../../assets/plugin-icons/linear.svg")
-            : plugin-id == "notion" ? @image-url("../../../assets/plugin-icons/notion.svg")
-            : plugin-id == "sentry" ? @image-url("../../../assets/plugin-icons/sentry.svg")
             : plugin-id == "chrome-devtools" ? @image-url("../../../assets/plugin-icons/chrome-devtools.svg")
             : plugin-id == "cloudflare" ? @image-url("../../../assets/plugin-icons/cloudflare.svg")
             : plugin-id == "stripe" ? @image-url("../../../assets/plugin-icons/stripe.svg")
             : plugin-id == "firebase" ? @image-url("../../../assets/plugin-icons/firebase.svg")
             : plugin-id == "figma" ? @image-url("../../../assets/plugin-icons/figma.svg")
-            : plugin-id == "supabase" ? @image-url("../../../assets/plugin-icons/supabase.svg")
-            : plugin-id == "netlify" ? @image-url("../../../assets/plugin-icons/netlify.svg")
             : plugin-id == "gemini-api-docs" ? @image-url("../../../assets/plugin-icons/gemini-api-docs.svg")
             : plugin-id == "google-developer-knowledge" ? @image-url("../../../assets/plugin-icons/google-developer-knowledge.svg")
             : plugin-id == "mongodb-atlas" ? @image-url("../../../assets/plugin-icons/mongodb-atlas.svg")
@@ -234,17 +222,9 @@ component PluginIcon inherits Rectangle {
             : plugin-id == "google-people" ? @image-url("../../../assets/plugin-icons/google-people.svg")
             : plugin-id == "gitlab" ? @image-url("../../../assets/plugin-icons/gitlab.svg")
             : plugin-id == "anthropic-docs" ? @image-url("../../../assets/plugin-icons/anthropic-docs.svg")
-            : plugin-id == "deepwiki" ? @image-url("../../../assets/plugin-icons/deepwiki.svg")
             : plugin-id == "atlassian" ? @image-url("../../../assets/plugin-icons/atlassian.svg")
-            : plugin-id == "vercel" ? @image-url("../../../assets/plugin-icons/vercel.svg")
-            : plugin-id == "clickup" ? @image-url("../../../assets/plugin-icons/clickup.svg")
-            : plugin-id == "intercom" ? @image-url("../../../assets/plugin-icons/intercom.svg")
-            : plugin-id == "posthog" ? @image-url("../../../assets/plugin-icons/posthog.svg")
             : plugin-id == "paypal" ? @image-url("../../../assets/plugin-icons/paypal.svg")
             : plugin-id == "square" ? @image-url("../../../assets/plugin-icons/square.svg")
-            : plugin-id == "neon" ? @image-url("../../../assets/plugin-icons/neon.svg")
-            : plugin-id == "prisma" ? @image-url("../../../assets/plugin-icons/prisma.svg")
-            : plugin-id == "webflow" ? @image-url("../../../assets/plugin-icons/webflow.svg")
             : @image-url("../../../assets/plugin-icons/custom.svg");
     }
 }
@@ -567,8 +547,12 @@ component PluginConfigDrawer inherits Rectangle {
             }
             Text {
                 text: root.is-google-oauth
-                    ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 Windows DPAPI 加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via Windows DPAPI)")
-                    : (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via Windows DPAPI; leave blank to keep)");
+                    ? (Tr.is-macos
+                        ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 macOS 鑰匙圈加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via macOS Keychain)")
+                        : (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 Windows DPAPI 加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via Windows DPAPI)"))
+                    : (Tr.is-macos
+                        ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 macOS 鑰匙圈加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via macOS Keychain; leave blank to keep)")
+                        : (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via Windows DPAPI; leave blank to keep)"));
                 font-size: 11px;
                 color: root.text-muted;
                 wrap: word-wrap;
@@ -676,7 +660,10 @@ component PluginConfigDrawer inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
             }
             Text {
-                text: (root.secret-keys.length > 1 ? root.selected-secret-key : root.secret-label) + (Tr.zh-hk ? "（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : " (stored encrypted via Windows DPAPI; leave blank to keep)");
+                text: (root.secret-keys.length > 1 ? root.selected-secret-key : root.secret-label)
+                    + (Tr.is-macos
+                        ? (Tr.zh-hk ? "（以 macOS 鑰匙圈加密儲存；留空則保留現有設定）" : " (stored encrypted via macOS Keychain; leave blank to keep)")
+                        : (Tr.zh-hk ? "（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : " (stored encrypted via Windows DPAPI; leave blank to keep)"));
                 font-size: 11px;
                 color: root.text-muted;
                 wrap: word-wrap;
@@ -690,12 +677,12 @@ component PluginConfigDrawer inherits Rectangle {
         if root.is-filesystem : VerticalLayout {
             spacing: 4px;
             Text {
-                text: Tr.zh-hk ? "允許存取的 Windows 資料夾（以分號分隔）" : "Allowed Windows Directories (semicolon-separated)";
+                text: Tr.zh-hk ? "允許存取的資料夾（以分號分隔）" : "Allowed Directories (semicolon-separated)";
                 font-size: 11px;
                 color: root.text-muted;
             }
             LineEdit {
-                placeholder-text: Tr.zh-hk ? "例如 C:\\Projects;D:\\Docs" : "e.g. C:\\Projects;D:\\Docs";
+                placeholder-text: Tr.is-macos ? (Tr.zh-hk ? "例如 ~/Projects" : "e.g. ~/Projects") : (Tr.zh-hk ? "例如 C:\\Projects;D:\\Docs" : "e.g. C:\\Projects;D:\\Docs");
                 text <=> root.dirs-input;
             }
         }
@@ -1882,7 +1869,7 @@ export component WaystoneWindow inherits Window {
                                 color: root.text-primary;
                             }
                             Text {
-                                text: Tr.zh-hk ? "於單一閘道內啟用內置、按需啟動的 npx/uvx 或 OAuth 遠端 MCP 伺服器。" : "Enable built-in, lazy-spawned npx/uvx, or OAuth MCP servers behind one clean gateway.";
+                                text: Tr.zh-hk ? "於單一閘道內啟用按需啟動的 npx/uvx 或 OAuth 遠端 MCP 伺服器。" : "Enable lazy-spawned npx/uvx or OAuth remote MCP servers behind one clean gateway.";
                                 font-size: 12px;
                                 color: root.text-muted;
                                 overflow: elide;
@@ -1899,7 +1886,7 @@ export component WaystoneWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         LineEdit {
-                            placeholder-text: Tr.zh-hk ? "搜尋伺服器（github、figma、filesystem、playwright、stripe...）" : "Search servers (github, figma, filesystem, playwright, stripe...)";
+                            placeholder-text: Tr.zh-hk ? "搜尋伺服器（github、figma、firebase、playwright、stripe...）" : "Search servers (github, figma, firebase, playwright, stripe...)";
                             text <=> root.plugin-search;
                             horizontal-stretch: 1;
                             min-width: 0px;
@@ -1917,15 +1904,6 @@ export component WaystoneWindow inherits Window {
                             clicked => {
                                 root.plugin-filter-kind = "All";
                                 root.filter-plugins(root.plugin-search, "All");
-                            }
-                        }
-                        FilterChip {
-                            label: Tr.zh-hk ? "內置" : "Built-in";
-                            selected: root.plugin-filter-kind == "Built-in";
-                            is-dark: root.is-dark;
-                            clicked => {
-                                root.plugin-filter-kind = "Built-in";
-                                root.filter-plugins(root.plugin-search, "Built-in");
                             }
                         }
                         FilterChip {

@@ -323,6 +323,21 @@ impl Database {
         })
     }
 
+    pub fn prune_removed_plugin_tools(&self, active_plugin_ids: &[String]) -> Result<usize> {
+        self.with_conn_mut(|c| {
+            let rows = if active_plugin_ids.is_empty() {
+                c.execute("DELETE FROM tools_cache", [])?
+            } else {
+                let placeholders = std::iter::repeat_n("?", active_plugin_ids.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!("DELETE FROM tools_cache WHERE plugin_id NOT IN ({placeholders})");
+                c.execute(&sql, rusqlite::params_from_iter(active_plugin_ids.iter()))?
+            };
+            Ok(rows)
+        })
+    }
+
     pub fn list_tools_for_plugins(&self, enabled_plugins: &[String]) -> Result<Vec<ToolRecord>> {
         if enabled_plugins.is_empty() {
             return Ok(Vec::new());

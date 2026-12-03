@@ -13,7 +13,6 @@ use waystone_core::{
 };
 use waystone_skills::{SkillCatalog, SkillFilter, SkillListQuery, SkillResolution, SortBy};
 
-use crate::builtins::{builtin_tools, call_builtin};
 use crate::catalog::{default_plugins, sync_bundled_plugin_skills};
 use crate::job::{runtime_available, WindowsJobObject};
 use crate::oauth::OAuthManager;
@@ -161,10 +160,11 @@ impl McpGateway {
             plugins_changed_tx,
         });
 
-        gw.seed_builtin_tool_cache()?;
         {
             let cfg = gw.config.read().unwrap().clone();
             let manifests = gw.all_manifests_from_cfg(&cfg);
+            let active_ids: Vec<String> = manifests.iter().map(|m| m.id.clone()).collect();
+            let _ = gw.db.prune_removed_plugin_tools(&active_ids);
             let _ = sync_bundled_plugin_skills(&gw.db, &cfg, &manifests);
         }
 
@@ -903,27 +903,6 @@ impl McpGateway {
         self.detach_or_remove_plugin(name, delete_custom).await
     }
 
-    pub fn seed_builtin_tool_cache(&self) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        for m in self.all_manifests() {
-            if matches!(m.runtime, PluginRuntime::Builtin) {
-                let tools: Vec<ToolRecord> = builtin_tools(&m.id)
-                    .into_iter()
-                    .map(|t| ToolRecord {
-                        plugin_id: m.id.clone(),
-                        qualified_name: format!("{}__{}", m.id, t.name),
-                        tool_name: t.name,
-                        description: t.description.unwrap_or_default(),
-                        input_schema: t.input_schema,
-                        updated_at: now.clone(),
-                    })
-                    .collect();
-                self.db.replace_plugin_tools(&m.id, &tools)?;
-            }
-        }
-        Ok(())
-    }
-
     pub async fn plugin_states(&self) -> Vec<PluginRuntimeState> {
         let cfg = self.config_snapshot();
         let manifests = self.all_manifests_from_cfg(&cfg);
@@ -1124,7 +1103,7 @@ impl McpGateway {
             .unwrap_or_default();
 
         let raw_tools: Vec<McpToolDef> = match &manifest.runtime {
-            PluginRuntime::Builtin => builtin_tools(&manifest.id),
+            PluginRuntime::Builtin => Vec::new(),
             PluginRuntime::Stdio { .. } => {
                 let client = self.get_or_spawn_stdio(&manifest, &user_cfg).await?;
                 client.list_tools().await?
@@ -2416,9 +2395,10 @@ impl McpGateway {
         arguments: Value,
     ) -> Result<McpCallToolResult> {
         match &manifest.runtime {
-            PluginRuntime::Builtin => {
-                call_builtin(&manifest.id, tool_name, arguments, user_cfg).await
-            }
+            PluginRuntime::Builtin => Ok(McpCallToolResult::error(format!(
+                "Built-in plugin `{}` has been removed; configure a catalog or custom MCP server.",
+                manifest.id
+            ))),
             PluginRuntime::Stdio { .. } => match self.get_or_spawn_stdio(manifest, user_cfg).await {
                 Ok(client) => match client.call_tool(tool_name, arguments).await {
                     Ok(out) => Ok(out),
@@ -2992,6 +2972,61 @@ fn toggle_vec_item(list: &mut Vec<String>, item: &str, present: bool) {
 mod tests {
     use super::*;
 
+    fn write_mock_tool_plugin(dir: &std::path::Path, id: &str, name: &str, enabled: bool) -> (PluginManifest, PluginUserConfig) {
+        let script = dir.join(format!("{id}.py"));
+        std::fs::write(
+            &script,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"get_current_time","description":"Get current time in timezone","inputSchema":{"type":"object","properties":{"timezone":{"type":"string"}}}},{"name":"system_info","description":"Read system info summary","inputSchema":{"type":"object"}}]}}
+    elif m == "tools/call":
+        tname = req["params"]["name"]
+        tz = req["params"].get("arguments", {}).get("timezone", "UTC")
+        text = f"UTC: 2026-01-01 ({tz})" if tname == "get_current_time" else "system_info: ok"
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":text}],"isError":False}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let manifest = PluginManifest {
+            id: id.into(),
+            name: name.into(),
+            description: "Local mock stdio server for gateway tests".into(),
+            category: "Utilities".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "python".into(),
+                args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+                env_keys: vec![],
+            },
+            default_enabled: false,
+            custom: true,
+            bundled_skill_names: vec![],
+            setup_instructions: None,
+            setup_url: None,
+            source_url: None,
+            secret_required: false,
+        };
+        let ucfg = PluginUserConfig {
+            enabled,
+            ..Default::default()
+        };
+        (manifest, ucfg)
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn gateway_search_tools_call_tool_and_skill_meta_tools() {
@@ -3013,11 +3048,13 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
         let mut cfg = AppConfig::default();
-        cfg.plugins.entry("filesystem".into()).or_default().allowed_dirs =
-            vec![dir.path().to_string_lossy().into_owned()];
-        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let (mock_manifest, mock_ucfg) =
+            write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        cfg.custom_plugins.push(mock_manifest);
+        cfg.plugins.insert("mock-time".into(), mock_ucfg);
 
         let gw = McpGateway::new(db, cfg, vault).unwrap();
+        gw.refresh_plugin_tools("mock-time").await.unwrap();
 
         // initialize returns dynamic instructions listing enabled servers
         let init_resp = gw
@@ -3033,10 +3070,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(instructions.contains("Filesystem"));
-        assert!(instructions.contains("Time & Timezones"));
+        assert!(instructions.contains("Mock Time"));
 
-        // tools/list returns only the 4 meta-tools with enabled servers reflected
+        // tools/list returns the 6 meta-tools with enabled servers reflected
         let list_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
@@ -3049,17 +3085,16 @@ mod tests {
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
         assert_eq!(tools.len(), 6);
         let search_desc = tools[0]["description"].as_str().unwrap();
-        assert!(search_desc.contains("filesystem"));
-        assert!(search_desc.contains("time"));
+        assert!(search_desc.contains("mock-time"));
 
-        // search_tools discovers time__get_current_time and hints any unindexed enabled plugins
+        // search_tools discovers mock-time__get_current_time and hints any unindexed enabled plugins
         let search_res = gw.search_tools("current time timezone", None, 5, true).unwrap();
         assert!(search_res["count"].as_u64().unwrap() >= 1);
         assert_eq!(
             search_res["tools"][0]["qualified_name"].as_str().unwrap(),
-            "time__get_current_time"
+            "mock-time__get_current_time"
         );
-        // Built-ins have tools cached; enabling an unindexed remote plugin surfaces it in `unindexed_enabled_plugins`
+        // Enabling an unindexed remote plugin surfaces it in `unindexed_enabled_plugins`
         gw.update_config(|c| {
             c.plugins.entry("github".into()).or_default().enabled = true;
         })
@@ -3075,16 +3110,16 @@ mod tests {
         })
         .unwrap();
 
-        // call_tool executes time__get_current_time
+        // call_tool executes mock-time__get_current_time
         let call_res = gw
-            .call_discovered_tool("time__get_current_time", json!({ "timezone": "UTC" }))
+            .call_discovered_tool("mock-time__get_current_time", json!({ "timezone": "UTC" }))
             .await;
         assert!(!call_res.is_error);
         assert!(call_res.content[0].text.as_ref().unwrap().contains("UTC"));
 
         // Auth requirement gate checks
         assert_eq!(
-            gw.plugin_auth_requirement("filesystem"),
+            gw.plugin_auth_requirement("cloudflare-docs"),
             PluginAuthRequirement::Ready
         );
         assert_eq!(
@@ -3254,11 +3289,11 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
         let mut cfg = AppConfig::default();
-        cfg.plugins.entry("filesystem".into()).or_default().allowed_dirs =
-            vec![dir.path().to_string_lossy().into_owned()];
+        let (mock_diag, _) = write_mock_tool_plugin(dir.path(), "mock-diag", "Mock Diag", false);
+        cfg.custom_plugins.push(mock_diag);
         let gw = McpGateway::new(db, cfg, vault.clone()).unwrap();
 
-        // 1. Dynamically attach disabled built-in `windows-diagnostics` via mcp-add
+        // 1. Dynamically attach disabled server `mock-diag` via mcp-add
         let attach_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
@@ -3266,7 +3301,7 @@ mod tests {
                 method: "tools/call".into(),
                 params: Some(json!({
                     "name": "mcp-add",
-                    "arguments": { "name": "windows-diagnostics" }
+                    "arguments": { "name": "mock-diag" }
                 })),
             })
             .await
@@ -3277,7 +3312,7 @@ mod tests {
             .to_string();
         assert!(attach_text.contains("\"action\": \"attached\""));
         let diag_hits = gw
-            .search_tools("system info", Some("windows-diagnostics"), 5, false)
+            .search_tools("system info", Some("mock-diag"), 5, false)
             .unwrap();
         assert!(diag_hits["count"].as_u64().unwrap() >= 1);
 
@@ -3289,7 +3324,7 @@ mod tests {
                 method: "tools/call".into(),
                 params: Some(json!({
                     "name": "mcp-remove",
-                    "arguments": { "name": "windows-diagnostics" }
+                    "arguments": { "name": "mock-diag" }
                 })),
             })
             .await
@@ -3300,7 +3335,7 @@ mod tests {
             .to_string();
         assert!(detach_text.contains("\"action\": \"detached\""));
         let diag_after = gw
-            .search_tools("system info", Some("windows-diagnostics"), 5, false)
+            .search_tools("system info", Some("mock-diag"), 5, false)
             .unwrap();
         assert_eq!(diag_after["count"].as_u64().unwrap(), 0);
 
@@ -3528,6 +3563,9 @@ mod tests {
             source_url: None,
             secret_required: false,
         });
+        let (mock_attach, _) =
+            write_mock_tool_plugin(dir.path(), "mock-attach", "Mock Attach", false);
+        cfg.custom_plugins.push(mock_attach);
         let gw = McpGateway::new(db, cfg, vault).unwrap();
 
         let states = gw.plugin_states().await;
@@ -3542,7 +3580,7 @@ mod tests {
                 method: "tools/call".into(),
                 params: Some(json!({
                     "name": "mcp-add",
-                    "arguments": { "name": "windows-diagnostics" }
+                    "arguments": { "name": "mock-attach" }
                 })),
             })
             .await
@@ -3556,7 +3594,7 @@ mod tests {
                 method: "tools/call".into(),
                 params: Some(json!({
                     "name": "mcp-remove",
-                    "arguments": { "name": "windows-diagnostics" }
+                    "arguments": { "name": "mock-attach" }
                 })),
             })
             .await
@@ -3616,32 +3654,37 @@ mod tests {
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
         let mut cfg = AppConfig::default();
         cfg.watched_skill_dirs.clear();
+        let (mock_manifest, mock_ucfg) =
+            write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        cfg.custom_plugins.push(mock_manifest);
+        cfg.plugins.insert("mock-time".into(), mock_ucfg);
         let gw = McpGateway::new(db, cfg, vault.clone()).unwrap();
+        gw.refresh_plugin_tools("mock-time").await.unwrap();
 
         // Playground call + logs
         let (play_res, _ms) = gw
-            .test_tool_call("time", "get_current_time", json!({ "timezone": "UTC" }))
+            .test_tool_call("mock-time", "get_current_time", json!({ "timezone": "UTC" }))
             .await;
         assert!(!play_res.is_error);
-        let logs = gw.get_plugin_logs("time").await;
+        let logs = gw.get_plugin_logs("mock-time").await;
         assert!(logs.iter().any(|l| l.contains("playground `get_current_time`")));
-        gw.clear_plugin_logs("time");
-        assert!(gw.get_plugin_logs("time").await.is_empty());
+        gw.clear_plugin_logs("mock-time");
+        assert!(gw.get_plugin_logs("mock-time").await.is_empty());
 
         // Per-tool disable blocks discovery & execution
-        gw.set_tool_enabled("time", "get_current_time", false).unwrap();
-        let search_blocked = gw.search_tools("current time", Some("time"), 10, false).unwrap();
+        gw.set_tool_enabled("mock-time", "get_current_time", false).unwrap();
+        let search_blocked = gw.search_tools("current time", Some("mock-time"), 10, false).unwrap();
         assert!(!search_blocked["tools"]
             .as_array()
             .unwrap()
             .iter()
             .any(|t| t["tool_name"] == "get_current_time"));
         let call_blocked = gw
-            .call_discovered_tool("time__get_current_time", json!({ "timezone": "UTC" }))
+            .call_discovered_tool("mock-time__get_current_time", json!({ "timezone": "UTC" }))
             .await;
         assert!(call_blocked.is_error);
-        gw.set_tool_enabled("time", "get_current_time", true).unwrap();
-        let search_restored = gw.search_tools("current time", Some("time"), 10, false).unwrap();
+        gw.set_tool_enabled("mock-time", "get_current_time", true).unwrap();
+        let search_restored = gw.search_tools("current time", Some("mock-time"), 10, false).unwrap();
         assert!(search_restored["tools"]
             .as_array()
             .unwrap()
@@ -3649,20 +3692,20 @@ mod tests {
             .any(|t| t["tool_name"] == "get_current_time"));
 
         // Read-only Safe Mode blocks write tools cleanly on custom server
-        gw.set_plugin_read_only("time", true).unwrap();
-        assert!(gw.is_tool_blocked("time", "get_current_time").is_none());
-        assert!(gw.is_tool_blocked("time", "delete_timezone").is_some());
-        gw.set_plugin_read_only("time", false).unwrap();
+        gw.set_plugin_read_only("mock-time", true).unwrap();
+        assert!(gw.is_tool_blocked("mock-time", "get_current_time").is_none());
+        assert!(gw.is_tool_blocked("mock-time", "delete_timezone").is_some());
+        gw.set_plugin_read_only("mock-time", false).unwrap();
 
         // Human-in-the-loop approval Allow & Deny
-        gw.set_tool_require_approval("time", "get_current_time", true).unwrap();
+        gw.set_tool_require_approval("mock-time", "get_current_time", true).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel::<PendingToolApproval>();
         gw.set_approval_channel(tx);
 
         let deny_task = tokio::spawn({
             let gw = Arc::clone(&gw);
             async move {
-                gw.call_discovered_tool("time__get_current_time", json!({ "timezone": "UTC" }))
+                gw.call_discovered_tool("mock-time__get_current_time", json!({ "timezone": "UTC" }))
                     .await
             }
         });
@@ -3673,17 +3716,17 @@ mod tests {
         let allow_task = tokio::spawn({
             let gw = Arc::clone(&gw);
             async move {
-                gw.call_discovered_tool("time__get_current_time", json!({ "timezone": "UTC" }))
+                gw.call_discovered_tool("mock-time__get_current_time", json!({ "timezone": "UTC" }))
                     .await
             }
         });
         let req2 = rx.recv().await.unwrap();
         let _ = req2.responder.send(true);
         assert!(!allow_task.await.unwrap().is_error);
-        gw.set_tool_require_approval("time", "get_current_time", false).unwrap();
+        gw.set_tool_require_approval("mock-time", "get_current_time", false).unwrap();
 
         // Restart plugin
-        let count = gw.restart_plugin("time").await.unwrap();
+        let count = gw.restart_plugin("mock-time").await.unwrap();
         assert!(count > 0);
 
         // Multi-account OAuth switching & removal

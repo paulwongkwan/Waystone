@@ -328,7 +328,6 @@ pub fn run_gui(
                         || r.name.to_lowercase().contains(&search)
                         || r.description.to_lowercase().contains(&search);
                     let matches_kind = match kind.as_str() {
-                        "Built-in" => r.runtime_label == "Built-in",
                         "Local (npx/uvx)" => {
                             r.runtime_label == "Stdio (npx/uvx)" || r.runtime_label == "Stdio"
                         }

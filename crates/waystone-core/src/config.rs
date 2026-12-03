@@ -95,18 +95,6 @@ pub fn is_zh_hk(lang: &str) -> bool {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let mut plugins = BTreeMap::new();
-        for id in ["filesystem", "fetch", "time"] {
-            let mut cfg = PluginUserConfig {
-                enabled: true,
-                ..Default::default()
-            };
-            if id == "filesystem" {
-                cfg.allowed_dirs = default_allowed_dirs();
-            }
-            plugins.insert(id.to_string(), cfg);
-        }
-
         Self {
             port: DEFAULT_PORT,
             chrome_path: None,
@@ -119,7 +107,7 @@ impl Default for AppConfig {
             confirm_write_tools: false,
             watched_skill_dirs: default_skill_dirs(),
             linked_skill_urls: Vec::new(),
-            plugins,
+            plugins: BTreeMap::new(),
             custom_plugins: Vec::new(),
             agent_prefs: BTreeMap::new(),
         }
@@ -220,25 +208,6 @@ pub fn default_skill_dirs() -> Vec<String> {
                 .to_string_lossy()
                 .into_owned(),
         );
-    }
-    dirs
-}
-
-pub fn default_allowed_dirs() -> Vec<String> {
-    let mut dirs = Vec::new();
-    if let Some(home) = home_dir() {
-        let docs = home.join("Documents");
-        if docs.exists() {
-            dirs.push(docs.to_string_lossy().into_owned());
-        } else {
-            dirs.push(home.to_string_lossy().into_owned());
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let s = cwd.to_string_lossy().into_owned();
-        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&s)) {
-            dirs.push(s);
-        }
     }
     dirs
 }

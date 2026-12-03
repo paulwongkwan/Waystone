@@ -251,6 +251,32 @@ fn build_cmd_line(resolved: &Path, args: &[String]) -> String {
     parts.join(" ")
 }
 
+#[cfg(windows)]
+fn neutral_npx_cwd() -> Option<PathBuf> {
+    let base = std::env::var_os("PUBLIC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+    let dir = base.join("Waystone").join("npx-cwd");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+#[cfg(not(windows))]
+fn neutral_npx_cwd() -> Option<PathBuf> {
+    let dir = PathBuf::from("/tmp/waystone-npx-cwd");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn is_npx_command(cmd: &str, resolved: &Path) -> bool {
+    let raw_stem = Path::new(cmd.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let res_stem = resolved.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    raw_stem.eq_ignore_ascii_case("npx") || res_stem.eq_ignore_ascii_case("npx")
+}
+
 /// Resolves a command (`npx`, `uvx`, etc.) and spawns it cleanly without an orphan console,
 /// attached to the Waystone process supervisor.
 pub fn spawn_hidden_stdio(
@@ -288,6 +314,12 @@ pub fn spawn_hidden_stdio(
         c.env("PATH", enriched_unix_path());
         c
     };
+
+    if is_npx_command(cmd, &resolved) {
+        if let Some(dir) = neutral_npx_cwd() {
+            command.current_dir(dir);
+        }
+    }
 
     for (k, v) in env {
         command.env(k, v);

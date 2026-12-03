@@ -5,7 +5,7 @@ use rand::{distributions::Alphanumeric, Rng};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -649,7 +649,7 @@ fn read_reg_app_path(root: windows::Win32::System::Registry::HKEY, subkey: &str)
             .unwrap_or(u16_len);
         let path_str = String::from_utf16_lossy(&buf[..end]);
         let trimmed = path_str.trim_matches('"').trim();
-        if Path::new(trimmed).is_file() {
+        if std::path::Path::new(trimmed).is_file() {
             Some(PathBuf::from(trimmed))
         } else {
             None
