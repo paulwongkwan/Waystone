@@ -23,10 +23,12 @@ use waystone_skills::{
     update_single_skill_with_token, ProjectionTarget, SkillFilter, SkillListQuery,
     SkillWatcherHandle, SortBy,
 };
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::GetCurrentProcess;
 
-use crate::tray::{spawn_windows_tray, TrayEvent, TrayMenuState};
+use crate::platform::{
+    copy_to_clipboard, current_working_set_mb, is_window_minimized, open_folder,
+    restore_and_focus_window, set_autostart,
+};
+use crate::tray::{spawn_system_tray, TrayEvent, TrayMenuState};
 use crate::updater::{
     check_for_updates, download_and_verify_installer, launch_installer, UpdateCheckResult,
     UpdateInfo,
@@ -46,6 +48,7 @@ pub fn run_gui(
     let ui = WaystoneWindow::new()?;
     let initial_cfg = gateway.config_snapshot();
     let initial_zh_hk = is_zh_hk(&initial_cfg.language);
+    ui.invoke_apply_platform(cfg!(target_os = "macos"));
     ui.invoke_apply_theme(initial_cfg.dark_mode);
     ui.invoke_apply_language(initial_zh_hk);
     ui.set_app_version(CURRENT_RELEASE_VERSION.into());
@@ -81,10 +84,10 @@ pub fn run_gui(
         });
     }
 
-    // Setup Windows System Tray + instant event-loop wakeup thread
+    // Setup System Tray + instant event-loop wakeup thread
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
     let gw_tray_state = Arc::clone(&gateway);
-    let tray_handle = Arc::new(spawn_windows_tray(tray_tx, move || {
+    let tray_handle = Arc::new(spawn_system_tray(tray_tx, move || {
         let cfg = gw_tray_state.config_snapshot();
         TrayMenuState {
             port: cfg.port,
@@ -129,7 +132,7 @@ pub fn run_gui(
         });
     }
 
-    // Intercept taskbar Minimize button (`IsIconic`) and hide cleanly to system tray
+    // Intercept Minimize button (`IsIconic` on Windows) and hide cleanly to system tray
     let _minimize_to_tray_timer = {
         let gw_min = Arc::clone(&gateway);
         let ui_weak_min = ui.as_weak();
@@ -138,7 +141,7 @@ pub fn run_gui(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(200),
             move || {
-                if gw_min.config_snapshot().minimize_to_tray && is_waystone_window_minimized() {
+                if gw_min.config_snapshot().minimize_to_tray && is_window_minimized() {
                     if let Some(w) = ui_weak_min.upgrade() {
                         let _ = w.hide();
                     }
@@ -170,7 +173,9 @@ pub fn run_gui(
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Not found (will use default browser)".into());
 
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+            let exe = std::env::current_exe().unwrap_or_else(|_| {
+                PathBuf::from(if cfg!(windows) { "waystone.exe" } else { "waystone" })
+            });
             w.set_gateway_url(format!("http://127.0.0.1:{}", cfg.port).into());
             w.set_mcp_stdio_command(format!("{} stdio", exe.display()).into());
             w.set_ram_usage_mb(format!("{ram_mb:.1} MB").into());
@@ -544,7 +549,7 @@ pub fn run_gui(
                             let next = !cfg_now.launch_on_startup;
                             let zh_hk = is_zh_hk(&cfg_now.language);
                             let reg_res = if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
-                                set_windows_autostart(next)
+                                set_autostart(next)
                             } else {
                                 Ok(())
                             };
@@ -556,21 +561,22 @@ pub fn run_gui(
                                     let _ = slint::invoke_from_event_loop(move || {
                                         rd_c();
                                         if let Some(w) = w_copy.upgrade() {
-                                            w.set_banner_is_error(false);
-                                            w.set_status_banner(
-                                                if next {
-                                                    if zh_hk {
-                                                        "已啟用隨 Windows 開機啟動。"
-                                                    } else {
-                                                        "Start with Windows enabled."
-                                                    }
-                                                } else if zh_hk {
-                                                    "已停用隨 Windows 開機啟動。"
-                                                } else {
-                                                    "Start with Windows disabled."
+                                            let msg = if cfg!(target_os = "macos") {
+                                                match (next, zh_hk) {
+                                                    (true, true) => "已啟用登入時自動啟動。",
+                                                    (true, false) => "Start at Login enabled.",
+                                                    (false, true) => "已停用登入時自動啟動。",
+                                                    (false, false) => "Start at Login disabled.",
                                                 }
-                                                .into(),
-                                            );
+                                            } else {
+                                                match (next, zh_hk) {
+                                                    (true, true) => "已啟用隨 Windows 開機啟動。",
+                                                    (true, false) => "Start with Windows enabled.",
+                                                    (false, true) => "已停用隨 Windows 開機啟動。",
+                                                    (false, false) => "Start with Windows disabled.",
+                                                }
+                                            };
+                                            set_banner(&w, false, msg);
                                         }
                                     });
                                 }
@@ -579,15 +585,12 @@ pub fn run_gui(
                                     let msg = err.to_string();
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if let Some(w) = w_copy.upgrade() {
-                                            w.set_banner_is_error(true);
-                                            w.set_status_banner(
-                                                if zh_hk {
-                                                    format!("無法更新 Windows 開機啟動設定：{msg}")
-                                                } else {
-                                                    format!("Failed to update Windows startup setting: {msg}")
-                                                }
-                                                .into(),
-                                            );
+                                            let text = if zh_hk {
+                                                format!("無法更新開機啟動設定：{msg}")
+                                            } else {
+                                                format!("Failed to update startup setting: {msg}")
+                                            };
+                                            set_banner(&w, true, text);
                                         }
                                     });
                                 }
@@ -603,21 +606,22 @@ pub fn run_gui(
                             let _ = slint::invoke_from_event_loop(move || {
                                 rd_c();
                                 if let Some(w) = w_copy.upgrade() {
-                                    w.set_banner_is_error(false);
-                                    w.set_status_banner(
-                                        if next {
-                                            if zh_hk {
-                                                "已啟用最小化至系統匣。"
-                                            } else {
-                                                "Minimize to System Tray enabled."
-                                            }
-                                        } else if zh_hk {
-                                            "已停用最小化至系統匣。"
-                                        } else {
-                                            "Minimize to System Tray disabled."
+                                    let msg = if cfg!(target_os = "macos") {
+                                        match (next, zh_hk) {
+                                            (true, true) => "已啟用最小化至選單列。",
+                                            (true, false) => "Minimize to Menu Bar enabled.",
+                                            (false, true) => "已停用最小化至選單列。",
+                                            (false, false) => "Minimize to Menu Bar disabled.",
                                         }
-                                        .into(),
-                                    );
+                                    } else {
+                                        match (next, zh_hk) {
+                                            (true, true) => "已啟用最小化至系統匣。",
+                                            (true, false) => "Minimize to System Tray enabled.",
+                                            (false, true) => "已停用最小化至系統匣。",
+                                            (false, false) => "Minimize to System Tray disabled.",
+                                        }
+                                    };
+                                    set_banner(&w, false, msg);
                                 }
                             });
                         }
@@ -811,10 +815,9 @@ pub fn run_gui(
         let ui_weak = ui.as_weak();
         ui.on_copy_text(move |txt| {
             let s = txt.to_string();
-            let _ = copy_to_windows_clipboard(&s);
+            let _ = copy_to_clipboard(&s);
             if let Some(w) = ui_weak.upgrade() {
-                w.set_banner_is_error(false);
-                w.set_status_banner(format!("Copied to clipboard: {s}").into());
+                set_banner(&w, false, format!("Copied to clipboard: {s}"));
             }
         });
     }
@@ -870,10 +873,9 @@ pub fn run_gui(
         let ui_weak = ui.as_weak();
         ui.on_open_data_folder(move || {
             let dir = waystone_data_dir();
-            if let Err(err) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+            if let Err(err) = open_folder(&dir) {
                 if let Some(w) = ui_weak.upgrade() {
-                    w.set_banner_is_error(true);
-                    w.set_status_banner(format!("Failed opening folder: {err}").into());
+                    set_banner(&w, true, format!("Failed opening folder: {err}"));
                 }
             }
         });
@@ -888,7 +890,9 @@ pub fn run_gui(
             let Some(kind) = parse_agent_kind(&agent_id) else { return };
             let cfg = gw.config_snapshot();
             let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+            let exe = std::env::current_exe().unwrap_or_else(|_| {
+                PathBuf::from(if cfg!(windows) { "waystone.exe" } else { "waystone" })
+            });
             let res = if connect {
                 let enabled = gw.enabled_manifests();
                 connect_agent(
@@ -948,7 +952,9 @@ pub fn run_gui(
                 let agents = detect_all_agents(&cfg);
                 if agents.iter().any(|a| a.kind == kind && a.connected) {
                     let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
-                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+                    let exe = std::env::current_exe().unwrap_or_else(|_| {
+                PathBuf::from(if cfg!(windows) { "waystone.exe" } else { "waystone" })
+            });
                     let enabled = gw.enabled_manifests();
                     if let Err(e) = connect_agent(
                         kind,
@@ -993,7 +999,9 @@ pub fn run_gui(
                 let agents = detect_all_agents(&cfg);
                 if agents.iter().any(|a| a.kind == kind && a.connected) {
                     let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
-                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+                    let exe = std::env::current_exe().unwrap_or_else(|_| {
+                PathBuf::from(if cfg!(windows) { "waystone.exe" } else { "waystone" })
+            });
                     let enabled = gw.enabled_manifests();
                     let _ = connect_agent(kind, &exe, cfg.port, pref.transport, install, &enabled);
                 }
@@ -2999,7 +3007,7 @@ pub fn run_gui(
                 let mut data_dir_changed = false;
 
                 if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
-                    if let Err(err) = set_windows_autostart(launch_startup) {
+                    if let Err(err) = set_autostart(launch_startup) {
                         autostart_err = Some(err.to_string());
                     }
                     let prev_custom = custom_data_dir_override().unwrap_or_default();
@@ -3024,28 +3032,29 @@ pub fn run_gui(
                 });
                 if let Some(w) = ui_weak.upgrade() {
                     if let Some(err) = data_dir_err {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(
-                            format!("Settings saved, but custom data folder update failed: {err}")
-                                .into(),
+                        set_banner(
+                            &w,
+                            true,
+                            format!("Settings saved, but custom data folder update failed: {err}"),
                         );
                     } else if let Some(err) = autostart_err {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(
-                            format!("Settings saved, but Windows startup registry update failed: {err}")
-                                .into(),
-                        );
+                        let scope = if cfg!(target_os = "macos") {
+                            "LaunchAgent update failed"
+                        } else {
+                            "Windows startup registry update failed"
+                        };
+                        set_banner(&w, true, format!("Settings saved, but {scope}: {err}"));
                     } else if data_dir_changed {
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(
-                            "Settings saved. Restart Waystone to switch to the updated data folder."
-                                .into(),
+                        set_banner(
+                            &w,
+                            false,
+                            "Settings saved. Restart Waystone to switch to the updated data folder.",
                         );
                     } else {
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(
-                            "Settings saved (restart Waystone if you changed the HTTP port)."
-                                .into(),
+                        set_banner(
+                            &w,
+                            false,
+                            "Settings saved (restart Waystone if you changed the HTTP port).",
                         );
                     }
                 }
@@ -3125,88 +3134,9 @@ pub fn run_gui(
     Ok(())
 }
 
-fn restore_and_focus_window(ui_weak: &slint::Weak<WaystoneWindow>) {
-    if let Some(w) = ui_weak.upgrade() {
-        let _ = w.show();
-        focus_waystone_win32_window();
-    }
-}
-
-fn is_waystone_window_minimized() -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::System::Threading::GetCurrentProcessId;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    };
-
-    struct Probe {
-        pid: u32,
-        minimized: AtomicBool,
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let probe = &*(lparam.0 as *const Probe);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == probe.pid && IsWindowVisible(hwnd).as_bool() {
-            let mut buf = [0u16; 64];
-            let len = GetClassNameW(hwnd, &mut buf);
-            if len > 0 {
-                let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                if cls == "Window Class" {
-                    if IsIconic(hwnd).as_bool() {
-                        probe.minimized.store(true, Ordering::Relaxed);
-                    }
-                    return BOOL(0);
-                }
-            }
-        }
-        BOOL(1)
-    }
-
-    unsafe {
-        let probe = Probe {
-            pid: GetCurrentProcessId(),
-            minimized: AtomicBool::new(false),
-        };
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&probe as *const Probe as isize));
-        probe.minimized.load(Ordering::Relaxed)
-    }
-}
-
-fn focus_waystone_win32_window() {
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::System::Threading::GetCurrentProcessId;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
-        SW_RESTORE, SW_SHOW,
-    };
-
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let target_pid = lparam.0 as u32;
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == target_pid {
-            let mut buf = [0u16; 64];
-            let len = GetClassNameW(hwnd, &mut buf);
-            if len > 0 {
-                let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                if cls == "Window Class" {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    return BOOL(0);
-                }
-            }
-        }
-        BOOL(1)
-    }
-
-    unsafe {
-        let pid = GetCurrentProcessId();
-        let _ = EnumWindows(Some(enum_proc), LPARAM(pid as isize));
-    }
+fn set_banner(w: &WaystoneWindow, is_err: bool, msg: impl Into<String>) {
+    w.set_banner_is_error(is_err);
+    w.set_status_banner(msg.into().into());
 }
 
 fn parse_agent_kind(id: &str) -> Option<AgentKind> {
@@ -3222,116 +3152,6 @@ fn parse_agent_kind(id: &str) -> Option<AgentKind> {
         "cline" => Some(AgentKind::Cline),
         "zed" => Some(AgentKind::Zed),
         _ => None,
-    }
-}
-
-fn current_working_set_mb() -> f64 {
-    unsafe {
-        let mut pmc = PROCESS_MEMORY_COUNTERS {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ..Default::default()
-        };
-        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
-            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
-        } else {
-            0.0
-        }
-    }
-}
-
-fn copy_to_windows_clipboard(text: &str) -> anyhow::Result<()> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    const CF_UNICODETEXT_ID: u32 = 13;
-
-    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let bytes = wide.len() * 2;
-    unsafe {
-        OpenClipboard(None).map_err(|e| anyhow::anyhow!("OpenClipboard failed: {e}"))?;
-        let _ = EmptyClipboard();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
-        let ptr = GlobalLock(hmem) as *mut u16;
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-            let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0));
-        }
-        let _ = CloseClipboard();
-    }
-    Ok(())
-}
-
-fn set_windows_autostart(enabled: bool) -> anyhow::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
-    };
-
-    let subkey: Vec<u16> = std::ffi::OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let value_name: Vec<u16> = std::ffi::OsStr::new("Waystone")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
-    unsafe {
-        let mut hkey = HKEY::default();
-        let status = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
-        if status != ERROR_SUCCESS {
-            anyhow::bail!("RegOpenKeyExW failed with status {}", status.0);
-        }
-
-        let op_res = if enabled {
-            let exe = std::env::current_exe()?;
-            let cmd = format!("\"{}\" --minimized", exe.display());
-            let data: Vec<u16> = std::ffi::OsStr::new(&cmd)
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
-            let set_status = RegSetValueExW(
-                hkey,
-                PCWSTR(value_name.as_ptr()),
-                0,
-                REG_SZ,
-                Some(bytes),
-            );
-            if set_status == ERROR_SUCCESS {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(
-                    "RegSetValueExW failed with status {}",
-                    set_status.0
-                ))
-            }
-        } else {
-            let del_status = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
-            if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(
-                    "RegDeleteValueW failed with status {}",
-                    del_status.0
-                ))
-            }
-        };
-
-        let _ = RegCloseKey(hkey);
-        op_res
     }
 }
 

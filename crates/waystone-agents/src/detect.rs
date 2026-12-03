@@ -11,19 +11,46 @@ pub struct WindowsEnvDirs {
 
 impl WindowsEnvDirs {
     pub fn from_system() -> Self {
-        let user_profile = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let app_data = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
-        Self {
-            user_profile,
-            app_data,
-            local_app_data,
+        #[cfg(windows)]
+        {
+            let user_profile = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let app_data = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+            let local_app_data = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+            Self {
+                user_profile,
+                app_data,
+                local_app_data,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let user_profile = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let app_data = user_profile.join("Library").join("Application Support");
+            let local_app_data = user_profile.join("Library").join("Caches");
+            Self {
+                user_profile,
+                app_data,
+                local_app_data,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let user_profile = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let app_data = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| user_profile.join(".config"));
+            let local_app_data = std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| user_profile.join(".cache"));
+            Self {
+                user_profile,
+                app_data,
+                local_app_data,
+            }
         }
     }
 }
@@ -154,7 +181,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             router_plugin_dir: None,
         },
         AgentKind::Zed => AgentSpec {
-            config_path: env.app_data.join("Zed").join("settings.json"),
+            config_path: if cfg!(windows) {
+                env.app_data.join("Zed").join("settings.json")
+            } else {
+                env.user_profile
+                    .join(".config")
+                    .join("zed")
+                    .join("settings.json")
+            },
             root_key: "context_servers",
             is_toml: false,
             router_skill_dir: None,
@@ -204,10 +238,11 @@ fn detect_one(
 
     let (installed, reason) = match kind {
         AgentKind::ClaudeCode => {
+            let cli_name = if cfg!(windows) { "claude.exe" } else { "claude" };
             if check_path && which::which("claude").is_ok() {
-                (true, "Found claude.exe in PATH".into())
-            } else if env.user_profile.join(".local").join("bin").join("claude.exe").is_file() {
-                (true, "Found ~/.local/bin/claude.exe".into())
+                (true, format!("Found {cli_name} in PATH"))
+            } else if env.user_profile.join(".local").join("bin").join(cli_name).is_file() {
+                (true, format!("Found ~/.local/bin/{cli_name}"))
             } else if config_exists || env.user_profile.join(".claude").is_dir() {
                 (true, "Found ~/.claude config".into())
             } else {
@@ -218,6 +253,7 @@ fn detect_one(
             if config_exists
                 || env.app_data.join("Claude").is_dir()
                 || env.local_app_data.join("AnthropicClaude").is_dir()
+                || Path::new("/Applications/Claude.app").is_dir()
             {
                 (true, "Found Claude Desktop install/config".into())
             } else {
@@ -227,6 +263,7 @@ fn detect_one(
         AgentKind::VsCode => {
             if (check_path && which::which("code").is_ok())
                 || env.app_data.join("Code").join("User").join("settings.json").is_file()
+                || Path::new("/Applications/Visual Studio Code.app").is_dir()
             {
                 (true, "Found VS Code installation".into())
             } else {
@@ -236,6 +273,7 @@ fn detect_one(
         AgentKind::Cursor => {
             if (check_path && which::which("cursor").is_ok())
                 || env.local_app_data.join("Programs").join("cursor").is_dir()
+                || Path::new("/Applications/Cursor.app").is_dir()
                 || env.user_profile.join(".cursor").is_dir()
             {
                 (true, "Found Cursor installation".into())
@@ -246,6 +284,7 @@ fn detect_one(
         AgentKind::Windsurf => {
             if env.user_profile.join(".codeium").join("windsurf").is_dir()
                 || env.app_data.join("Windsurf").is_dir()
+                || Path::new("/Applications/Windsurf.app").is_dir()
             {
                 (true, "Found Windsurf installation".into())
             } else {
@@ -264,6 +303,7 @@ fn detect_one(
         AgentKind::Antigravity => {
             if config_exists
                 || (check_path && which::which("antigravity").is_ok())
+                || Path::new("/Applications/Antigravity.app").is_dir()
                 || env.user_profile.join(".gemini").join("config").is_dir()
                 || env.user_profile.join(".gemini").join("antigravity").is_dir()
                 || env.user_profile.join(".agents").is_dir()
@@ -296,7 +336,11 @@ fn detect_one(
             }
         }
         AgentKind::Zed => {
-            if config_exists || env.app_data.join("Zed").is_dir() {
+            if config_exists
+                || env.app_data.join("Zed").is_dir()
+                || env.user_profile.join(".config").join("zed").is_dir()
+                || Path::new("/Applications/Zed.app").is_dir()
+            {
                 (true, "Found Zed config directory".into())
             } else {
                 (false, "Not detected".into())
@@ -315,7 +359,12 @@ fn detect_one(
             .unwrap_or(AgentTransport::Http)
     });
     let endpoint_url = format!("http://127.0.0.1:{}/mcp", config.port);
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("waystone.exe"));
+    let fallback_bin = if cfg!(windows) {
+        "waystone.exe"
+    } else {
+        "waystone"
+    };
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(fallback_bin));
     let stdio_command = format!("{} stdio", exe.display());
     let router_skill_installed = spec
         .router_skill_dir

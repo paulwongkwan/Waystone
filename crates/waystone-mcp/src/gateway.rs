@@ -224,11 +224,7 @@ impl McpGateway {
     pub fn set_tool_enabled(&self, plugin_id: &str, tool_name: &str, enabled: bool) -> Result<()> {
         self.update_config(|cfg| {
             let ucfg = cfg.plugins.entry(plugin_id.to_string()).or_default();
-            if enabled {
-                ucfg.disabled_tools.retain(|t| t != tool_name);
-            } else if !ucfg.disabled_tools.iter().any(|t| t == tool_name) {
-                ucfg.disabled_tools.push(tool_name.to_string());
-            }
+            toggle_vec_item(&mut ucfg.disabled_tools, tool_name, !enabled);
         })?;
         self.append_plugin_log(
             plugin_id,
@@ -249,13 +245,7 @@ impl McpGateway {
     ) -> Result<()> {
         self.update_config(|cfg| {
             let ucfg = cfg.plugins.entry(plugin_id.to_string()).or_default();
-            if require {
-                if !ucfg.require_approval_tools.iter().any(|t| t == tool_name) {
-                    ucfg.require_approval_tools.push(tool_name.to_string());
-                }
-            } else {
-                ucfg.require_approval_tools.retain(|t| t != tool_name);
-            }
+            toggle_vec_item(&mut ucfg.require_approval_tools, tool_name, require);
         })?;
         self.append_plugin_log(
             plugin_id,
@@ -2986,6 +2976,16 @@ fn parse_single_json_server(
         },
         secrets,
     ))
+}
+
+fn toggle_vec_item(list: &mut Vec<String>, item: &str, present: bool) {
+    if present {
+        if !list.iter().any(|s| s == item) {
+            list.push(item.to_string());
+        }
+    } else {
+        list.retain(|s| s != item);
+    }
 }
 
 #[cfg(test)]

@@ -18,10 +18,15 @@ url.workspace = true
 uuid.workspace = true
 rand.workspace = true
 which.workspace = true
-windows.workspace = true
 tracing.workspace = true
 waystone-core = { path = "../waystone-core" }
 waystone-skills = { path = "../waystone-skills" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

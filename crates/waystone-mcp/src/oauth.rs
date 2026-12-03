@@ -10,11 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 use waystone_core::{OAuthTokenBundle, SecretVault};
-use windows::core::PCWSTR;
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ,
-};
 
 #[derive(Debug, Clone)]
 pub struct PendingOAuth {
@@ -557,7 +552,7 @@ fn generate_random_token(len: usize) -> String {
         .collect()
 }
 
-/// Detects `chrome.exe` on Windows using override -> Registry App Paths -> standard folders.
+/// Detects Google Chrome on Windows or macOS.
 pub fn detect_chrome_path(override_path: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(p);
@@ -566,32 +561,66 @@ pub fn detect_chrome_path(override_path: Option<&str>) -> Option<PathBuf> {
         }
     }
 
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        if let Some(p) = read_reg_app_path(
-            root,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
-        ) {
-            if p.is_file() {
-                return Some(p);
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(p) = read_reg_app_path(
+                root,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+            ) {
+                if p.is_file() {
+                    return Some(p);
+                }
             }
         }
+
+        let env_candidates = [
+            std::env::var_os("ProgramFiles")
+                .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
+            std::env::var_os("ProgramFiles(x86)")
+                .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
+            std::env::var_os("LOCALAPPDATA")
+                .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
+        ];
+        env_candidates
+            .into_iter()
+            .flatten()
+            .find(|cand| cand.is_file())
     }
 
-    let env_candidates = [
-        std::env::var_os("ProgramFiles")
-            .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
-        std::env::var_os("ProgramFiles(x86)")
-            .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
-        std::env::var_os("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join(r"Google\Chrome\Application\chrome.exe")),
-    ];
-    env_candidates
-        .into_iter()
-        .flatten()
-        .find(|cand| cand.is_file())
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates = vec![PathBuf::from(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        )];
+        if let Some(home) = waystone_core::home_dir() {
+            candidates.push(
+                home.join("Applications")
+                    .join("Google Chrome.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("Google Chrome"),
+            );
+        }
+        candidates.into_iter().find(|cand| cand.is_file())
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        ["google-chrome", "chromium"]
+            .into_iter()
+            .find_map(|c| which::which(c).ok())
+    }
 }
 
-fn read_reg_app_path(root: HKEY, subkey: &str) -> Option<PathBuf> {
+#[cfg(windows)]
+fn read_reg_app_path(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> Option<PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ,
+    };
+
     let wide: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let mut hkey = HKEY::default();
@@ -654,20 +683,66 @@ pub fn parse_google_oauth_client_json(raw: &str) -> Result<(String, String)> {
     Ok((cid, csec))
 }
 
-/// Opens `url` in Google Chrome directly on Windows (falling back to default browser if missing).
+/// Opens `url` in Google Chrome (falling back to the OS default browser if missing).
 pub fn launch_in_chrome(url: &str, chrome_override: Option<&str>) -> Result<()> {
-    if let Some(chrome) = detect_chrome_path(chrome_override) {
-        std::process::Command::new(chrome)
+    #[cfg(windows)]
+    {
+        if let Some(chrome) = detect_chrome_path(chrome_override) {
+            std::process::Command::new(chrome)
+                .arg(url)
+                .spawn()
+                .context("Failed to launch Google Chrome")?;
+        } else {
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "start", "", url])
+                .spawn()
+                .context("Failed to open browser URL")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(custom) = chrome_override.map(str::trim).filter(|s| !s.is_empty()) {
+            let pb = PathBuf::from(custom);
+            if pb.is_file() {
+                std::process::Command::new(pb)
+                    .arg(url)
+                    .spawn()
+                    .context("Failed to launch custom Chrome executable")?;
+                return Ok(());
+            }
+        }
+        if detect_chrome_path(None).is_some()
+            && std::process::Command::new("open")
+                .args(["-a", "Google Chrome", url])
+                .spawn()
+                .is_ok()
+        {
+            return Ok(());
+        }
+        std::process::Command::new("open")
             .arg(url)
             .spawn()
-            .context("Failed to launch Google Chrome")?;
-    } else {
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", url])
-            .spawn()
             .context("Failed to open browser URL")?;
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(chrome) = detect_chrome_path(chrome_override) {
+            std::process::Command::new(chrome)
+                .arg(url)
+                .spawn()
+                .context("Failed to launch Google Chrome")?;
+        } else {
+            std::process::Command::new("xdg-open")
+                .arg(url)
+                .spawn()
+                .context("Failed to open browser URL")?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

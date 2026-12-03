@@ -3,26 +3,29 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 
+#[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Windows Job Object ensuring all spawned stdio MCP servers terminate cleanly
-/// if Waystone exits or crashes (no orphaned `node.exe` / `uvx.exe` processes).
+/// Process supervisor ensuring all spawned stdio MCP servers terminate cleanly
+/// when Waystone exits (Win32 Job Object on Windows; process-group cleanup on macOS/Unix).
+#[cfg(windows)]
 pub struct WindowsJobObject {
-    handle: HANDLE,
+    handle: windows::Win32::Foundation::HANDLE,
 }
 
+#[cfg(windows)]
 unsafe impl Send for WindowsJobObject {}
+#[cfg(windows)]
 unsafe impl Sync for WindowsJobObject {}
 
+#[cfg(windows)]
 impl WindowsJobObject {
     pub fn new() -> Result<Self> {
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
         unsafe {
             let handle = CreateJobObjectW(None, None).context("CreateJobObjectW failed")?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -41,6 +44,8 @@ impl WindowsJobObject {
     }
 
     pub fn assign(&self, child: &Child) -> Result<()> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
         if let Some(raw) = child.raw_handle() {
             unsafe {
                 AssignProcessToJobObject(self.handle, HANDLE(raw as *mut _))
@@ -51,22 +56,90 @@ impl WindowsJobObject {
     }
 }
 
+#[cfg(windows)]
 impl Drop for WindowsJobObject {
     fn drop(&mut self) {
         unsafe {
-            let _ = CloseHandle(self.handle);
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
         }
     }
 }
 
-fn windows_fallback_bin_dirs() -> Vec<PathBuf> {
+#[cfg(unix)]
+pub struct WindowsJobObject {
+    pgids: std::sync::Mutex<Vec<i32>>,
+}
+
+#[cfg(unix)]
+impl WindowsJobObject {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            pgids: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn assign(&self, child: &Child) -> Result<()> {
+        if let Some(pid) = child.id() {
+            if let Ok(mut guard) = self.pgids.lock() {
+                guard.push(pid as i32);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        if let Ok(pgids) = self.pgids.lock() {
+            for &pgid in pgids.iter() {
+                if pgid > 0 {
+                    unsafe {
+                        let _ = libc::killpg(pgid, libc::SIGTERM);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn fallback_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+    if let Some(home) = waystone_core::home_dir() {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
     }
     if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
         dirs.push(appdata.join("npm"));
+    }
+    dirs
+}
+
+#[cfg(not(windows))]
+fn fallback_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = waystone_core::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".volta").join("bin"));
+        dirs.push(home.join(".asdf").join("shims"));
+        dirs.push(home.join(".local").join("share").join("mise").join("shims"));
+
+        let nvm_versions = home.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+            let mut versions: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path().join("bin")))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            versions.reverse();
+            dirs.extend(versions);
+        }
     }
     dirs
 }
@@ -85,8 +158,9 @@ fn resolve_command_in_path(
         return Some(direct.to_path_buf());
     }
 
+    let sep = if cfg!(windows) { ';' } else { ':' };
     let mut search_dirs: Vec<PathBuf> = path_var
-        .split(';')
+        .split(sep)
         .map(|entry| entry.trim().replace('"', ""))
         .filter(|entry| !entry.is_empty())
         .map(PathBuf::from)
@@ -97,13 +171,16 @@ fn resolve_command_in_path(
         }
     }
 
-    let has_ext = Path::new(trimmed).extension().is_some();
-    if !has_ext {
-        for dir in &search_dirs {
-            for ext in ["exe", "cmd", "bat", "com"] {
-                let candidate = dir.join(format!("{trimmed}.{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
+    #[cfg(windows)]
+    {
+        let has_ext = Path::new(trimmed).extension().is_some();
+        if !has_ext {
+            for dir in &search_dirs {
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let candidate = dir.join(format!("{trimmed}.{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -119,17 +196,37 @@ fn resolve_command_in_path(
     None
 }
 
-/// Resolves a CLI executable on Windows cleanly, tolerating malformed `PATH` quotes
-/// and prioritizing `.exe`/`.cmd`/`.bat`/`.com` over extensionless Unix wrapper scripts.
+/// Resolves a CLI executable cleanly across platforms (handling Windows `.cmd`/`.exe`
+/// shims and macOS GUI Homebrew/nvm/uv paths).
 pub fn resolve_command(cmd: &str) -> PathBuf {
     let path_var = std::env::var("PATH").unwrap_or_default();
-    let extras = windows_fallback_bin_dirs();
+    let extras = fallback_bin_dirs();
     if let Some(found) = resolve_command_in_path(cmd, &path_var, &extras) {
         return found;
     }
     which::which(cmd).unwrap_or_else(|_| PathBuf::from(cmd))
 }
 
+#[cfg(unix)]
+fn enriched_unix_path() -> String {
+    let existing = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = existing
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    for d in fallback_bin_dirs() {
+        if d.is_dir() {
+            let s = d.to_string_lossy().into_owned();
+            if !parts.iter().any(|p| p == &s) {
+                parts.push(s);
+            }
+        }
+    }
+    parts.join(":")
+}
+
+#[cfg(windows)]
 fn quote_cmd_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
@@ -144,6 +241,7 @@ fn quote_cmd_arg(arg: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+#[cfg(windows)]
 fn build_cmd_line(resolved: &Path, args: &[String]) -> String {
     let mut parts = Vec::with_capacity(1 + args.len());
     parts.push(quote_cmd_arg(&resolved.to_string_lossy()));
@@ -153,8 +251,8 @@ fn build_cmd_line(resolved: &Path, args: &[String]) -> String {
     parts.join(" ")
 }
 
-/// Resolves a command on Windows (`npx` -> `npx.cmd`, `uvx` -> `uvx.exe`) and spawns it
-/// with `CREATE_NO_WINDOW` attached to the Waystone Job Object.
+/// Resolves a command (`npx`, `uvx`, etc.) and spawns it cleanly without an orphan console,
+/// attached to the Waystone process supervisor.
 pub fn spawn_hidden_stdio(
     cmd: &str,
     args: &[String],
@@ -162,21 +260,32 @@ pub fn spawn_hidden_stdio(
     job: Option<&WindowsJobObject>,
 ) -> Result<Child> {
     let resolved = resolve_command(cmd);
-    let ext = resolved
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
 
-    let mut command = if ext == "cmd" || ext == "bat" {
-        let mut c = Command::new("cmd.exe");
-        let cmdline = build_cmd_line(&resolved, args);
-        c.raw_arg("/D /S /C");
-        c.raw_arg(format!("\"{cmdline}\""));
-        c
-    } else {
+    #[cfg(windows)]
+    let mut command = {
+        let ext = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "cmd" || ext == "bat" {
+            let mut c = Command::new("cmd.exe");
+            let cmdline = build_cmd_line(&resolved, args);
+            c.raw_arg("/D /S /C");
+            c.raw_arg(format!("\"{cmdline}\""));
+            c
+        } else {
+            let mut c = Command::new(&resolved);
+            c.args(args);
+            c
+        }
+    };
+
+    #[cfg(not(windows))]
+    let mut command = {
         let mut c = Command::new(&resolved);
         c.args(args);
+        c.env("PATH", enriched_unix_path());
         c
     };
 
@@ -187,8 +296,18 @@ pub fn spawn_hidden_stdio(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    #[cfg(unix)]
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
 
     let child = command
         .spawn()
@@ -201,7 +320,7 @@ pub fn spawn_hidden_stdio(
     Ok(child)
 }
 
-/// Checks whether a runtime command (`npx`, `uvx`, etc.) exists on the local Windows machine.
+/// Checks whether a runtime command (`npx`, `uvx`, etc.) exists on the local machine.
 pub fn runtime_available(cmd: &str) -> bool {
     resolve_command(cmd).is_file()
 }
@@ -210,6 +329,7 @@ pub fn runtime_available(cmd: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn resolve_command_handles_broken_path_quotes_and_prefers_cmd_over_extensionless() {
         let dir = tempfile::tempdir().unwrap();
@@ -237,5 +357,17 @@ mod tests {
 
         let quoted = build_cmd_line(&npx, &["-y".into(), "@playwright/mcp@latest".into()]);
         assert!(quoted.starts_with('"') && quoted.contains("npx.cmd\" -y @playwright/mcp@latest"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_command_finds_executables_in_extra_unix_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("homebrew-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("npx"), "#!/bin/sh\n").unwrap();
+
+        let found = resolve_command_in_path("npx", "/usr/bin:/bin", &[bin_dir.clone()]).unwrap();
+        assert_eq!(found, bin_dir.join("npx"));
     }
 }

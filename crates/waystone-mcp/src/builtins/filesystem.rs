@@ -69,11 +69,14 @@ fn resolve_allowed_roots(cfg: &PluginUserConfig) -> Vec<PathBuf> {
 }
 
 fn is_sensitive_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_lowercase();
-    lower.contains("\\.ssh")
-        || lower.contains("\\.aws")
-        || lower.contains("\\.kube")
-        || lower.contains("\\windows\\system32")
+    let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    lower.contains("/.ssh")
+        || lower.contains("/.aws")
+        || lower.contains("/.kube")
+        || lower.contains("/windows/system32")
+        || lower.contains("/library/keychains")
+        || lower.contains("/private/etc/sudoers")
+        || lower.contains("/etc/shadow")
 }
 
 fn validate_path(raw: &str, cfg: &PluginUserConfig) -> Result<PathBuf> {

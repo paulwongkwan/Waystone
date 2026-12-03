@@ -11,6 +11,7 @@ import {
 
 global Tr {
     in-out property <bool> zh-hk: false;
+    in-out property <bool> is-macos: false;
 }
 
 export struct AgentRow {
@@ -1040,6 +1041,212 @@ component PluginToolsDrawer inherits Rectangle {
     }
 }
 
+component PluginServerCard inherits Rectangle {
+    in property <PluginRow> p;
+    in property <bool> is-my-catalog: false;
+    in property <color> card-bg;
+    in property <color> card-alt-bg;
+    in property <color> card-border;
+    in property <color> text-primary;
+    in property <color> text-muted;
+    in property <color> text-dim;
+    in property <color> accent-emerald;
+    in property <color> ok-bg;
+    in property <color> ok-fg;
+    in property <color> info-bg;
+    in property <color> info-fg;
+    in property <color> warn-bg;
+    in property <color> warn-fg;
+    in property <color> err-bg;
+    in property <color> err-fg;
+    in property <color> neutral-bg;
+    in property <color> neutral-fg;
+
+    callback toggle-plugin-enabled(string, bool);
+    callback start-plugin-oauth(string);
+    callback sign-out-plugin-oauth(string);
+    callback open-plugin-config(string);
+    callback refresh-plugin-tools(string);
+    callback inspect-plugin-tools(string);
+    callback open-skill-link(string);
+    callback delete-custom-plugin(string);
+    callback toggle-plugin-keep-warm(string, bool);
+
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: (is-my-catalog || p.enabled) ? accent-emerald : card-border;
+    background: card-bg;
+
+    VerticalLayout {
+        padding: 13px;
+        spacing: 9px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            PluginIcon {
+                plugin-id: p.id;
+                active: is-my-catalog ? true : p.enabled;
+                y: (parent.height - self.height) / 2;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 3px;
+                HorizontalLayout {
+                    spacing: 7px;
+                    alignment: start;
+                    Text {
+                        text: p.name;
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if p.custom : Badge {
+                        text: Tr.zh-hk ? "自訂" : "Custom";
+                        bg: warn-bg;
+                        fg: warn-fg;
+                    }
+                    if !is-my-catalog && (!p.custom || p.category != "Custom") : Badge {
+                        text: p.category;
+                        bg: neutral-bg;
+                        fg: neutral-fg;
+                    }
+                    Badge {
+                        text: Tr.zh-hk ? (p.runtime-label == "Built-in" ? "內置" : (p.runtime-label == "Remote" ? "遠端" : p.runtime-label)) : p.runtime-label;
+                        bg: info-bg;
+                        fg: info-fg;
+                    }
+                    if is-my-catalog || p.indexed-tools > 0 : Badge {
+                        text: p.indexed-tools + (Tr.zh-hk ? " 個工具" : " tools");
+                        bg: is-my-catalog ? neutral-bg : ok-bg;
+                        fg: is-my-catalog ? neutral-fg : ok-fg;
+                    }
+                    if !is-my-catalog && !p.runtime-found : Badge {
+                        text: Tr.zh-hk ? "缺少執行環境" : "Runtime missing";
+                        bg: err-bg;
+                        fg: err-fg;
+                    }
+                    if is-my-catalog && p.running && p.runtime-label != "Built-in" && p.runtime-label != "Remote" : Badge {
+                        text: Tr.zh-hk ? "常駐中" : "Warm";
+                        bg: ok-bg;
+                        fg: ok-fg;
+                    }
+                    if p.secret-required && !p.secret-configured : Badge {
+                        text: Tr.zh-hk ? "需要權杖" : "Token Required";
+                        bg: warn-bg;
+                        fg: warn-fg;
+                    }
+                    if p.secret-required && p.secret-configured : Badge {
+                        text: Tr.zh-hk ? "已儲存權杖" : "Token Saved";
+                        bg: ok-bg;
+                        fg: ok-fg;
+                    }
+                    if !p.secret-required && !p.requires-oauth && p.has-secret-key && p.secret-configured : Badge {
+                        text: Tr.zh-hk ? "已儲存金鑰" : "Key Saved";
+                        bg: ok-bg;
+                        fg: ok-fg;
+                    }
+                    if p.read-only : Badge {
+                        text: Tr.zh-hk ? "唯讀模式" : "Safe Mode";
+                        bg: warn-bg;
+                        fg: warn-fg;
+                    }
+                    if p.disabled-tools-count > 0 : Badge {
+                        text: (Tr.zh-hk ? "停用 " : "Paused ") + p.disabled-tools-count;
+                        bg: warn-bg;
+                        fg: warn-fg;
+                    }
+                    if p.requires-oauth && p.oauth-signed-in && p.active-oauth-account != "" : Badge {
+                        text: "@" + p.active-oauth-account;
+                        bg: ok-bg;
+                        fg: ok-fg;
+                    }
+                }
+                Text {
+                    text: p.description;
+                    wrap: word-wrap;
+                    color: text-muted;
+                    font-size: 12px;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    checked: p.enabled;
+                    text: p.enabled ? (Tr.zh-hk ? "已啟用" : "Enabled") : (Tr.zh-hk ? "啟用" : "Enable");
+                    toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
+                }
+            }
+        }
+
+        if p.last-error != "" : Text {
+            text: (Tr.zh-hk ? "錯誤：" : "Error: ") + p.last-error;
+            color: err-fg;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            if p.requires-oauth && !p.oauth-signed-in : Button {
+                text: Tr.zh-hk ? "使用 Chrome 登入" : "Sign in with Chrome";
+                primary: true;
+                clicked => { root.start-plugin-oauth(p.id); }
+            }
+            if p.requires-oauth && p.oauth-signed-in : Badge {
+                text: Tr.zh-hk ? "已透過 OAuth 登入" : "OAuth Signed In";
+                bg: ok-bg;
+                fg: ok-fg;
+                y: (parent.height - self.height) / 2;
+            }
+            if is-my-catalog && p.requires-oauth && p.oauth-signed-in : Button {
+                text: Tr.zh-hk ? "重新連線" : "Reconnect";
+                clicked => { root.start-plugin-oauth(p.id); }
+            }
+            if is-my-catalog && p.requires-oauth && p.oauth-signed-in : Button {
+                text: Tr.zh-hk ? "登出" : "Sign Out";
+                clicked => { root.sign-out-plugin-oauth(p.id); }
+            }
+            if p.has-secret-key || p.is-filesystem || p.has-setup-instructions || p.requires-oauth : Button {
+                text: p.secret-required && !p.secret-configured
+                    ? (Tr.zh-hk ? "設定權杖" : "Configure Token")
+                    : (p.requires-oauth
+                        ? (Tr.zh-hk ? "帳戶與設定" : "Accounts & Setup")
+                        : (p.has-setup-instructions ? (Tr.zh-hk ? "設定指南 / 配置" : "Setup / Configure") : (Tr.zh-hk ? "配置" : "Configure")));
+                primary: p.secret-required && !p.secret-configured;
+                clicked => { root.open-plugin-config(p.id); }
+            }
+            Button { text: Tr.zh-hk ? "重新整理工具" : "Refresh Tools"; clicked => { root.refresh-plugin-tools(p.id); } }
+            if p.enabled || p.indexed-tools > 0 : Button {
+                text: Tr.zh-hk ? "檢查與測試" : "Inspect & Test";
+                clicked => { root.inspect-plugin-tools(p.id); }
+            }
+            if p.source-url != "" : Button {
+                text: Tr.zh-hk ? "官方來源" : "Source";
+                clicked => { root.open-skill-link(p.source-url); }
+            }
+            if p.custom : Button {
+                text: Tr.zh-hk ? "刪除" : "Delete";
+                clicked => { root.delete-custom-plugin(p.id); }
+            }
+            if !is-my-catalog && p.bundled-skills > 0 : Badge {
+                text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : " skill");
+                bg: card-alt-bg;
+                fg: text-dim;
+                y: (parent.height - self.height) / 2;
+            }
+            if is-my-catalog && (p.runtime-label == "Stdio (npx/uvx)" || p.runtime-label == "Stdio") : CheckBox {
+                text: Tr.zh-hk ? "保持常駐" : "Keep Warm";
+                checked: p.keep-warm;
+                toggled => { root.toggle-plugin-keep-warm(p.id, self.checked); }
+            }
+        }
+    }
+}
+
 export component WaystoneWindow inherits Window {
     title: Tr.zh-hk ? "Waystone — MCP 工具箱與技能閘道" : "Waystone — MCP Toolkit & Skill Gateway";
     icon: @image-url("../../../assets/icon.png");
@@ -1050,8 +1257,11 @@ export component WaystoneWindow inherits Window {
 
     in-out property <bool> dark-mode: true;
     in-out property <bool> is-zh-hk: false;
+    in-out property <bool> is-macos: false;
     property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
-    default-font-family: root.is-zh-hk ? "Microsoft JhengHei UI" : "Segoe UI";
+    default-font-family: root.is-macos
+        ? (root.is-zh-hk ? "PingFang HK" : "Helvetica Neue")
+        : (root.is-zh-hk ? "Microsoft JhengHei UI" : "Segoe UI");
 
     public function apply-theme(dark: bool) {
         root.dark-mode = dark;
@@ -1061,6 +1271,11 @@ export component WaystoneWindow inherits Window {
     public function apply-language(zh-hk: bool) {
         Tr.zh-hk = zh-hk;
         root.is-zh-hk = zh-hk;
+    }
+
+    public function apply-platform(macos: bool) {
+        Tr.is-macos = macos;
+        root.is-macos = macos;
     }
 
     init => {
@@ -1562,6 +1777,91 @@ export component WaystoneWindow inherits Window {
                     }
                 }
 
+                // Shared Plugin Configure & Inspector Drawers (Catalog & My Catalog)
+                if (root.active-tab == 0 || root.active-tab == 1) && root.show-plugin-config : PluginConfigDrawer {
+                    plugin-id: root.selected-plugin-id;
+                    plugin-name: root.selected-plugin-name;
+                    instructions: root.selected-plugin-instructions;
+                    setup-url: root.selected-plugin-setup-url;
+                    secret-keys: root.selected-plugin-secret-keys;
+                    selected-secret-key <=> root.selected-plugin-secret-key;
+                    secret-label: root.selected-plugin-secret-label;
+                    has-secret: root.selected-plugin-has-secret;
+                    is-oauth: root.selected-plugin-is-oauth;
+                    is-google-oauth: root.selected-plugin-is-google-oauth;
+                    auth-required-to-add: root.selected-plugin-auth-required-to-add;
+                    is-filesystem: root.selected-plugin-is-filesystem;
+                    oauth-client-id-input <=> root.selected-plugin-oauth-client-id;
+                    oauth-client-secret-input <=> root.selected-plugin-oauth-client-secret;
+                    google-json-input <=> root.selected-plugin-google-json-input;
+                    secret-input <=> root.selected-plugin-secret-input;
+                    dirs-input <=> root.selected-plugin-dirs-input;
+                    oauth-accounts: root.selected-plugin-oauth-accounts;
+                    active-oauth-account: root.selected-plugin-active-oauth-account;
+                    oauth-account-label-input <=> root.selected-plugin-oauth-account-label;
+                    card-bg: root.card-bg;
+                    card-alt-bg: root.card-alt-bg;
+                    card-border: root.card-border;
+                    accent-color: root.warn-fg;
+                    text-primary: root.text-primary;
+                    text-muted: root.text-muted;
+                    info-fg: root.info-fg;
+                    ok-bg: root.ok-bg;
+                    ok-fg: root.ok-fg;
+                    open-url-clicked(u) => { root.open-skill-link(u); }
+                    save-clicked(pid, skey, sec, dirs, cid, csec, gjson, launch) => {
+                        root.save-plugin-config(pid, skey, sec, dirs, cid, csec, gjson, launch);
+                    }
+                    switch-oauth-account(pid, acct) => { root.switch-plugin-oauth-account(pid, acct); }
+                    remove-oauth-account(pid, acct) => { root.remove-plugin-oauth-account(pid, acct); }
+                    add-oauth-account(pid, acct) => { root.start-plugin-oauth-account(pid, acct); }
+                    close-clicked => { root.show-plugin-config = false; }
+                }
+
+                if (root.active-tab == 0 || root.active-tab == 1) && root.show-plugin-tools : PluginToolsDrawer {
+                    plugin-id: root.inspected-plugin-id;
+                    plugin-name: root.inspected-plugin-name;
+                    read-only-mode <=> root.inspected-plugin-read-only;
+                    active-subtab <=> root.inspector-subtab;
+                    tools: root.inspected-plugin-tools;
+                    playground-tool-name <=> root.playground-tool-name;
+                    playground-args-json <=> root.playground-args-json;
+                    playground-output: root.playground-output;
+                    playground-is-error: root.playground-is-error;
+                    playground-busy: root.playground-busy;
+                    playground-duration: root.playground-duration;
+                    plugin-logs: root.inspected-plugin-logs;
+                    card-bg: root.card-bg;
+                    card-alt-bg: root.card-alt-bg;
+                    card-border: root.card-border;
+                    accent-color: root.active-tab == 0 ? root.accent-blue : root.info-fg;
+                    text-primary: root.text-primary;
+                    text-muted: root.text-muted;
+                    ok-bg: root.ok-bg;
+                    ok-fg: root.ok-fg;
+                    info-bg: root.info-bg;
+                    info-fg: root.info-fg;
+                    warn-bg: root.warn-bg;
+                    warn-fg: root.warn-fg;
+                    err-bg: root.err-bg;
+                    err-fg: root.err-fg;
+                    close-clicked => { root.show-plugin-tools = false; }
+                    toggle-read-only(pid, ro) => { root.toggle-plugin-read-only(pid, ro); }
+                    restart-server(pid) => { root.restart-plugin(pid); }
+                    toggle-tool-enabled(pid, tname, en) => { root.toggle-tool-enabled(pid, tname, en); }
+                    toggle-tool-approval(pid, tname, req) => { root.toggle-tool-approval(pid, tname, req); }
+                    select-playground-tool(tname, sample) => {
+                        root.playground-tool-name = tname;
+                        root.playground-args-json = sample;
+                        root.playground-output = "";
+                        root.playground-duration = "";
+                    }
+                    run-playground-tool(pid, tname, args) => { root.run-playground-tool(pid, tname, args); }
+                    refresh-logs(pid) => { root.refresh-plugin-logs(pid); }
+                    clear-logs(pid) => { root.clear-plugin-logs(pid); }
+                    copy-output(txt) => { root.copy-text(txt); }
+                }
+
                 // =============================================================
                 // TAB 0: CATALOG (Docker MCP Toolkit Server Storefront)
                 // =============================================================
@@ -1666,7 +1966,13 @@ export component WaystoneWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 8px;
-                            Text { text: Tr.zh-hk ? "註冊自訂 Windows MCP 伺服器" : "Register Custom Windows MCP Server"; font-weight: 700; color: root.text-primary; }
+                            Text {
+                                text: Tr.is-macos
+                                    ? (Tr.zh-hk ? "註冊自訂 macOS MCP 伺服器" : "Register Custom macOS MCP Server")
+                                    : (Tr.zh-hk ? "註冊自訂 Windows MCP 伺服器" : "Register Custom Windows MCP Server");
+                                font-weight: 700;
+                                color: root.text-primary;
+                            }
                             HorizontalLayout {
                                 spacing: 8px;
                                 LineEdit {
@@ -1685,7 +1991,14 @@ export component WaystoneWindow inherits Window {
                             }
                             if root.custom-plugin-mode == "Stdio" : HorizontalLayout {
                                 spacing: 8px;
-                                LineEdit { placeholder-text: Tr.zh-hk ? "執行指令（npx、uvx、C:\\path\\server.exe）" : "Command (npx, uvx, C:\\path\\server.exe)"; text <=> root.custom-plugin-command; horizontal-stretch: 1; min-width: 0px; }
+                                LineEdit {
+                                    placeholder-text: Tr.is-macos
+                                        ? (Tr.zh-hk ? "執行指令（npx、uvx、/usr/local/bin/server）" : "Command (npx, uvx, /usr/local/bin/server)")
+                                        : (Tr.zh-hk ? "執行指令（npx、uvx、C:\\path\\server.exe）" : "Command (npx, uvx, C:\\path\\server.exe)");
+                                    text <=> root.custom-plugin-command;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                }
                                 LineEdit { placeholder-text: Tr.zh-hk ? "參數（以空白分隔，例如 -y @pkg/server）" : "Args (space-separated, e.g. -y @pkg/server)"; text <=> root.custom-plugin-args; horizontal-stretch: 2; min-width: 0px; }
                             }
                             if root.custom-plugin-mode == "Remote HTTP" : HorizontalLayout {
@@ -1696,7 +2009,9 @@ export component WaystoneWindow inherits Window {
                             if root.custom-plugin-mode == "Paste JSON" : VerticalLayout {
                                 spacing: 6px;
                                 Text {
-                                    text: Tr.zh-hk ? "貼上標準 MCP JSON：{\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} 或 {\"url\": \"https://...\"}。環境變數與 Bearer 權杖將以 Windows DPAPI 加密儲存。" : "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via Windows DPAPI.";
+                                    text: Tr.is-macos
+                                        ? (Tr.zh-hk ? "貼上標準 MCP JSON：{\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} 或 {\"url\": \"https://...\"}。環境變數與 Bearer 權杖將以 macOS 鑰匙圈加密儲存。" : "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via macOS Keychain.")
+                                        : (Tr.zh-hk ? "貼上標準 MCP JSON：{\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} 或 {\"url\": \"https://...\"}。環境變數與 Bearer 權杖將以 Windows DPAPI 加密儲存。" : "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via Windows DPAPI.");
                                     font-size: 11px;
                                     color: root.text-muted;
                                     wrap: word-wrap;
@@ -1790,92 +2105,6 @@ export component WaystoneWindow inherits Window {
                         }
                     }
 
-                    // Collapsible Configure Drawer
-                    if root.show-plugin-config : PluginConfigDrawer {
-                        plugin-id: root.selected-plugin-id;
-                        plugin-name: root.selected-plugin-name;
-                        instructions: root.selected-plugin-instructions;
-                        setup-url: root.selected-plugin-setup-url;
-                        secret-keys: root.selected-plugin-secret-keys;
-                        selected-secret-key <=> root.selected-plugin-secret-key;
-                        secret-label: root.selected-plugin-secret-label;
-                        has-secret: root.selected-plugin-has-secret;
-                        is-oauth: root.selected-plugin-is-oauth;
-                        is-google-oauth: root.selected-plugin-is-google-oauth;
-                        auth-required-to-add: root.selected-plugin-auth-required-to-add;
-                        is-filesystem: root.selected-plugin-is-filesystem;
-                        oauth-client-id-input <=> root.selected-plugin-oauth-client-id;
-                        oauth-client-secret-input <=> root.selected-plugin-oauth-client-secret;
-                        google-json-input <=> root.selected-plugin-google-json-input;
-                        secret-input <=> root.selected-plugin-secret-input;
-                        dirs-input <=> root.selected-plugin-dirs-input;
-                        oauth-accounts: root.selected-plugin-oauth-accounts;
-                        active-oauth-account: root.selected-plugin-active-oauth-account;
-                        oauth-account-label-input <=> root.selected-plugin-oauth-account-label;
-                        card-bg: root.card-bg;
-                        card-alt-bg: root.card-alt-bg;
-                        card-border: root.card-border;
-                        accent-color: root.warn-fg;
-                        text-primary: root.text-primary;
-                        text-muted: root.text-muted;
-                        info-fg: root.info-fg;
-                        ok-bg: root.ok-bg;
-                        ok-fg: root.ok-fg;
-                        open-url-clicked(u) => { root.open-skill-link(u); }
-                        save-clicked(pid, skey, sec, dirs, cid, csec, gjson, launch) => {
-                            root.save-plugin-config(pid, skey, sec, dirs, cid, csec, gjson, launch);
-                        }
-                        switch-oauth-account(pid, acct) => { root.switch-plugin-oauth-account(pid, acct); }
-                        remove-oauth-account(pid, acct) => { root.remove-plugin-oauth-account(pid, acct); }
-                        add-oauth-account(pid, acct) => { root.start-plugin-oauth-account(pid, acct); }
-                        close-clicked => { root.show-plugin-config = false; }
-                    }
-
-                    // Collapsible Tools Inspector Drawer
-                    if root.show-plugin-tools : PluginToolsDrawer {
-                        plugin-id: root.inspected-plugin-id;
-                        plugin-name: root.inspected-plugin-name;
-                        read-only-mode <=> root.inspected-plugin-read-only;
-                        active-subtab <=> root.inspector-subtab;
-                        tools: root.inspected-plugin-tools;
-                        playground-tool-name <=> root.playground-tool-name;
-                        playground-args-json <=> root.playground-args-json;
-                        playground-output: root.playground-output;
-                        playground-is-error: root.playground-is-error;
-                        playground-busy: root.playground-busy;
-                        playground-duration: root.playground-duration;
-                        plugin-logs: root.inspected-plugin-logs;
-                        card-bg: root.card-bg;
-                        card-alt-bg: root.card-alt-bg;
-                        card-border: root.card-border;
-                        accent-color: root.accent-blue;
-                        text-primary: root.text-primary;
-                        text-muted: root.text-muted;
-                        ok-bg: root.ok-bg;
-                        ok-fg: root.ok-fg;
-                        info-bg: root.info-bg;
-                        info-fg: root.info-fg;
-                        warn-bg: root.warn-bg;
-                        warn-fg: root.warn-fg;
-                        err-bg: root.err-bg;
-                        err-fg: root.err-fg;
-                        close-clicked => { root.show-plugin-tools = false; }
-                        toggle-read-only(pid, ro) => { root.toggle-plugin-read-only(pid, ro); }
-                        restart-server(pid) => { root.restart-plugin(pid); }
-                        toggle-tool-enabled(pid, tname, en) => { root.toggle-tool-enabled(pid, tname, en); }
-                        toggle-tool-approval(pid, tname, req) => { root.toggle-tool-approval(pid, tname, req); }
-                        select-playground-tool(tname, sample) => {
-                            root.playground-tool-name = tname;
-                            root.playground-args-json = sample;
-                            root.playground-output = "";
-                            root.playground-duration = "";
-                        }
-                        run-playground-tool(pid, tname, args) => { root.run-playground-tool(pid, tname, args); }
-                        refresh-logs(pid) => { root.refresh-plugin-logs(pid); }
-                        clear-logs(pid) => { root.clear-plugin-logs(pid); }
-                        copy-output(txt) => { root.copy-text(txt); }
-                    }
-
                     ScrollView {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
@@ -1888,162 +2117,35 @@ export component WaystoneWindow inherits Window {
                             padding-right: 14px;
                             spacing: 10px;
 
-                            for p in root.plugins : Rectangle {
-                                border-radius: 10px;
-                                border-width: 1px;
-                                border-color: p.enabled ? root.accent-emerald : root.card-border;
-                                background: root.card-bg;
-
-                                VerticalLayout {
-                                    padding: 13px;
-                                    spacing: 9px;
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        PluginIcon {
-                                            plugin-id: p.id;
-                                            active: p.enabled;
-                                            y: (parent.height - self.height) / 2;
-                                        }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            spacing: 3px;
-                                            HorizontalLayout {
-                                                spacing: 7px;
-                                                alignment: start;
-                                                Text {
-                                                    text: p.name;
-                                                    font-size: 14px;
-                                                    font-weight: 700;
-                                                    color: root.text-primary;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                if p.custom : Badge {
-                                                    text: Tr.zh-hk ? "自訂" : "Custom";
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                if !p.custom || p.category != "Custom" : Badge {
-                                                    text: p.category;
-                                                    bg: root.neutral-bg;
-                                                    fg: root.neutral-fg;
-                                                }
-                                                Badge {
-                                                    text: Tr.zh-hk ? (p.runtime-label == "Built-in" ? "內置" : (p.runtime-label == "Remote" ? "遠端" : p.runtime-label)) : p.runtime-label;
-                                                    bg: root.info-bg;
-                                                    fg: root.info-fg;
-                                                }
-                                                if p.indexed-tools > 0 : Badge {
-                                                    text: p.indexed-tools + (Tr.zh-hk ? " 個工具" : " tools");
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                                if !p.runtime-found : Badge {
-                                                    text: Tr.zh-hk ? "缺少執行環境" : "Runtime missing";
-                                                    bg: root.err-bg;
-                                                    fg: root.err-fg;
-                                                }
-                                                if p.secret-required && !p.secret-configured : Badge {
-                                                    text: Tr.zh-hk ? "需要權杖" : "Token Required";
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                if p.secret-required && p.secret-configured : Badge {
-                                                    text: Tr.zh-hk ? "已儲存權杖" : "Token Saved";
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                                if !p.secret-required && !p.requires-oauth && p.has-secret-key && p.secret-configured : Badge {
-                                                    text: Tr.zh-hk ? "已儲存金鑰" : "Key Saved";
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                                if p.read-only : Badge {
-                                                    text: Tr.zh-hk ? "唯讀模式" : "Safe Mode";
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                if p.disabled-tools-count > 0 : Badge {
-                                                    text: (Tr.zh-hk ? "停用 " : "Paused ") + p.disabled-tools-count;
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                if p.requires-oauth && p.oauth-signed-in && p.active-oauth-account != "" : Badge {
-                                                    text: "@" + p.active-oauth-account;
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                            }
-                                            Text {
-                                                text: p.description;
-                                                wrap: word-wrap;
-                                                color: root.text-muted;
-                                                font-size: 12px;
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Switch {
-                                                checked: p.enabled;
-                                                text: p.enabled ? (Tr.zh-hk ? "已啟用" : "Enabled") : (Tr.zh-hk ? "啟用" : "Enable");
-                                                toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
-                                            }
-                                        }
-                                    }
-
-                                    if p.last-error != "" : Text {
-                                        text: (Tr.zh-hk ? "錯誤：" : "Error: ") + p.last-error;
-                                        color: root.err-fg;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        if p.requires-oauth && !p.oauth-signed-in : Button {
-                                            text: Tr.zh-hk ? "使用 Chrome 登入" : "Sign in with Chrome";
-                                            primary: true;
-                                            clicked => { root.start-plugin-oauth(p.id); }
-                                        }
-                                        if p.requires-oauth && p.oauth-signed-in : Badge {
-                                            text: Tr.zh-hk ? "已透過 OAuth 登入" : "OAuth Signed In";
-                                            bg: root.ok-bg;
-                                            fg: root.ok-fg;
-                                            y: (parent.height - self.height) / 2;
-                                        }
-                                        if p.has-secret-key || p.is-filesystem || p.has-setup-instructions || p.requires-oauth : Button {
-                                            text: p.secret-required && !p.secret-configured
-                                                ? (Tr.zh-hk ? "設定權杖" : "Configure Token")
-                                                : (p.requires-oauth
-                                                    ? (Tr.zh-hk ? "帳戶與設定" : "Accounts & Setup")
-                                                    : (p.has-setup-instructions ? (Tr.zh-hk ? "設定指南 / 配置" : "Setup / Configure") : (Tr.zh-hk ? "配置" : "Configure")));
-                                            primary: p.secret-required && !p.secret-configured;
-                                            clicked => { root.open-plugin-config(p.id); }
-                                        }
-                                        Button { text: Tr.zh-hk ? "重新整理工具" : "Refresh Tools"; clicked => { root.refresh-plugin-tools(p.id); } }
-                                        if p.enabled || p.indexed-tools > 0 : Button {
-                                            text: Tr.zh-hk ? "檢查與測試" : "Inspect & Test";
-                                            clicked => { root.inspect-plugin-tools(p.id); }
-                                        }
-                                        if p.source-url != "" : Button {
-                                            text: Tr.zh-hk ? "官方來源" : "Source";
-                                            clicked => { root.open-skill-link(p.source-url); }
-                                        }
-                                        if p.custom : Button {
-                                            text: Tr.zh-hk ? "刪除" : "Delete";
-                                            clicked => { root.delete-custom-plugin(p.id); }
-                                        }
-                                        if p.bundled-skills > 0 : Badge {
-                                            text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : " skill");
-                                            bg: root.card-alt-bg;
-                                            fg: root.text-dim;
-                                            y: (parent.height - self.height) / 2;
-                                        }
-                                    }
-                                }
+                            for p in root.plugins : PluginServerCard {
+                                p: p;
+                                is-my-catalog: false;
+                                card-bg: root.card-bg;
+                                card-alt-bg: root.card-alt-bg;
+                                card-border: root.card-border;
+                                text-primary: root.text-primary;
+                                text-muted: root.text-muted;
+                                text-dim: root.text-dim;
+                                accent-emerald: root.accent-emerald;
+                                ok-bg: root.ok-bg;
+                                ok-fg: root.ok-fg;
+                                info-bg: root.info-bg;
+                                info-fg: root.info-fg;
+                                warn-bg: root.warn-bg;
+                                warn-fg: root.warn-fg;
+                                err-bg: root.err-bg;
+                                err-fg: root.err-fg;
+                                neutral-bg: root.neutral-bg;
+                                neutral-fg: root.neutral-fg;
+                                toggle-plugin-enabled(id, en) => { root.toggle-plugin-enabled(id, en); }
+                                start-plugin-oauth(id) => { root.start-plugin-oauth(id); }
+                                sign-out-plugin-oauth(id) => { root.sign-out-plugin-oauth(id); }
+                                open-plugin-config(id) => { root.open-plugin-config(id); }
+                                refresh-plugin-tools(id) => { root.refresh-plugin-tools(id); }
+                                inspect-plugin-tools(id) => { root.inspect-plugin-tools(id); }
+                                open-skill-link(u) => { root.open-skill-link(u); }
+                                delete-custom-plugin(id) => { root.delete-custom-plugin(id); }
+                                toggle-plugin-keep-warm(id, kw) => { root.toggle-plugin-keep-warm(id, kw); }
                             }
                         }
                     }
@@ -2083,89 +2185,6 @@ export component WaystoneWindow inherits Window {
                         }
                     }
 
-                    if root.show-plugin-config : PluginConfigDrawer {
-                        plugin-id: root.selected-plugin-id;
-                        plugin-name: root.selected-plugin-name;
-                        instructions: root.selected-plugin-instructions;
-                        setup-url: root.selected-plugin-setup-url;
-                        secret-keys: root.selected-plugin-secret-keys;
-                        selected-secret-key <=> root.selected-plugin-secret-key;
-                        secret-label: root.selected-plugin-secret-label;
-                        has-secret: root.selected-plugin-has-secret;
-                        is-oauth: root.selected-plugin-is-oauth;
-                        is-google-oauth: root.selected-plugin-is-google-oauth;
-                        auth-required-to-add: root.selected-plugin-auth-required-to-add;
-                        is-filesystem: root.selected-plugin-is-filesystem;
-                        oauth-client-id-input <=> root.selected-plugin-oauth-client-id;
-                        oauth-client-secret-input <=> root.selected-plugin-oauth-client-secret;
-                        google-json-input <=> root.selected-plugin-google-json-input;
-                        secret-input <=> root.selected-plugin-secret-input;
-                        dirs-input <=> root.selected-plugin-dirs-input;
-                        oauth-accounts: root.selected-plugin-oauth-accounts;
-                        active-oauth-account: root.selected-plugin-active-oauth-account;
-                        oauth-account-label-input <=> root.selected-plugin-oauth-account-label;
-                        card-bg: root.card-bg;
-                        card-alt-bg: root.card-alt-bg;
-                        card-border: root.card-border;
-                        accent-color: root.warn-fg;
-                        text-primary: root.text-primary;
-                        text-muted: root.text-muted;
-                        info-fg: root.info-fg;
-                        ok-bg: root.ok-bg;
-                        ok-fg: root.ok-fg;
-                        open-url-clicked(u) => { root.open-skill-link(u); }
-                        save-clicked(pid, key, sec, dirs, cid, csec, gjson, launch) => {
-                            root.save-plugin-config(pid, key, sec, dirs, cid, csec, gjson, launch);
-                        }
-                        switch-oauth-account(pid, acct) => { root.switch-plugin-oauth-account(pid, acct); }
-                        remove-oauth-account(pid, acct) => { root.remove-plugin-oauth-account(pid, acct); }
-                        add-oauth-account(pid, acct) => { root.start-plugin-oauth-account(pid, acct); }
-                        close-clicked => { root.show-plugin-config = false; }
-                    }
-                    if root.show-plugin-tools : PluginToolsDrawer {
-                        plugin-id: root.inspected-plugin-id;
-                        plugin-name: root.inspected-plugin-name;
-                        read-only-mode <=> root.inspected-plugin-read-only;
-                        active-subtab <=> root.inspector-subtab;
-                        tools: root.inspected-plugin-tools;
-                        playground-tool-name <=> root.playground-tool-name;
-                        playground-args-json <=> root.playground-args-json;
-                        playground-output: root.playground-output;
-                        playground-is-error: root.playground-is-error;
-                        playground-busy: root.playground-busy;
-                        playground-duration: root.playground-duration;
-                        plugin-logs: root.inspected-plugin-logs;
-                        card-bg: root.card-bg;
-                        card-alt-bg: root.card-alt-bg;
-                        card-border: root.card-border;
-                        accent-color: root.info-fg;
-                        text-primary: root.text-primary;
-                        text-muted: root.text-muted;
-                        ok-bg: root.ok-bg;
-                        ok-fg: root.ok-fg;
-                        info-bg: root.info-bg;
-                        info-fg: root.info-fg;
-                        warn-bg: root.warn-bg;
-                        warn-fg: root.warn-fg;
-                        err-bg: root.err-bg;
-                        err-fg: root.err-fg;
-                        close-clicked => { root.show-plugin-tools = false; }
-                        toggle-read-only(pid, ro) => { root.toggle-plugin-read-only(pid, ro); }
-                        restart-server(pid) => { root.restart-plugin(pid); }
-                        toggle-tool-enabled(pid, tname, en) => { root.toggle-tool-enabled(pid, tname, en); }
-                        toggle-tool-approval(pid, tname, req) => { root.toggle-tool-approval(pid, tname, req); }
-                        select-playground-tool(tname, sample) => {
-                            root.playground-tool-name = tname;
-                            root.playground-args-json = sample;
-                            root.playground-output = "";
-                            root.playground-duration = "";
-                        }
-                        run-playground-tool(pid, tname, args) => { root.run-playground-tool(pid, tname, args); }
-                        refresh-logs(pid) => { root.refresh-plugin-logs(pid); }
-                        clear-logs(pid) => { root.clear-plugin-logs(pid); }
-                        copy-output(txt) => { root.copy-text(txt); }
-                    }
-
                     if root.active-plugins.length == 0 : Rectangle {
                         border-radius: 10px;
                         border-width: 1px;
@@ -2203,164 +2222,35 @@ export component WaystoneWindow inherits Window {
                             padding-right: 14px;
                             spacing: 10px;
 
-                            for p in root.active-plugins : Rectangle {
-                                border-radius: 10px;
-                                border-width: 1px;
-                                border-color: root.accent-emerald;
-                                background: root.card-bg;
-
-                                VerticalLayout {
-                                    padding: 13px;
-                                    spacing: 9px;
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        PluginIcon {
-                                            plugin-id: p.id;
-                                            active: true;
-                                            y: (parent.height - self.height) / 2;
-                                        }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            spacing: 3px;
-                                            HorizontalLayout {
-                                                spacing: 7px;
-                                                alignment: start;
-                                                Text {
-                                                    text: p.name;
-                                                    font-size: 14px;
-                                                    font-weight: 700;
-                                                    color: root.text-primary;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                if p.custom : Badge {
-                                                    text: Tr.zh-hk ? "自訂" : "Custom";
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                Badge {
-                                                    text: Tr.zh-hk ? (p.runtime-label == "Built-in" ? "內置" : (p.runtime-label == "Remote" ? "遠端" : p.runtime-label)) : p.runtime-label;
-                                                    bg: root.info-bg;
-                                                    fg: root.info-fg;
-                                                }
-                                                Badge {
-                                                    text: p.indexed-tools + (Tr.zh-hk ? " 個工具" : " tools");
-                                                    bg: root.neutral-bg;
-                                                    fg: root.neutral-fg;
-                                                }
-                                                if p.running && p.runtime-label != "Built-in" && p.runtime-label != "Remote" : Badge {
-                                                    text: Tr.zh-hk ? "常駐中" : "Warm";
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                                if p.secret-required && !p.secret-configured : Badge {
-                                                    text: Tr.zh-hk ? "需要權杖" : "Token Required";
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                if p.secret-required && p.secret-configured : Badge {
-                                                    text: Tr.zh-hk ? "已儲存權杖" : "Token Saved";
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                                if !p.secret-required && !p.requires-oauth && p.has-secret-key && p.secret-configured : Badge {
-                                                    text: Tr.zh-hk ? "已儲存金鑰" : "Key Saved";
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                                if p.read-only : Badge {
-                                                    text: Tr.zh-hk ? "唯讀模式" : "Safe Mode";
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                if p.disabled-tools-count > 0 : Badge {
-                                                    text: (Tr.zh-hk ? "停用 " : "Paused ") + p.disabled-tools-count;
-                                                    bg: root.warn-bg;
-                                                    fg: root.warn-fg;
-                                                }
-                                                if p.requires-oauth && p.oauth-signed-in && p.active-oauth-account != "" : Badge {
-                                                    text: "@" + p.active-oauth-account;
-                                                    bg: root.ok-bg;
-                                                    fg: root.ok-fg;
-                                                }
-                                            }
-                                            Text {
-                                                text: p.description;
-                                                wrap: word-wrap;
-                                                color: root.text-muted;
-                                                font-size: 12px;
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Switch {
-                                                checked: p.enabled;
-                                                text: Tr.zh-hk ? "已啟用" : "Enabled";
-                                                toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
-                                            }
-                                        }
-                                    }
-
-                                    if p.last-error != "" : Text {
-                                        text: (Tr.zh-hk ? "錯誤：" : "Error: ") + p.last-error;
-                                        color: root.err-fg;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        if p.requires-oauth && !p.oauth-signed-in : Button {
-                                            text: Tr.zh-hk ? "使用 Chrome 登入" : "Sign in with Chrome";
-                                            primary: true;
-                                            clicked => { root.start-plugin-oauth(p.id); }
-                                        }
-                                        if p.requires-oauth && p.oauth-signed-in : Badge {
-                                            text: Tr.zh-hk ? "已透過 OAuth 登入" : "OAuth Signed In";
-                                            bg: root.ok-bg;
-                                            fg: root.ok-fg;
-                                            y: (parent.height - self.height) / 2;
-                                        }
-                                        if p.requires-oauth && p.oauth-signed-in : Button {
-                                            text: Tr.zh-hk ? "重新連線" : "Reconnect";
-                                            clicked => { root.start-plugin-oauth(p.id); }
-                                        }
-                                        if p.requires-oauth && p.oauth-signed-in : Button {
-                                            text: Tr.zh-hk ? "登出" : "Sign Out";
-                                            clicked => { root.sign-out-plugin-oauth(p.id); }
-                                        }
-                                        Button { text: Tr.zh-hk ? "重新整理工具" : "Refresh Tools"; clicked => { root.refresh-plugin-tools(p.id); } }
-                                        if p.enabled || p.indexed-tools > 0 : Button {
-                                            text: Tr.zh-hk ? "檢查與測試" : "Inspect & Test";
-                                            clicked => { root.inspect-plugin-tools(p.id); }
-                                        }
-                                        if p.source-url != "" : Button {
-                                            text: Tr.zh-hk ? "官方來源" : "Source";
-                                            clicked => { root.open-skill-link(p.source-url); }
-                                        }
-                                        if p.custom : Button {
-                                            text: Tr.zh-hk ? "刪除" : "Delete";
-                                            clicked => { root.delete-custom-plugin(p.id); }
-                                        }
-                                        if p.has-secret-key || p.is-filesystem || p.has-setup-instructions || p.requires-oauth : Button {
-                                            text: p.secret-required && !p.secret-configured
-                                                ? (Tr.zh-hk ? "設定權杖" : "Configure Token")
-                                                : (p.requires-oauth
-                                                    ? (Tr.zh-hk ? "帳戶與設定" : "Accounts & Setup")
-                                                    : (p.has-setup-instructions ? (Tr.zh-hk ? "設定指南 / 配置" : "Setup / Configure") : (Tr.zh-hk ? "配置" : "Configure")));
-                                            primary: p.secret-required && !p.secret-configured;
-                                            clicked => { root.open-plugin-config(p.id); }
-                                        }
-                                        if p.runtime-label == "Stdio (npx/uvx)" || p.runtime-label == "Stdio" : CheckBox {
-                                            text: Tr.zh-hk ? "保持常駐" : "Keep Warm";
-                                            checked: p.keep-warm;
-                                            toggled => { root.toggle-plugin-keep-warm(p.id, self.checked); }
-                                        }
-                                    }
-                                }
+                            for p in root.active-plugins : PluginServerCard {
+                                p: p;
+                                is-my-catalog: true;
+                                card-bg: root.card-bg;
+                                card-alt-bg: root.card-alt-bg;
+                                card-border: root.card-border;
+                                text-primary: root.text-primary;
+                                text-muted: root.text-muted;
+                                text-dim: root.text-dim;
+                                accent-emerald: root.accent-emerald;
+                                ok-bg: root.ok-bg;
+                                ok-fg: root.ok-fg;
+                                info-bg: root.info-bg;
+                                info-fg: root.info-fg;
+                                warn-bg: root.warn-bg;
+                                warn-fg: root.warn-fg;
+                                err-bg: root.err-bg;
+                                err-fg: root.err-fg;
+                                neutral-bg: root.neutral-bg;
+                                neutral-fg: root.neutral-fg;
+                                toggle-plugin-enabled(id, en) => { root.toggle-plugin-enabled(id, en); }
+                                start-plugin-oauth(id) => { root.start-plugin-oauth(id); }
+                                sign-out-plugin-oauth(id) => { root.sign-out-plugin-oauth(id); }
+                                open-plugin-config(id) => { root.open-plugin-config(id); }
+                                refresh-plugin-tools(id) => { root.refresh-plugin-tools(id); }
+                                inspect-plugin-tools(id) => { root.inspect-plugin-tools(id); }
+                                open-skill-link(u) => { root.open-skill-link(u); }
+                                delete-custom-plugin(id) => { root.delete-custom-plugin(id); }
+                                toggle-plugin-keep-warm(id, kw) => { root.toggle-plugin-keep-warm(id, kw); }
                             }
                         }
                     }
@@ -2397,7 +2287,12 @@ export component WaystoneWindow inherits Window {
                             checked: root.show-undetected-agents;
                             toggled => { root.set-show-undetected-agents(self.checked); }
                         }
-                        Button { text: Tr.zh-hk ? "重新掃描電腦" : "Rescan PC"; clicked => { root.rescan-agents(); } }
+                        Button {
+                            text: Tr.is-macos
+                                ? (Tr.zh-hk ? "重新掃描 Mac" : "Rescan Mac")
+                                : (Tr.zh-hk ? "重新掃描電腦" : "Rescan PC");
+                            clicked => { root.rescan-agents(); }
+                        }
                     }
 
                     ScrollView {
@@ -3410,17 +3305,23 @@ export component WaystoneWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 18px;
                                         CheckBox {
-                                            text: Tr.zh-hk ? "最小化至系統匣（按下最小化或關閉時）" : "Minimize to System Tray (on Minimize & Close)";
+                                            text: Tr.is-macos
+                                                ? (Tr.zh-hk ? "最小化至選單列（按下關閉時）" : "Minimize to Menu Bar (on Close)")
+                                                : (Tr.zh-hk ? "最小化至系統匣（按下最小化或關閉時）" : "Minimize to System Tray (on Minimize & Close)");
                                             checked <=> root.setting-minimize-to-tray;
                                         }
                                         CheckBox {
-                                            text: Tr.zh-hk ? "登入 Windows 時自動啟動（最小化至系統匣）" : "Start on Windows Login (minimized to tray)";
+                                            text: Tr.is-macos
+                                                ? (Tr.zh-hk ? "登入 macOS 時自動啟動（最小化至選單列）" : "Start on macOS Login (minimized to menu bar)")
+                                                : (Tr.zh-hk ? "登入 Windows 時自動啟動（最小化至系統匣）" : "Start on Windows Login (minimized to tray)");
                                             checked <=> root.setting-launch-on-startup;
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
                                     Text {
-                                        text: Tr.zh-hk ? "啟用後，最小化或關閉視窗時會隱藏至 Windows 系統匣並保持閘道運作。點擊系統匣圖示並選擇「結束 Waystone」即可完全退出。" : "When enabled, minimizing or closing Waystone hides it to the Windows system tray while keeping the MCP gateway online. Click the tray icon and choose Quit to exit.";
+                                        text: Tr.is-macos
+                                            ? (Tr.zh-hk ? "啟用後，關閉視窗時會隱藏至選單列並保持閘道運作。點擊選單列圖示並選擇「結束 Waystone」即可完全退出。" : "When enabled, closing Waystone hides it to the macOS menu bar while keeping the MCP gateway online. Click the menu bar icon and choose Quit to exit.")
+                                            : (Tr.zh-hk ? "啟用後，最小化或關閉視窗時會隱藏至 Windows 系統匣並保持閘道運作。點擊系統匣圖示並選擇「結束 Waystone」即可完全退出。" : "When enabled, minimizing or closing Waystone hides it to the Windows system tray while keeping the MCP gateway online. Click the tray icon and choose Quit to exit.");
                                         font-size: 11.5px;
                                         color: root.text-muted;
                                         wrap: word-wrap;
@@ -3464,7 +3365,9 @@ export component WaystoneWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: Tr.zh-hk ? "儲存 config.toml、Windows DPAPI 加密金鑰 secrets.bin、waystone.db、內置外掛及連結技能。預設位於 %APPDATA%\\Waystone；亦可於下方自訂路徑（重新啟動後生效）。" : "Stores config.toml, Windows DPAPI secrets.bin, waystone.db, bundled plugins, and linked skills. Defaults to %APPDATA%\\Waystone; set a custom folder below if desired (takes effect after restart).";
+                                        text: Tr.is-macos
+                                            ? (Tr.zh-hk ? "儲存 config.toml、macOS 鑰匙圈加密金鑰 secrets.bin、waystone.db、內置外掛及連結技能。預設位於 ~/Library/Application Support/Waystone；亦可於下方自訂路徑（重新啟動後生效）。" : "Stores config.toml, macOS Keychain encrypted secrets.bin, waystone.db, bundled plugins, and linked skills. Defaults to ~/Library/Application Support/Waystone; set a custom folder below if desired (takes effect after restart).")
+                                            : (Tr.zh-hk ? "儲存 config.toml、Windows DPAPI 加密金鑰 secrets.bin、waystone.db、內置外掛及連結技能。預設位於 %APPDATA%\\Waystone；亦可於下方自訂路徑（重新啟動後生效）。" : "Stores config.toml, Windows DPAPI secrets.bin, waystone.db, bundled plugins, and linked skills. Defaults to %APPDATA%\\Waystone; set a custom folder below if desired (takes effect after restart).");
                                         font-size: 11.5px;
                                         color: root.text-muted;
                                         wrap: word-wrap;
@@ -3473,7 +3376,9 @@ export component WaystoneWindow inherits Window {
                                         spacing: 8px;
                                         Text { text: Tr.zh-hk ? "自訂資料夾：" : "Custom Data Folder:"; vertical-alignment: center; color: root.text-primary; font-size: 12px; }
                                         LineEdit {
-                                            placeholder-text: Tr.zh-hk ? "預設（%APPDATA%\\Waystone）— 留空即使用預設路徑" : "Default (%APPDATA%\\Waystone) — leave blank to use default";
+                                            placeholder-text: Tr.is-macos
+                                                ? (Tr.zh-hk ? "預設（~/Library/Application Support/Waystone）— 留空即使用預設路徑" : "Default (~/Library/Application Support/Waystone) — leave blank to use default")
+                                                : (Tr.zh-hk ? "預設（%APPDATA%\\Waystone）— 留空即使用預設路徑" : "Default (%APPDATA%\\Waystone) — leave blank to use default");
                                             text <=> root.setting-data-dir;
                                             horizontal-stretch: 1;
                                             min-width: 0px;

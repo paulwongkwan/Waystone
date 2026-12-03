@@ -146,11 +146,15 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
         });
     }
 
-    let installer = rel
-        .assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with("-x64-setup.exe"))
-        .context("Latest release is missing a Windows x64 setup.exe asset")?;
+    let asset_names: Vec<&str> = rel.assets.iter().map(|a| a.name.as_str()).collect();
+    let installer_idx = select_installer_asset_name(&asset_names).with_context(|| {
+        if cfg!(target_os = "macos") {
+            "Latest release is missing a macOS Apple Silicon .dmg asset"
+        } else {
+            "Latest release is missing a Windows x64 setup.exe asset"
+        }
+    })?;
+    let installer = &rel.assets[installer_idx];
     let checksums = rel
         .assets
         .iter()
@@ -226,16 +230,63 @@ pub async fn download_and_verify_installer(info: &UpdateInfo) -> Result<PathBuf>
     Ok(out_path)
 }
 
+pub fn select_installer_asset_name(names: &[&str]) -> Option<usize> {
+    select_installer_asset_for_target(names, std::env::consts::OS)
+}
+
+pub fn select_installer_asset_for_target(names: &[&str], target_os: &str) -> Option<usize> {
+    let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    if target_os == "macos" {
+        lower
+            .iter()
+            .position(|n| n.ends_with("-macos-arm64.dmg"))
+            .or_else(|| lower.iter().position(|n| n.ends_with("-macos-universal.dmg")))
+    } else {
+        lower.iter().position(|n| n.ends_with("-x64-setup.exe"))
+    }
+}
+
 pub fn launch_installer(path: &Path) -> Result<()> {
-    std::process::Command::new(path)
-        .spawn()
-        .with_context(|| format!("Failed launching installer {}", path.display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("Failed opening installer image {}", path.display()))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new(path)
+            .spawn()
+            .with_context(|| format!("Failed launching installer {}", path.display()))?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_platform_installer_asset() {
+        let assets = [
+            "SHA256SUMS.txt",
+            "Waystone-0.1.0-beta.4-x64-portable.zip",
+            "Waystone-0.1.0-beta.4-x64-setup.exe",
+            "Waystone-0.1.0-beta.4-macos-arm64.dmg",
+        ];
+        assert_eq!(select_installer_asset_for_target(&assets, "windows"), Some(2));
+        assert_eq!(select_installer_asset_for_target(&assets, "macos"), Some(3));
+
+        let universal_only = [
+            "Waystone-0.1.0-beta.4-x64-setup.exe",
+            "Waystone-0.1.0-beta.4-macos-universal.dmg",
+        ];
+        assert_eq!(
+            select_installer_asset_for_target(&universal_only, "macos"),
+            Some(1)
+        );
+    }
 
     #[test]
     fn version_comparison_handles_beta_rc_and_stable() {

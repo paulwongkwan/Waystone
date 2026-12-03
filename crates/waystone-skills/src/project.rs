@@ -42,9 +42,7 @@ impl ProjectionTarget {
     }
 
     pub fn default_base_dir(self) -> PathBuf {
-        let home = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
         match self {
             Self::ClaudeCode => home.join(".claude").join("skills"),
             Self::Antigravity => home.join(".gemini").join("config").join("skills"),

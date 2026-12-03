@@ -234,20 +234,58 @@ pub const GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID: &str =
     "1054515043691-b182c3l9ujj142mpjfjjgsbmn0dtdgev.apps.googleusercontent.com";
 pub const GOOGLE_WORKSPACE_TOKEN_RELAY_URL: &str = "https://gcloudauth.prism6.com/oauth/token";
 
-/// Returns the 46 curated official MCP servers for native Windows.
+fn google_workspace_plugin(
+    id: &str,
+    name: &str,
+    description: &str,
+    url: &str,
+    scopes: &[&str],
+    bundled_skill: &str,
+    extra_note: Option<&str>,
+) -> PluginManifest {
+    let mut instr = "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + encrypted local vault; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".to_string();
+    if let Some(note) = extra_note {
+        instr.push('\n');
+        instr.push_str(note);
+    }
+    PluginManifest {
+        id: id.into(),
+        name: name.into(),
+        description: description.into(),
+        category: "Workspace".into(),
+        runtime: PluginRuntime::RemoteHttp {
+            url: url.into(),
+            auth_mode: AuthMode::OAuth2 {
+                scopes: scopes.iter().map(|s| (*s).into()).collect(),
+                client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
+                authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
+            },
+        },
+        default_enabled: false,
+        custom: false,
+        bundled_skill_names: vec![bundled_skill.into()],
+        setup_instructions: Some(instr),
+        setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+        source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+        secret_required: false,
+    }
+}
+
+/// Returns the curated catalog of official MCP servers.
 pub fn default_plugins() -> Vec<PluginManifest> {
     vec![
         PluginManifest {
             id: "filesystem".into(),
             name: "Filesystem".into(),
-            description: "Safe sandboxed read, list, search, and metadata tools for local Windows directories.".into(),
+            description: "Safe sandboxed read, list, search, and metadata tools for local directories.".into(),
             category: "Core".into(),
             runtime: PluginRuntime::Builtin,
             default_enabled: true,
             custom: false,
             bundled_skill_names: vec![],
             setup_instructions: Some(
-                "Enter semicolon-separated Windows folders the Filesystem server may access (e.g. C:\\Projects;D:\\Docs). Sensitive paths (Windows, System32, .ssh, .aws, .kube) are always blocked.".into(),
+                "Enter semicolon-separated folders the Filesystem server may access (e.g. C:\\Projects;D:\\Docs on Windows or ~/Projects on macOS). Sensitive OS/credential directories (.ssh, .aws, .kube, Keychains, System32) are always blocked.".into(),
             ),
             setup_url: None,
             source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/filesystem.rs".into()),
@@ -283,9 +321,17 @@ pub fn default_plugins() -> Vec<PluginManifest> {
         },
         PluginManifest {
             id: "windows-diagnostics".into(),
-            name: "Windows Diagnostics".into(),
-            description: "Read-only Windows OS/RAM stats, process list, clipboard text, and port check.".into(),
-            category: "Windows".into(),
+            name: if cfg!(target_os = "macos") {
+                "System Diagnostics".into()
+            } else {
+                "Windows Diagnostics".into()
+            },
+            description: "Read-only OS/RAM stats, process list, clipboard text, and port check.".into(),
+            category: if cfg!(target_os = "macos") {
+                "Utilities".into()
+            } else {
+                "Windows".into()
+            },
             runtime: PluginRuntime::Builtin,
             default_enabled: false,
             custom: false,
@@ -727,263 +773,128 @@ pub fn default_plugins() -> Vec<PluginManifest> {
         // =====================================================================
         // GOOGLE WORKSPACE OFFICIAL REMOTE MCP SERVERS
         // =====================================================================
-        PluginManifest {
-            id: "google-gmail".into(),
-            name: "Gmail".into(),
-            description: "Official Google Gmail remote MCP server for searching, reading, labeling, and drafting emails.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://gmailmcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/gmail.readonly".into(),
-                        "https://www.googleapis.com/auth/gmail.compose".into(),
-                        "https://www.googleapis.com/auth/gmail.modify".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-gmail".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-drive".into(),
-            name: "Google Drive".into(),
-            description: "Official Google Drive remote MCP server for searching files, reading metadata, and organizing folders.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://drivemcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/drive.readonly".into(),
-                        "https://www.googleapis.com/auth/drive.file".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-drive".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-docs".into(),
-            name: "Google Docs".into(),
-            description: "Official Google Docs remote MCP server for reading, creating, and editing documents.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://docsmcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/drive.readonly".into(),
-                        "https://www.googleapis.com/auth/drive.file".into(),
-                        "https://www.googleapis.com/auth/documents.readonly".into(),
-                        "https://www.googleapis.com/auth/documents".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-docs".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-sheets".into(),
-            name: "Google Sheets".into(),
-            description: "Official Google Sheets remote MCP server for reading ranges, updating cells, and appending spreadsheet rows.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://sheetsmcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/drive.readonly".into(),
-                        "https://www.googleapis.com/auth/drive.file".into(),
-                        "https://www.googleapis.com/auth/spreadsheets.readonly".into(),
-                        "https://www.googleapis.com/auth/spreadsheets".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-sheets".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-slides".into(),
-            name: "Google Slides".into(),
-            description: "Official Google Slides remote MCP server for inspecting presentations, speaker notes, and slide edits.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://slidesmcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/drive.readonly".into(),
-                        "https://www.googleapis.com/auth/drive.file".into(),
-                        "https://www.googleapis.com/auth/presentations.readonly".into(),
-                        "https://www.googleapis.com/auth/presentations".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-slides".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-calendar".into(),
-            name: "Google Calendar".into(),
-            description: "Official Google Calendar remote MCP server for availability checks, events, and scheduling meetings.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://calendarmcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/calendar.calendarlist.readonly".into(),
-                        "https://www.googleapis.com/auth/calendar.events.freebusy".into(),
-                        "https://www.googleapis.com/auth/calendar.events.readonly".into(),
-                        "https://www.googleapis.com/auth/calendar.events".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-calendar".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-chat".into(),
-            name: "Google Chat".into(),
-            description: "Official Google Chat remote MCP server for spaces, thread search, memberships, and sending messages.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://chatmcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/chat.spaces.readonly".into(),
-                        "https://www.googleapis.com/auth/chat.memberships.readonly".into(),
-                        "https://www.googleapis.com/auth/chat.messages.readonly".into(),
-                        "https://www.googleapis.com/auth/chat.messages.create".into(),
-                        "https://www.googleapis.com/auth/chat.users.readstate".into(),
-                        "https://www.googleapis.com/auth/chat.users.spacesettings".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-chat".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.\nNote: For write operations (sending messages), also configure the Chat app in Google Cloud Console > Google Chat API > Configuration.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-tasks".into(),
-            name: "Google Tasks".into(),
-            description: "Official Google Tasks remote MCP server for managing task lists, due dates, and action items.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://tasksmcp.googleapis.com/mcp/v1self".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/tasks.readonly".into(),
-                        "https://www.googleapis.com/auth/tasks".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-tasks".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
-        PluginManifest {
-            id: "google-people".into(),
-            name: "Google People".into(),
-            description: "Official Google People remote MCP server for Workspace directory profiles and read-only contacts.".into(),
-            category: "Workspace".into(),
-            runtime: PluginRuntime::RemoteHttp {
-                url: "https://people.googleapis.com/mcp/v1".into(),
-                auth_mode: AuthMode::OAuth2 {
-                    scopes: vec![
-                        "https://www.googleapis.com/auth/directory.readonly".into(),
-                        "https://www.googleapis.com/auth/userinfo.profile".into(),
-                        "https://www.googleapis.com/auth/contacts.readonly".into(),
-                    ],
-                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
-                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
-                },
-            },
-            default_enabled: false,
-            custom: false,
-            bundled_skill_names: vec!["googleworkspace/gws-people".into()],
-            setup_instructions: Some(
-                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
-            ),
-            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
-            secret_required: false,
-        },
+        google_workspace_plugin(
+            "google-gmail",
+            "Gmail",
+            "Official Google Gmail remote MCP server for searching, reading, labeling, and drafting emails.",
+            "https://gmailmcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/gmail.readonly",
+                "https://www.googleapis.com/auth/gmail.compose",
+                "https://www.googleapis.com/auth/gmail.modify",
+            ],
+            "googleworkspace/gws-gmail",
+            None,
+        ),
+        google_workspace_plugin(
+            "google-drive",
+            "Google Drive",
+            "Official Google Drive remote MCP server for searching files, reading metadata, and organizing folders.",
+            "https://drivemcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/drive.readonly",
+                "https://www.googleapis.com/auth/drive.file",
+            ],
+            "googleworkspace/gws-drive",
+            None,
+        ),
+        google_workspace_plugin(
+            "google-docs",
+            "Google Docs",
+            "Official Google Docs remote MCP server for reading, creating, and editing documents.",
+            "https://docsmcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/drive.readonly",
+                "https://www.googleapis.com/auth/drive.file",
+                "https://www.googleapis.com/auth/documents.readonly",
+                "https://www.googleapis.com/auth/documents",
+            ],
+            "googleworkspace/gws-docs",
+            None,
+        ),
+        google_workspace_plugin(
+            "google-sheets",
+            "Google Sheets",
+            "Official Google Sheets remote MCP server for reading ranges, updating cells, and appending spreadsheet rows.",
+            "https://sheetsmcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/drive.readonly",
+                "https://www.googleapis.com/auth/drive.file",
+                "https://www.googleapis.com/auth/spreadsheets.readonly",
+                "https://www.googleapis.com/auth/spreadsheets",
+            ],
+            "googleworkspace/gws-sheets",
+            None,
+        ),
+        google_workspace_plugin(
+            "google-slides",
+            "Google Slides",
+            "Official Google Slides remote MCP server for inspecting presentations, speaker notes, and slide edits.",
+            "https://slidesmcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/drive.readonly",
+                "https://www.googleapis.com/auth/drive.file",
+                "https://www.googleapis.com/auth/presentations.readonly",
+                "https://www.googleapis.com/auth/presentations",
+            ],
+            "googleworkspace/gws-slides",
+            None,
+        ),
+        google_workspace_plugin(
+            "google-calendar",
+            "Google Calendar",
+            "Official Google Calendar remote MCP server for availability checks, events, and scheduling meetings.",
+            "https://calendarmcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+                "https://www.googleapis.com/auth/calendar.events.freebusy",
+                "https://www.googleapis.com/auth/calendar.events.readonly",
+                "https://www.googleapis.com/auth/calendar.events",
+            ],
+            "googleworkspace/gws-calendar",
+            None,
+        ),
+        google_workspace_plugin(
+            "google-chat",
+            "Google Chat",
+            "Official Google Chat remote MCP server for spaces, thread search, memberships, and sending messages.",
+            "https://chatmcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/chat.spaces.readonly",
+                "https://www.googleapis.com/auth/chat.memberships.readonly",
+                "https://www.googleapis.com/auth/chat.messages.readonly",
+                "https://www.googleapis.com/auth/chat.messages.create",
+                "https://www.googleapis.com/auth/chat.users.readstate",
+                "https://www.googleapis.com/auth/chat.users.spacesettings",
+            ],
+            "googleworkspace/gws-chat",
+            Some("Note: For write operations (sending messages), also configure the Chat app in Google Cloud Console > Google Chat API > Configuration."),
+        ),
+        google_workspace_plugin(
+            "google-tasks",
+            "Google Tasks",
+            "Official Google Tasks remote MCP server for managing task lists, due dates, and action items.",
+            "https://tasksmcp.googleapis.com/mcp/v1self",
+            &[
+                "https://www.googleapis.com/auth/tasks.readonly",
+                "https://www.googleapis.com/auth/tasks",
+            ],
+            "googleworkspace/gws-tasks",
+            None,
+        ),
+        google_workspace_plugin(
+            "google-people",
+            "Google People",
+            "Official Google People remote MCP server for Workspace directory profiles and read-only contacts.",
+            "https://people.googleapis.com/mcp/v1",
+            &[
+                "https://www.googleapis.com/auth/directory.readonly",
+                "https://www.googleapis.com/auth/userinfo.profile",
+                "https://www.googleapis.com/auth/contacts.readonly",
+            ],
+            "googleworkspace/gws-people",
+            None,
+        ),
         // =====================================================================
         // GITLAB & VERIFIED REMOTE ECOSYSTEM MCP SERVERS
         // =====================================================================

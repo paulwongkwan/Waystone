@@ -3,11 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
-use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-};
 
 use crate::config::waystone_data_dir;
 
@@ -52,7 +47,7 @@ impl SecretVault {
             if cipher.is_empty() {
                 BTreeMap::new()
             } else {
-                let plain = dpapi_unprotect(&cipher)?;
+                let plain = vault_unprotect(&path, &cipher)?;
                 serde_json::from_slice(&plain).unwrap_or_default()
             }
         } else {
@@ -191,9 +186,14 @@ impl SecretVault {
             std::fs::create_dir_all(parent)?;
         }
         let plain = serde_json::to_vec(map)?;
-        let cipher = dpapi_protect(&plain)?;
+        let cipher = vault_protect(path, &plain)?;
         let tmp = path.with_extension("bin.tmp");
         std::fs::write(&tmp, cipher)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
         if path.exists() {
             std::fs::remove_file(path)?;
         }
@@ -202,8 +202,25 @@ impl SecretVault {
     }
 }
 
+#[cfg(windows)]
+fn vault_protect(_vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
+    dpapi_protect(plain)
+}
+
+#[cfg(windows)]
+fn vault_unprotect(_vault_path: &Path, cipher: &[u8]) -> Result<Vec<u8>> {
+    dpapi_unprotect(cipher)
+}
+
 /// Encrypt bytes with Windows DPAPI for the current user and free native allocations.
+#[cfg(windows)]
 pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
     let input = CRYPT_INTEGER_BLOB {
         cbData: plain.len() as u32,
         pbData: plain.as_ptr() as *mut u8,
@@ -231,7 +248,13 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Decrypt bytes encrypted by `dpapi_protect` and free native allocations.
+#[cfg(windows)]
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
     let input = CRYPT_INTEGER_BLOB {
         cbData: cipher.len() as u32,
         pbData: cipher.as_ptr() as *mut u8,
@@ -255,6 +278,107 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
         let _ = LocalFree(HLOCAL(output.pbData as *mut _));
         Ok(result)
     }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_VAULT_MAGIC: &[u8; 4] = b"WSV1";
+
+#[cfg(target_os = "macos")]
+fn load_or_create_macos_key(vault_path: &Path) -> Result<[u8; 32]> {
+    use rand::RngCore;
+    use std::os::unix::fs::PermissionsExt;
+
+    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    if !use_sandbox_file {
+        const SERVICE: &str = "com.waystone.gateway";
+        const ACCOUNT: &str = "vault-master-key";
+        if let Ok(existing) =
+            security_framework::passwords::generic_password(SERVICE, ACCOUNT)
+        {
+            if existing.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&existing);
+                return Ok(key);
+            }
+        }
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        if security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, &key).is_ok() {
+            return Ok(key);
+        }
+    }
+
+    let key_path = vault_path.with_extension("key");
+    if key_path.exists() {
+        let bytes = std::fs::read(&key_path)?;
+        if bytes.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(key);
+        }
+    }
+    if let Some(parent) = key_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    std::fs::write(&key_path, key)?;
+    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    Ok(key)
+}
+
+#[cfg(target_os = "macos")]
+fn vault_protect(vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
+    use rand::RngCore;
+
+    let key = load_or_create_macos_key(vault_path)?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plain)
+        .map_err(|_| anyhow::anyhow!("macOS vault AES-GCM encryption failed"))?;
+
+    let mut out = Vec::with_capacity(MACOS_VAULT_MAGIC.len() + nonce_bytes.len() + ct.len());
+    out.extend_from_slice(MACOS_VAULT_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn vault_unprotect(vault_path: &Path, cipher_bytes: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
+
+    if cipher_bytes.len() < 16 || &cipher_bytes[..4] != MACOS_VAULT_MAGIC {
+        anyhow::bail!("Corrupted or unrecognized macOS secret vault format");
+    }
+    let key = load_or_create_macos_key(vault_path)?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
+    let nonce = Nonce::from_slice(&cipher_bytes[4..16]);
+    cipher
+        .decrypt(nonce, &cipher_bytes[16..])
+        .map_err(|_| anyhow::anyhow!("macOS vault decryption failed (Keychain key mismatch)"))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn vault_protect(_vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
+    Ok(plain.to_vec())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn vault_unprotect(_vault_path: &Path, cipher: &[u8]) -> Result<Vec<u8>> {
+    Ok(cipher.to_vec())
 }
 
 #[cfg(test)]

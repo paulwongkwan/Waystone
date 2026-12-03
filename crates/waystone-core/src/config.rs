@@ -126,14 +126,38 @@ impl Default for AppConfig {
     }
 }
 
-/// Returns the default `%APPDATA%\Waystone` base directory (without overriding).
+/// Returns the user's home directory (`USERPROFILE` on Windows, `HOME` on macOS/Unix).
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    }
+}
+
+/// Returns the default Waystone application data directory
+/// (`%APPDATA%\Waystone` on Windows, `~/Library/Application Support/Waystone` on macOS).
 pub fn default_appdata_dir() -> PathBuf {
+    #[cfg(windows)]
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|u| PathBuf::from(u).join("AppData").join("Roaming"))
-        })
+        .or_else(|| home_dir().map(|u| u.join("AppData").join("Roaming")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(target_os = "macos")]
+    let base = home_dir()
+        .map(|h| h.join("Library").join("Application Support"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("Waystone")
 }
@@ -186,8 +210,7 @@ pub fn waystone_data_dir() -> PathBuf {
 
 pub fn default_skill_dirs() -> Vec<String> {
     let mut dirs = vec![waystone_data_dir().join("skills").to_string_lossy().into_owned()];
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let home = PathBuf::from(profile);
+    if let Some(home) = home_dir() {
         dirs.push(home.join(".agents").join("skills").to_string_lossy().into_owned());
         dirs.push(home.join(".claude").join("skills").to_string_lossy().into_owned());
         dirs.push(
@@ -203,8 +226,7 @@ pub fn default_skill_dirs() -> Vec<String> {
 
 pub fn default_allowed_dirs() -> Vec<String> {
     let mut dirs = Vec::new();
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let home = PathBuf::from(profile);
+    if let Some(home) = home_dir() {
         let docs = home.join("Documents");
         if docs.exists() {
             dirs.push(docs.to_string_lossy().into_owned());
