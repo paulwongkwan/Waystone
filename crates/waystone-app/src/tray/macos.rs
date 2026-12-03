@@ -45,8 +45,8 @@ fn decode_tray_icon() -> Option<Icon> {
         png::ColorType::Rgb => {
             let src = &buf[..info.buffer_size()];
             let mut out = Vec::with_capacity((src.len() / 3) * 4);
-            for chunk in src.chunks_exact(3) {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            for &[r, g, b] in src.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
             }
             out
         }
