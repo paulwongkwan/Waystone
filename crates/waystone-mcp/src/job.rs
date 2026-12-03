@@ -399,7 +399,9 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::write(bin_dir.join("npx"), "#!/bin/sh\n").unwrap();
 
-        let found = resolve_command_in_path("npx", "/usr/bin:/bin", &[bin_dir.clone()]).unwrap();
+        let found =
+            resolve_command_in_path("npx", "/usr/bin:/bin", std::slice::from_ref(&bin_dir))
+                .unwrap();
         assert_eq!(found, bin_dir.join("npx"));
     }
 }
