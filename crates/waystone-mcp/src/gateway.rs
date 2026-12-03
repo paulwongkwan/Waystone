@@ -935,19 +935,88 @@ impl McpGateway {
             anyhow::bail!("Plugin `{plugin_id}` does not use OAuth2");
         };
 
-        let cid = user_cfg.oauth_client_id.as_deref().or(client_id.as_deref());
+        let cid = self.resolved_oauth_client_id_with(plugin_id, &cfg, &user_cfg, client_id.as_deref());
+        let csec = self.resolved_oauth_client_secret(plugin_id);
         self.oauth
             .start_chrome_login(
                 plugin_id,
                 url,
                 cfg.port,
                 scopes,
-                cid,
+                cid.as_deref(),
+                csec.as_deref(),
                 authorization_endpoint.as_deref(),
                 token_endpoint.as_deref(),
                 cfg.chrome_path.as_deref(),
             )
             .await
+    }
+
+    pub fn resolved_oauth_client_id(&self, plugin_id: &str) -> Option<String> {
+        let cfg = self.config_snapshot();
+        let user_cfg = cfg.plugins.get(plugin_id).cloned().unwrap_or_default();
+        let manifest_cid = self
+            .all_manifests_from_cfg(&cfg)
+            .into_iter()
+            .find(|m| m.id == plugin_id)
+            .and_then(|m| match m.runtime {
+                PluginRuntime::RemoteHttp {
+                    auth_mode: AuthMode::OAuth2 { client_id, .. },
+                    ..
+                } => client_id,
+                _ => None,
+            });
+        self.resolved_oauth_client_id_with(plugin_id, &cfg, &user_cfg, manifest_cid.as_deref())
+    }
+
+    fn resolved_oauth_client_id_with(
+        &self,
+        plugin_id: &str,
+        cfg: &AppConfig,
+        user_cfg: &PluginUserConfig,
+        manifest_client_id: Option<&str>,
+    ) -> Option<String> {
+        user_cfg
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                manifest_client_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| {
+                if plugin_id.starts_with("google-") {
+                    cfg.plugins
+                        .get("google-workspace")
+                        .and_then(|c| c.oauth_client_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| self.vault.get("secret:google-workspace:OAUTH_CLIENT_ID"))
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn resolved_oauth_client_secret(&self, plugin_id: &str) -> Option<String> {
+        self.vault
+            .get(&format!("oauth_client_secret:{plugin_id}"))
+            .or_else(|| {
+                if plugin_id.starts_with("google-") {
+                    self.vault.get("secret:google-workspace:OAUTH_CLIENT_SECRET")
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn has_oauth_client_secret(&self, plugin_id: &str) -> bool {
+        self.resolved_oauth_client_secret(plugin_id).is_some()
     }
 
     pub fn last_plugin_error(&self, plugin_id: &str) -> Option<String> {
@@ -1939,7 +2008,20 @@ fn parse_single_json_server(
             })
             .filter(|s| !s.is_empty());
 
-        let oauth_flag = obj.get("oauth").and_then(|v| v.as_bool()).unwrap_or(false)
+        let oauth_obj = obj.get("oauth").and_then(|v| v.as_object());
+        let oauth_client_id = oauth_obj
+            .and_then(|o| o.get("clientId").or_else(|| o.get("client_id")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let oauth_client_secret = oauth_obj
+            .and_then(|o| o.get("clientSecret").or_else(|| o.get("client_secret")))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let oauth_flag = oauth_obj.is_some()
+            || obj.get("oauth").and_then(|v| v.as_bool()).unwrap_or(false)
             || obj
                 .get("auth_mode")
                 .and_then(|v| v.as_str())
@@ -1971,9 +2053,12 @@ fn parse_single_json_server(
                 hint: format!("{sk} Bearer Token"),
             }
         } else if oauth_flag {
+            if let Some(sec) = oauth_client_secret {
+                secrets.push((format!("oauth_client_secret:{id}"), sec));
+            }
             AuthMode::OAuth2 {
                 scopes: vec![],
-                client_id: None,
+                client_id: oauth_client_id,
                 authorization_endpoint: None,
                 token_endpoint: None,
             }

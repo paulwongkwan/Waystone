@@ -4,7 +4,10 @@ pub mod models;
 pub mod search;
 pub mod secrets;
 
-pub use config::{default_allowed_dirs, waystone_data_dir, AgentPreference, AppConfig, PluginUserConfig};
+pub use config::{
+    custom_data_dir_override, default_allowed_dirs, default_appdata_dir, set_custom_data_dir,
+    waystone_data_dir, AgentPreference, AppConfig, PluginUserConfig,
+};
 pub use db::Database;
 pub use models::*;
 pub use search::{rank_documents, SearchCandidate, SearchHit};

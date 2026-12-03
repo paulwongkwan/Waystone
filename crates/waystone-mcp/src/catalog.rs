@@ -157,9 +157,141 @@ const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
         repo_rel_path: "mongodb-atlas/SKILL.md",
         markdown: include_str!("../../../assets/default-plugins/mongodb-atlas/SKILL.md"),
     },
+    EmbeddedSkill {
+        plugin_id: "google-gmail",
+        rel_dir: "google-gmail-ops",
+        repo_rel_path: "google-gmail/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-gmail/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-drive",
+        rel_dir: "google-drive-ops",
+        repo_rel_path: "google-drive/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-drive/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-docs",
+        rel_dir: "google-docs-ops",
+        repo_rel_path: "google-docs/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-docs/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-sheets",
+        rel_dir: "google-sheets-ops",
+        repo_rel_path: "google-sheets/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-sheets/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-slides",
+        rel_dir: "google-slides-ops",
+        repo_rel_path: "google-slides/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-slides/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-calendar",
+        rel_dir: "google-calendar-ops",
+        repo_rel_path: "google-calendar/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-calendar/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-chat",
+        rel_dir: "google-chat-ops",
+        repo_rel_path: "google-chat/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-chat/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-tasks",
+        rel_dir: "google-tasks-ops",
+        repo_rel_path: "google-tasks/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-tasks/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "google-people",
+        rel_dir: "google-people-ops",
+        repo_rel_path: "google-people/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/google-people/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "gitlab",
+        rel_dir: "gitlab-dev-workflow",
+        repo_rel_path: "gitlab/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/gitlab/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "anthropic-docs",
+        rel_dir: "anthropic-docs-lookup",
+        repo_rel_path: "anthropic-docs/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/anthropic-docs/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "deepwiki",
+        rel_dir: "deepwiki-repo-research",
+        repo_rel_path: "deepwiki/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/deepwiki/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "atlassian",
+        rel_dir: "atlassian-jira-confluence",
+        repo_rel_path: "atlassian/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/atlassian/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "vercel",
+        rel_dir: "vercel-deploy-ops",
+        repo_rel_path: "vercel/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/vercel/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "clickup",
+        rel_dir: "clickup-task-workflow",
+        repo_rel_path: "clickup/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/clickup/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "intercom",
+        rel_dir: "intercom-support-triage",
+        repo_rel_path: "intercom/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/intercom/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "posthog",
+        rel_dir: "posthog-analytics-ops",
+        repo_rel_path: "posthog/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/posthog/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "paypal",
+        rel_dir: "paypal-commerce-ops",
+        repo_rel_path: "paypal/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/paypal/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "square",
+        rel_dir: "square-payments-ops",
+        repo_rel_path: "square/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/square/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "neon",
+        rel_dir: "neon-postgres-ops",
+        repo_rel_path: "neon/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/neon/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "prisma",
+        rel_dir: "prisma-database-ops",
+        repo_rel_path: "prisma/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/prisma/SKILL.md"),
+    },
+    EmbeddedSkill {
+        plugin_id: "webflow",
+        rel_dir: "webflow-site-ops",
+        repo_rel_path: "webflow/SKILL.md",
+        markdown: include_str!("../../../assets/default-plugins/webflow/SKILL.md"),
+    },
 ];
 
-/// Returns the 23 verified Docker-MCP-Toolkit-style plugins for native Windows.
+/// Returns the 45 curated official MCP servers for native Windows.
 pub fn default_plugins() -> Vec<PluginManifest> {
     vec![
         PluginManifest {
@@ -603,6 +735,545 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             setup_url: Some("https://cloud.mongodb.com".into()),
             secret_required: true,
         },
+        // =====================================================================
+        // GOOGLE WORKSPACE OFFICIAL REMOTE MCP SERVERS
+        // =====================================================================
+        PluginManifest {
+            id: "google-gmail".into(),
+            name: "Gmail".into(),
+            description: "Official Google Gmail remote MCP server for searching, reading, labeling, and drafting emails.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://gmailmcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/gmail.readonly".into(),
+                        "https://www.googleapis.com/auth/gmail.compose".into(),
+                        "https://www.googleapis.com/auth/gmail.modify".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-gmail-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-drive".into(),
+            name: "Google Drive".into(),
+            description: "Official Google Drive remote MCP server for searching files, reading metadata, and organizing folders.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://drivemcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/drive.readonly".into(),
+                        "https://www.googleapis.com/auth/drive.file".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-drive-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-docs".into(),
+            name: "Google Docs".into(),
+            description: "Official Google Docs remote MCP server for reading, creating, and editing documents.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://docsmcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/drive.readonly".into(),
+                        "https://www.googleapis.com/auth/drive.file".into(),
+                        "https://www.googleapis.com/auth/documents.readonly".into(),
+                        "https://www.googleapis.com/auth/documents".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-docs-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-sheets".into(),
+            name: "Google Sheets".into(),
+            description: "Official Google Sheets remote MCP server for reading ranges, updating cells, and appending spreadsheet rows.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://sheetsmcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/drive.readonly".into(),
+                        "https://www.googleapis.com/auth/drive.file".into(),
+                        "https://www.googleapis.com/auth/spreadsheets.readonly".into(),
+                        "https://www.googleapis.com/auth/spreadsheets".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-sheets-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-slides".into(),
+            name: "Google Slides".into(),
+            description: "Official Google Slides remote MCP server for inspecting presentations, speaker notes, and slide edits.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://slidesmcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/drive.readonly".into(),
+                        "https://www.googleapis.com/auth/drive.file".into(),
+                        "https://www.googleapis.com/auth/presentations.readonly".into(),
+                        "https://www.googleapis.com/auth/presentations".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-slides-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-calendar".into(),
+            name: "Google Calendar".into(),
+            description: "Official Google Calendar remote MCP server for availability checks, events, and scheduling meetings.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://calendarmcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/calendar.calendarlist.readonly".into(),
+                        "https://www.googleapis.com/auth/calendar.events.freebusy".into(),
+                        "https://www.googleapis.com/auth/calendar.events.readonly".into(),
+                        "https://www.googleapis.com/auth/calendar.events".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-calendar-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-chat".into(),
+            name: "Google Chat".into(),
+            description: "Official Google Chat remote MCP server for spaces, thread search, memberships, and sending messages.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://chatmcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/chat.spaces.readonly".into(),
+                        "https://www.googleapis.com/auth/chat.memberships.readonly".into(),
+                        "https://www.googleapis.com/auth/chat.messages.readonly".into(),
+                        "https://www.googleapis.com/auth/chat.messages.create".into(),
+                        "https://www.googleapis.com/auth/chat.users.readstate".into(),
+                        "https://www.googleapis.com/auth/chat.users.spacesettings".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-chat-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback. For write operations (sending messages), also configure the Chat app in Google Cloud Console > Google Chat API > Configuration.\n3. Paste your shared Google OAuth Client ID and Client Secret below, click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-tasks".into(),
+            name: "Google Tasks".into(),
+            description: "Official Google Tasks remote MCP server for managing task lists, due dates, and action items.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://tasksmcp.googleapis.com/mcp/v1self".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/tasks.readonly".into(),
+                        "https://www.googleapis.com/auth/tasks".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-tasks-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "google-people".into(),
+            name: "Google People".into(),
+            description: "Official Google People remote MCP server for Workspace directory profiles and read-only contacts.".into(),
+            category: "Workspace".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://people.googleapis.com/mcp/v1".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![
+                        "https://www.googleapis.com/auth/directory.readonly".into(),
+                        "https://www.googleapis.com/auth/userinfo.profile".into(),
+                        "https://www.googleapis.com/auth/contacts.readonly".into(),
+                    ],
+                    client_id: None,
+                    authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/google-people-ops".into()],
+            setup_instructions: Some(
+                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+            ),
+            setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            secret_required: false,
+        },
+        // =====================================================================
+        // GITLAB & VERIFIED REMOTE ECOSYSTEM MCP SERVERS
+        // =====================================================================
+        PluginManifest {
+            id: "gitlab".into(),
+            name: "GitLab".into(),
+            description: "Official GitLab remote MCP server for repositories, issues, merge requests, and CI pipelines.".into(),
+            category: "VCS".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://gitlab.com/api/v4/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec!["mcp".into()],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/gitlab-dev-workflow".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize GitLab.com via OAuth 2.0 Dynamic Client Registration (mcp scope). Optionally enter a pre-registered OAuth Client ID/Secret or fine-grained PAT with MCP Execute permission below. For GitLab Self-Managed, add https://<host>/api/v4/mcp via '+ Add Custom Server'.".into(),
+            ),
+            setup_url: Some("https://docs.gitlab.com/user/model_context_protocol/mcp_server/".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "anthropic-docs".into(),
+            name: "Anthropic Docs".into(),
+            description: "Official Anthropic developer documentation remote MCP server for Messages API, tool use, and MCP specs.".into(),
+            category: "Docs".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://docs.claude.com/mcp".into(),
+                auth_mode: AuthMode::None,
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/anthropic-docs-lookup".into()],
+            setup_instructions: None,
+            setup_url: None,
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "deepwiki".into(),
+            name: "DeepWiki".into(),
+            description: "Public DeepWiki remote MCP server for exploring GitHub repository wikis and architecture explanations.".into(),
+            category: "Docs".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.deepwiki.com/mcp".into(),
+                auth_mode: AuthMode::None,
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/deepwiki-repo-research".into()],
+            setup_instructions: None,
+            setup_url: None,
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "atlassian".into(),
+            name: "Atlassian".into(),
+            description: "Official Atlassian remote OAuth MCP server for Jira issues, projects, and Confluence pages.".into(),
+            category: "Productivity".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.atlassian.com/v1/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/atlassian-jira-confluence".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a custom OAuth client or API token below.".into(),
+            ),
+            setup_url: Some("https://support.atlassian.com/rovo/docs/getting-started-with-the-atlassian-remote-mcp-server/".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "vercel".into(),
+            name: "Vercel".into(),
+            description: "Official Vercel remote OAuth MCP server for projects, deployments, build logs, and domains.".into(),
+            category: "Cloud".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.vercel.com".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/vercel-deploy-ops".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize Vercel via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a token below as fallback.".into(),
+            ),
+            setup_url: Some("https://vercel.com/docs/mcp/vercel-mcp".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "clickup".into(),
+            name: "ClickUp".into(),
+            description: "Official ClickUp remote OAuth MCP server for tasks, lists, spaces, and docs.".into(),
+            category: "Productivity".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.clickup.com/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/clickup-task-workflow".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize ClickUp via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure an API token below as fallback.".into(),
+            ),
+            setup_url: Some("https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "intercom".into(),
+            name: "Intercom".into(),
+            description: "Official Intercom remote OAuth MCP server for support conversations, contacts, and Help Center.".into(),
+            category: "Support".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.intercom.com/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/intercom-support-triage".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize Intercom via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a bearer token below as fallback.".into(),
+            ),
+            setup_url: Some("https://developers.intercom.com/docs/guides/mcp".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "posthog".into(),
+            name: "PostHog".into(),
+            description: "Official PostHog remote OAuth MCP server for product analytics, feature flags, and insights.".into(),
+            category: "Observability".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.posthog.com/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/posthog-analytics-ops".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize PostHog via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a personal API key below as fallback.".into(),
+            ),
+            setup_url: Some("https://posthog.com/docs/model-context-protocol".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "paypal".into(),
+            name: "PayPal".into(),
+            description: "Official PayPal remote OAuth MCP server for orders, invoices, and commerce workflows.".into(),
+            category: "Payments".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.paypal.com/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/paypal-commerce-ops".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize PayPal via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
+            ),
+            setup_url: Some("https://mcp.paypal.com/".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "square".into(),
+            name: "Square".into(),
+            description: "Official Square remote OAuth MCP server for locations, catalog items, orders, and payments.".into(),
+            category: "Payments".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.squareup.com/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/square-payments-ops".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize Square via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
+            ),
+            setup_url: Some("https://developer.squareup.com/docs/mcp".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "neon".into(),
+            name: "Neon".into(),
+            description: "Official Neon remote OAuth MCP server for serverless Postgres projects, branches, and SQL.".into(),
+            category: "Database".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.neon.tech/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/neon-postgres-ops".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize Neon via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a Neon API key below as fallback.".into(),
+            ),
+            setup_url: Some("https://neon.com/docs/ai/neon-mcp-server".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "prisma".into(),
+            name: "Prisma".into(),
+            description: "Official Prisma remote OAuth MCP server for Prisma Postgres instances, schemas, and queries.".into(),
+            category: "Database".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.prisma.io/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/prisma-database-ops".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize Prisma via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
+            ),
+            setup_url: Some("https://www.prisma.io/docs/postgres/integrations/mcp-server".into()),
+            secret_required: false,
+        },
+        PluginManifest {
+            id: "webflow".into(),
+            name: "Webflow".into(),
+            description: "Official Webflow remote OAuth MCP server for sites, CMS collections, and page workflows.".into(),
+            category: "Design".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://mcp.webflow.com/mcp".into(),
+                auth_mode: AuthMode::OAuth2 {
+                    scopes: vec![],
+                    client_id: None,
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec!["waystone/webflow-site-ops".into()],
+            setup_instructions: Some(
+                "Click 'Sign in with Chrome' to authorize Webflow via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
+            ),
+            setup_url: Some("https://developers.webflow.com/data/docs/ai-tools".into()),
+            secret_required: false,
+        },
     ]
 }
 
@@ -657,7 +1328,7 @@ mod tests {
     fn catalog_plugins_have_icons_clean_names_and_token_instructions() {
         let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/plugin-icons");
         let plugins = default_plugins();
-        assert_eq!(plugins.len(), 23);
+        assert_eq!(plugins.len(), 45);
 
         for m in plugins {
             // Clean names: never embed third-party agent names in default catalog display names

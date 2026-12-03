@@ -96,6 +96,7 @@ impl OAuthManager {
         port: u16,
         scopes: &[String],
         configured_client_id: Option<&str>,
+        configured_client_secret: Option<&str>,
         configured_auth_ep: Option<&str>,
         configured_token_ep: Option<&str>,
     ) -> Result<String> {
@@ -104,15 +105,30 @@ impl OAuthManager {
             .discover_auth_server(resource_url, configured_auth_ep, configured_token_ep)
             .await?;
 
+        let parsed_auth_ep = Url::parse(&meta.authorization_endpoint)
+            .context("Invalid OAuth authorization_endpoint URL")?;
+        let is_google_auth = parsed_auth_ep
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
+
+        let cleaned_secret = configured_client_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         let (client_id, client_secret) = if let Some(cid) = configured_client_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            (cid.to_string(), None)
+            (cid.to_string(), cleaned_secret)
         } else if let Some(reg_ep) = &meta.registration_endpoint {
             self.register_client(reg_ep, &redirect_uri)
                 .await
                 .unwrap_or_else(|_| ("waystone-desktop".to_string(), None))
+        } else if is_google_auth {
+            anyhow::bail!(
+                "Google Workspace MCP requires a Google Cloud OAuth 2.0 Client ID and Client Secret. Click 'Setup / Configure', paste your Client ID and Client Secret (shared across all Google Workspace servers), click Save, then click 'Sign in with Chrome'."
+            );
         } else {
             ("waystone-desktop".to_string(), None)
         };
@@ -121,8 +137,7 @@ impl OAuthManager {
         let code_challenge = pkce_s256(&code_verifier);
         let state = generate_random_token(32);
 
-        let mut auth_url = Url::parse(&meta.authorization_endpoint)
-            .context("Invalid OAuth authorization_endpoint URL")?;
+        let mut auth_url = parsed_auth_ep;
         {
             let mut qp = auth_url.query_pairs_mut();
             qp.append_pair("response_type", "code");
@@ -133,6 +148,10 @@ impl OAuthManager {
             qp.append_pair("state", &state);
             if !scopes.is_empty() {
                 qp.append_pair("scope", &scopes.join(" "));
+            }
+            if is_google_auth {
+                qp.append_pair("access_type", "offline");
+                qp.append_pair("prompt", "consent");
             }
         }
 
@@ -170,6 +189,7 @@ impl OAuthManager {
         port: u16,
         scopes: &[String],
         configured_client_id: Option<&str>,
+        configured_client_secret: Option<&str>,
         configured_auth_ep: Option<&str>,
         configured_token_ep: Option<&str>,
         chrome_override: Option<&str>,
@@ -181,6 +201,7 @@ impl OAuthManager {
                 port,
                 scopes,
                 configured_client_id,
+                configured_client_secret,
                 configured_auth_ep,
                 configured_token_ep,
             )
@@ -589,5 +610,76 @@ mod tests {
             Some("live_access_tok")
         );
         let _ = Query::<HashMap<String, String>>;
+    }
+
+    #[tokio::test]
+    async fn google_oauth_requires_client_id_appends_offline_params_and_sends_secret() {
+        let app = Router::new().route(
+            "/token",
+            post(|axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                assert_eq!(form.get("client_id").unwrap(), "g-client-id");
+                assert_eq!(form.get("client_secret").unwrap(), "g-client-secret");
+                Json(serde_json::json!({
+                    "access_token": "g_access",
+                    "refresh_token": "g_refresh",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mgr = OAuthManager::new(vault.clone());
+        let scopes = vec!["https://www.googleapis.com/auth/gmail.readonly".into()];
+        let auth_ep = "https://accounts.google.com/o/oauth2/v2/auth";
+        let tok_ep = format!("http://{addr}/token");
+
+        let missing_err = mgr
+            .prepare_login_flow(
+                "google-gmail",
+                "https://gmailmcp.googleapis.com/mcp/v1self",
+                47200,
+                &scopes,
+                None,
+                None,
+                Some(auth_ep),
+                Some(&tok_ep),
+            )
+            .await
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("Google Cloud OAuth 2.0 Client ID"));
+
+        let auth_url = mgr
+            .prepare_login_flow(
+                "google-gmail",
+                "https://gmailmcp.googleapis.com/mcp/v1self",
+                47200,
+                &scopes,
+                Some("g-client-id"),
+                Some("g-client-secret"),
+                Some(auth_ep),
+                Some(&tok_ep),
+            )
+            .await
+            .unwrap();
+        let parsed = Url::parse(&auth_url).unwrap();
+        let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(qp.get("access_type").map(String::as_str), Some("offline"));
+        assert_eq!(qp.get("prompt").map(String::as_str), Some("consent"));
+        assert_eq!(qp.get("client_id").map(String::as_str), Some("g-client-id"));
+
+        let state = qp.get("state").unwrap().clone();
+        let pid = mgr.handle_callback("code_g", &state).await.unwrap();
+        assert_eq!(pid, "google-gmail");
+        let saved = vault.get_oauth_token("google-gmail").unwrap();
+        assert_eq!(saved.access_token, "g_access");
+        assert_eq!(saved.refresh_token.as_deref(), Some("g_refresh"));
+        assert_eq!(saved.client_secret.as_deref(), Some("g-client-secret"));
     }
 }

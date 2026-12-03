@@ -224,6 +224,7 @@ mod tests {
                 47200,
                 &["read".into()],
                 Some("test-client"),
+                None,
                 Some(&format!("http://{mock_addr}/authorize")),
                 Some(&format!("http://{mock_addr}/token")),
             )

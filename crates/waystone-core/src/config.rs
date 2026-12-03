@@ -42,6 +42,8 @@ pub struct AppConfig {
     pub idle_timeout_secs: u64,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub dark_mode: bool,
     #[serde(default)]
     pub launch_on_startup: bool,
     #[serde(default)]
@@ -87,6 +89,7 @@ impl Default for AppConfig {
             chrome_path: None,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             minimize_to_tray: true,
+            dark_mode: true,
             launch_on_startup: false,
             watched_skill_dirs: default_skill_dirs(),
             linked_skill_urls: Vec::new(),
@@ -97,18 +100,60 @@ impl Default for AppConfig {
     }
 }
 
-/// Returns the `%APPDATA%\Waystone` base directory (creating it if missing).
+/// Returns the default `%APPDATA%\Waystone` base directory (without overriding).
+pub fn default_appdata_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|u| PathBuf::from(u).join("AppData").join("Roaming"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Waystone")
+}
+
+/// Reads an optional custom data directory override stored in `%APPDATA%\Waystone\data_dir.txt`.
+pub fn custom_data_dir_override() -> Option<String> {
+    let pointer_file = default_appdata_dir().join("data_dir.txt");
+    let raw = std::fs::read_to_string(pointer_file).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Persists (or clears when `None`/empty) the custom data directory override pointer.
+pub fn set_custom_data_dir(dir: Option<&str>) -> Result<()> {
+    let default_dir = default_appdata_dir();
+    let pointer_file = default_dir.join("data_dir.txt");
+    match dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let custom_path = PathBuf::from(custom);
+            std::fs::create_dir_all(&custom_path)?;
+            std::fs::create_dir_all(&default_dir)?;
+            std::fs::write(&pointer_file, custom)?;
+        }
+        None => {
+            if pointer_file.exists() {
+                let _ = std::fs::remove_file(&pointer_file);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the active Waystone data directory (`WAYSTONE_DATA_DIR`, custom override, or `%APPDATA%\Waystone`), creating it if missing.
 pub fn waystone_data_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("WAYSTONE_DATA_DIR") {
         let p = PathBuf::from(override_dir);
         let _ = std::fs::create_dir_all(&p);
         return p;
     }
-    let base = std::env::var_os("APPDATA")
+    let dir = custom_data_dir_override()
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("Roaming")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("Waystone");
+        .unwrap_or_else(default_appdata_dir);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
