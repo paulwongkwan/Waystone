@@ -6,7 +6,7 @@ mod stdio_bridge;
 mod tray;
 mod updater;
 
-pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.3";
+pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.4";
 
 use anyhow::Result;
 use std::sync::Arc;
