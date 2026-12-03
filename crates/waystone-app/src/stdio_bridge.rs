@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
 use std::io::{BufRead, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::time::Duration;
 use waystone_core::AppConfig;
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// Ultra-slim (<3 MB RAM) stdin/stdout JSON-RPC bridge to Waystone's local Streamable HTTP `/mcp` server.
@@ -119,12 +122,15 @@ async fn ensure_daemon_running(
         return Ok(());
     }
 
-    let exe = std::env::current_exe().context("Cannot resolve current waystone.exe path")?;
-    std::process::Command::new(exe)
-        .args(["daemon", "--port", &port.to_string()])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .context("Failed to auto-start Waystone daemon")?;
+    let exe = std::env::current_exe().context("Cannot resolve current waystone binary path")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["daemon", "--port", &port.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    cmd.spawn().context("Failed to auto-start Waystone daemon")?;
 
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(125)).await;
