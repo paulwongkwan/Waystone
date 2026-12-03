@@ -292,9 +292,9 @@ fn load_or_create_macos_key(vault_path: &Path) -> Result<[u8; 32]> {
     if !use_sandbox_file {
         const SERVICE: &str = "com.waystone.gateway";
         const ACCOUNT: &str = "vault-master-key";
-        if let Ok(existing) =
-            security_framework::passwords::generic_password(SERVICE, ACCOUNT)
-        {
+        if let Ok(existing) = security_framework::passwords::generic_password(
+            security_framework::passwords::PasswordOptions::new_generic_password(SERVICE, ACCOUNT),
+        ) {
             if existing.len() == 32 {
                 let mut key = [0u8; 32];
                 key.copy_from_slice(&existing);
