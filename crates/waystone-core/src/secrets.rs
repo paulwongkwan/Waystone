@@ -29,6 +29,8 @@ pub struct OAuthTokenBundle {
     pub client_secret: Option<String>,
     #[serde(default)]
     pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
 }
 
 /// Windows DPAPI encrypted secret store persisted to `%APPDATA%\Waystone\secrets.bin`.
@@ -90,22 +92,98 @@ impl SecretVault {
         Ok(removed)
     }
 
-    pub fn get_oauth_token(&self, plugin_id: &str) -> Option<OAuthTokenBundle> {
-        let raw = self.get(&format!("oauth:{plugin_id}"))?;
+    fn normalize_account(account: Option<&str>) -> Option<String> {
+        let trimmed = account.map(str::trim).unwrap_or("");
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            let safe: String = trimmed
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+                .collect();
+            if safe.is_empty() || safe == "default" {
+                None
+            } else {
+                Some(safe)
+            }
+        }
+    }
+
+    fn oauth_key(plugin_id: &str, account: Option<&str>) -> String {
+        match Self::normalize_account(account) {
+            Some(acct) => format!("oauth:{plugin_id}:{acct}"),
+            None => format!("oauth:{plugin_id}"),
+        }
+    }
+
+    pub fn get_oauth_token_for(
+        &self,
+        plugin_id: &str,
+        account: Option<&str>,
+    ) -> Option<OAuthTokenBundle> {
+        let raw = self.get(&Self::oauth_key(plugin_id, account))?;
         serde_json::from_str(&raw).ok()
     }
 
+    pub fn set_oauth_token_for(
+        &self,
+        plugin_id: &str,
+        account: Option<&str>,
+        bundle: &OAuthTokenBundle,
+    ) -> Result<()> {
+        let mut to_store = bundle.clone();
+        to_store.account_label = Self::normalize_account(account).or_else(|| Some("default".into()));
+        let raw = serde_json::to_string(&to_store)?;
+        self.set(Self::oauth_key(plugin_id, account), raw)
+    }
+
+    pub fn remove_oauth_token_for(&self, plugin_id: &str, account: Option<&str>) -> Result<bool> {
+        self.remove(&Self::oauth_key(plugin_id, account))
+    }
+
+    pub fn has_oauth_token_for(&self, plugin_id: &str, account: Option<&str>) -> bool {
+        self.get_oauth_token_for(plugin_id, account).is_some()
+    }
+
+    pub fn list_oauth_accounts(&self, plugin_id: &str) -> Vec<String> {
+        let legacy_key = format!("oauth:{plugin_id}");
+        let named_prefix = format!("oauth:{plugin_id}:");
+        let mut accounts = Vec::new();
+        if let Ok(guard) = self.entries.lock() {
+            if guard.contains_key(&legacy_key) {
+                accounts.push("default".to_string());
+            }
+            for k in guard.keys() {
+                if let Some(rest) = k.strip_prefix(&named_prefix) {
+                    if !rest.is_empty() && !accounts.iter().any(|a| a == rest) {
+                        accounts.push(rest.to_string());
+                    }
+                }
+            }
+        }
+        accounts.sort_by(|a, b| match (a == "default", b == "default") {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.cmp(b),
+        });
+        accounts
+    }
+
+    pub fn get_oauth_token(&self, plugin_id: &str) -> Option<OAuthTokenBundle> {
+        self.get_oauth_token_for(plugin_id, None)
+    }
+
     pub fn set_oauth_token(&self, plugin_id: &str, bundle: &OAuthTokenBundle) -> Result<()> {
-        let raw = serde_json::to_string(bundle)?;
-        self.set(format!("oauth:{plugin_id}"), raw)
+        self.set_oauth_token_for(plugin_id, None, bundle)
     }
 
     pub fn remove_oauth_token(&self, plugin_id: &str) -> Result<bool> {
-        self.remove(&format!("oauth:{plugin_id}"))
+        self.remove_oauth_token_for(plugin_id, None)
     }
 
     pub fn has_oauth_token(&self, plugin_id: &str) -> bool {
-        self.get_oauth_token(plugin_id).is_some()
+        !self.list_oauth_accounts(plugin_id).is_empty()
     }
 
     fn persist(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
@@ -198,6 +276,7 @@ mod tests {
             client_id: Some("cid_1".into()),
             client_secret: None,
             token_endpoint: Some("https://example.com/token".into()),
+            account_label: None,
         };
         vault.set_oauth_token("linear", &bundle).unwrap();
 
@@ -207,5 +286,38 @@ mod tests {
         assert_eq!(loaded.refresh_token.as_deref(), Some("ref_xyz789"));
         assert!(reopened.remove_oauth_token("linear").unwrap());
         assert!(!reopened.has_oauth_token("linear"));
+
+        let work_bundle = OAuthTokenBundle {
+            access_token: "tok_work".into(),
+            ..bundle.clone()
+        };
+        let personal_bundle = OAuthTokenBundle {
+            access_token: "tok_personal".into(),
+            ..bundle
+        };
+        reopened
+            .set_oauth_token_for("google-gmail", Some("work"), &work_bundle)
+            .unwrap();
+        reopened
+            .set_oauth_token_for("google-gmail", Some("personal"), &personal_bundle)
+            .unwrap();
+        assert_eq!(
+            reopened.list_oauth_accounts("google-gmail"),
+            vec!["personal".to_string(), "work".to_string()]
+        );
+        assert_eq!(
+            reopened
+                .get_oauth_token_for("google-gmail", Some("work"))
+                .unwrap()
+                .access_token,
+            "tok_work"
+        );
+        assert!(reopened
+            .remove_oauth_token_for("google-gmail", Some("personal"))
+            .unwrap());
+        assert_eq!(
+            reopened.list_oauth_accounts("google-gmail"),
+            vec!["work".to_string()]
+        );
     }
 }

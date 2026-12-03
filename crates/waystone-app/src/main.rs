@@ -3,6 +3,9 @@
 mod gui;
 mod stdio_bridge;
 mod tray;
+mod updater;
+
+pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.3";
 
 use anyhow::Result;
 use std::sync::Arc;

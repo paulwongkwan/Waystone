@@ -19,6 +19,7 @@ use windows::Win32::System::Registry::{
 #[derive(Debug, Clone)]
 pub struct PendingOAuth {
     pub plugin_id: String,
+    pub account: Option<String>,
     pub code_verifier: String,
     pub token_endpoint: String,
     pub client_id: String,
@@ -92,6 +93,33 @@ impl OAuthManager {
     pub async fn prepare_login_flow(
         &self,
         plugin_id: &str,
+        resource_url: &str,
+        port: u16,
+        scopes: &[String],
+        configured_client_id: Option<&str>,
+        configured_client_secret: Option<&str>,
+        configured_auth_ep: Option<&str>,
+        configured_token_ep: Option<&str>,
+    ) -> Result<String> {
+        self.prepare_login_flow_for_account(
+            plugin_id,
+            None,
+            resource_url,
+            port,
+            scopes,
+            configured_client_id,
+            configured_client_secret,
+            configured_auth_ep,
+            configured_token_ep,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_login_flow_for_account(
+        &self,
+        plugin_id: &str,
+        account: Option<&str>,
         resource_url: &str,
         port: u16,
         scopes: &[String],
@@ -182,10 +210,15 @@ impl OAuthManager {
                 .map_err(|_| anyhow::anyhow!("OAuth pending lock poisoned"))?;
             // Purge expired pending flows (> 10 minutes).
             guard.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(600));
+            let account_clean = account
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             guard.insert(
                 state,
                 PendingOAuth {
                     plugin_id: plugin_id.to_string(),
+                    account: account_clean,
                     code_verifier,
                     token_endpoint: meta.token_endpoint,
                     client_id,
@@ -214,9 +247,39 @@ impl OAuthManager {
         configured_token_ep: Option<&str>,
         chrome_override: Option<&str>,
     ) -> Result<String> {
+        self.start_chrome_login_for_account(
+            plugin_id,
+            None,
+            resource_url,
+            port,
+            scopes,
+            configured_client_id,
+            configured_client_secret,
+            configured_auth_ep,
+            configured_token_ep,
+            chrome_override,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_chrome_login_for_account(
+        &self,
+        plugin_id: &str,
+        account: Option<&str>,
+        resource_url: &str,
+        port: u16,
+        scopes: &[String],
+        configured_client_id: Option<&str>,
+        configured_client_secret: Option<&str>,
+        configured_auth_ep: Option<&str>,
+        configured_token_ep: Option<&str>,
+        chrome_override: Option<&str>,
+    ) -> Result<String> {
         let auth_url_str = self
-            .prepare_login_flow(
+            .prepare_login_flow_for_account(
                 plugin_id,
+                account,
                 resource_url,
                 port,
                 scopes,
@@ -285,15 +348,29 @@ impl OAuthManager {
             client_id: Some(pending.client_id),
             client_secret: pending.client_secret,
             token_endpoint: Some(pending.token_endpoint),
+            account_label: pending.account.clone(),
         };
 
-        self.vault.set_oauth_token(&pending.plugin_id, &bundle)?;
+        self.vault.set_oauth_token_for(
+            &pending.plugin_id,
+            pending.account.as_deref(),
+            &bundle,
+        )?;
         Ok(pending.plugin_id)
     }
 
     /// Returns a valid access token for `plugin_id`, refreshing automatically if near expiry.
     pub async fn get_valid_access_token(&self, plugin_id: &str) -> Result<Option<String>> {
-        let Some(bundle) = self.vault.get_oauth_token(plugin_id) else {
+        self.get_valid_access_token_for(plugin_id, None).await
+    }
+
+    /// Returns a valid access token for a specific named account of `plugin_id`.
+    pub async fn get_valid_access_token_for(
+        &self,
+        plugin_id: &str,
+        account: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(bundle) = self.vault.get_oauth_token_for(plugin_id, account) else {
             return Ok(None);
         };
         let needs_refresh = bundle
@@ -339,8 +416,11 @@ impl OAuthManager {
                             client_id: bundle.client_id,
                             client_secret: bundle.client_secret,
                             token_endpoint: bundle.token_endpoint,
+                            account_label: bundle.account_label,
                         };
-                        let _ = self.vault.set_oauth_token(plugin_id, &new_bundle);
+                        let _ = self
+                            .vault
+                            .set_oauth_token_for(plugin_id, account, &new_bundle);
                         return Ok(Some(tok.access_token));
                     }
                 }
@@ -637,6 +717,7 @@ mod tests {
                 "state_xyz".into(),
                 PendingOAuth {
                     plugin_id: "linear".into(),
+                    account: None,
                     code_verifier: "verifier_abc".into(),
                     token_endpoint: format!("http://{addr}/token"),
                     client_id: "cid".into(),
@@ -823,5 +904,98 @@ mod tests {
 
         let flat_missing_secret = r#"{"client_id":"cid-3"}"#;
         assert!(parse_google_oauth_client_json(flat_missing_secret).is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_account_oauth_callbacks_isolate_tokens_by_label() {
+        let app = Router::new().route(
+            "/token",
+            post(|axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                let code = form.get("code").cloned().unwrap_or_default();
+                let tok = if code == "code_work" {
+                    "tok_work_live"
+                } else {
+                    "tok_personal_live"
+                };
+                Json(serde_json::json!({
+                    "access_token": tok,
+                    "refresh_token": format!("ref_{code}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mgr = OAuthManager::new(vault.clone());
+        let scopes = vec!["https://www.googleapis.com/auth/gmail.readonly".into()];
+        let relay_ep = format!("http://{addr}/token");
+
+        let url_work = mgr
+            .prepare_login_flow_for_account(
+                "google-gmail",
+                Some("work"),
+                "https://gmailmcp.googleapis.com/mcp/v1self",
+                47200,
+                &scopes,
+                Some("cid"),
+                None,
+                Some("https://accounts.google.com/o/oauth2/v2/auth"),
+                Some(&relay_ep),
+            )
+            .await
+            .unwrap();
+        let state_work = Url::parse(&url_work)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        mgr.handle_callback("code_work", &state_work).await.unwrap();
+
+        let url_pers = mgr
+            .prepare_login_flow_for_account(
+                "google-gmail",
+                Some("personal"),
+                "https://gmailmcp.googleapis.com/mcp/v1self",
+                47200,
+                &scopes,
+                Some("cid"),
+                None,
+                Some("https://accounts.google.com/o/oauth2/v2/auth"),
+                Some(&relay_ep),
+            )
+            .await
+            .unwrap();
+        let state_pers = Url::parse(&url_pers)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        mgr.handle_callback("code_personal", &state_pers).await.unwrap();
+
+        assert_eq!(
+            mgr.get_valid_access_token_for("google-gmail", Some("work"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("tok_work_live")
+        );
+        assert_eq!(
+            mgr.get_valid_access_token_for("google-gmail", Some("personal"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("tok_personal_live")
+        );
     }
 }

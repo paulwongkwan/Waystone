@@ -36,7 +36,7 @@ impl StdioClient {
         let stdout = child.stdout.take().context("Missing child stdout")?;
         let stderr = child.stderr.take();
 
-        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(50)));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(200)));
         let stderr_done_flag = Arc::new(AtomicBool::new(stderr.is_none()));
         let stderr_done = Arc::new(Notify::new());
         if let Some(err_stream) = stderr {
@@ -46,11 +46,12 @@ impl StdioClient {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err_stream).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    let stamped = format!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), line);
                     let mut guard = buf.lock().await;
-                    if guard.len() >= 50 {
+                    if guard.len() >= 200 {
                         guard.pop_front();
                     }
-                    guard.push_back(line);
+                    guard.push_back(stamped);
                 }
                 done_flag.store(true, Ordering::Release);
                 done_notify.notify_waiters();
@@ -121,6 +122,10 @@ impl StdioClient {
         self.broken.store(true, Ordering::Release);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
+    }
+
+    pub async fn stderr_lines(&self) -> Vec<String> {
+        self.stderr_tail.lock().await.iter().cloned().collect()
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {

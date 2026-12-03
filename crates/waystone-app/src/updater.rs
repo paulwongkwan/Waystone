@@ -1,0 +1,265 @@
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const RELEASES_LATEST_API: &str =
+    "https://api.github.com/repos/paulwongkwan/Waystone/releases/latest";
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub tag: String,
+    pub release_url: String,
+    pub notes_preview: String,
+    pub installer_name: String,
+    pub installer_url: String,
+    pub checksums_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateCheckResult {
+    UpToDate { latest: String },
+    Available(UpdateInfo),
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    /// `(rank, num)` where `beta` < `rc` < stable (`None`).
+    prerelease: Option<(u8, u64)>,
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let (base, pre) = match trimmed.split_once('-') {
+        Some((b, p)) => (b, Some(p)),
+        None => (trimmed, None),
+    };
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    let prerelease = pre.map(|p| {
+        let low = p.to_ascii_lowercase();
+        if let Some(num) = low.strip_prefix("beta.") {
+            (1u8, num.parse().unwrap_or(0))
+        } else if let Some(num) = low.strip_prefix("rc.") {
+            (2u8, num.parse().unwrap_or(0))
+        } else if let Some(num) = low.strip_prefix("alpha.") {
+            (0u8, num.parse().unwrap_or(0))
+        } else {
+            (0u8, 0)
+        }
+    });
+    Some(ParsedVersion {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+/// Returns true when `latest` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let (Some(cur), Some(lat)) = (parse_version(current), parse_version(latest)) else {
+        return false;
+    };
+    if (lat.major, lat.minor, lat.patch) != (cur.major, cur.minor, cur.patch) {
+        return (lat.major, lat.minor, lat.patch) > (cur.major, cur.minor, cur.patch);
+    }
+    match (cur.prerelease, lat.prerelease) {
+        // Stable is newer than prerelease on the same base version
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => false,
+        (Some(cp), Some(lp)) => lp > cp,
+    }
+}
+
+/// Parses a SHA-256 hex digest from `SHA256SUMS.txt` matching `filename`.
+pub fn parse_sha256_for_file(checksums_text: &str, filename: &str) -> Option<String> {
+    for line in checksums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let target = parts.next()?.trim_start_matches('*');
+        if target.eq_ignore_ascii_case(filename)
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Verifies `bytes` against an expected lowercase/uppercase SHA-256 hex string.
+pub fn verify_bytes_sha256(bytes: &[u8], expected_hex: &str) -> bool {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    actual.eq_ignore_ascii_case(expected_hex.trim())
+}
+
+/// Checks GitHub `releases/latest` for a newer Waystone release.
+pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResult> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Waystone-Updater/0.1")
+        .build()?;
+
+    let rel: GhRelease = client
+        .get(RELEASES_LATEST_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("Failed reaching GitHub Releases API")?
+        .error_for_status()
+        .context("GitHub Releases API returned error status")?
+        .json()
+        .await
+        .context("Invalid JSON from GitHub Releases API")?;
+
+    if !is_newer_version(current_version, &rel.tag_name) {
+        return Ok(UpdateCheckResult::UpToDate {
+            latest: rel.tag_name,
+        });
+    }
+
+    let installer = rel
+        .assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with("-x64-setup.exe"))
+        .context("Latest release is missing a Windows x64 setup.exe asset")?;
+    let checksums = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .context("Latest release is missing SHA256SUMS.txt")?;
+
+    let preview: String = rel
+        .body
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('<'))
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(UpdateCheckResult::Available(UpdateInfo {
+        tag: rel.tag_name,
+        release_url: rel.html_url,
+        notes_preview: preview,
+        installer_name: installer.name.clone(),
+        installer_url: installer.browser_download_url.clone(),
+        checksums_url: checksums.browser_download_url.clone(),
+    }))
+}
+
+/// Downloads `SHA256SUMS.txt` and the setup executable to `%TEMP%\Waystone-Updates\`,
+/// verifies its SHA-256 digest before returning the local installer path, and cleans up on mismatch.
+pub async fn download_and_verify_installer(info: &UpdateInfo) -> Result<PathBuf> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("Waystone-Updater/0.1")
+        .build()?;
+
+    let sums_text = client
+        .get(&info.checksums_url)
+        .send()
+        .await
+        .context("Failed downloading SHA256SUMS.txt")?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    let expected_hash = parse_sha256_for_file(&sums_text, &info.installer_name)
+        .with_context(|| format!("No SHA-256 checksum entry found for {}", info.installer_name))?;
+
+    let installer_bytes = client
+        .get(&info.installer_url)
+        .send()
+        .await
+        .context("Failed downloading installer")?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    if !verify_bytes_sha256(&installer_bytes, &expected_hash) {
+        anyhow::bail!(
+            "SHA-256 verification failed for {}! Aborting update installation.",
+            info.installer_name
+        );
+    }
+
+    let safe_name: String = info
+        .installer_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let updates_dir = std::env::temp_dir().join("Waystone-Updates");
+    std::fs::create_dir_all(&updates_dir)?;
+    let out_path = updates_dir.join(safe_name);
+    if let Err(err) = std::fs::write(&out_path, &installer_bytes) {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(err.into());
+    }
+    Ok(out_path)
+}
+
+pub fn launch_installer(path: &Path) -> Result<()> {
+    std::process::Command::new(path)
+        .spawn()
+        .with_context(|| format!("Failed launching installer {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_comparison_handles_beta_rc_and_stable() {
+        assert!(!is_newer_version("0.1.0-beta.2", "v0.1.0-beta.2"));
+        assert!(!is_newer_version("0.1.0-beta.2", "v0.1.0-beta.1"));
+        assert!(is_newer_version("0.1.0-beta.2", "v0.1.0-beta.3"));
+        assert!(is_newer_version("0.1.0-beta.2", "v0.1.0-rc.1"));
+        assert!(is_newer_version("0.1.0-beta.2", "v0.1.0"));
+        assert!(is_newer_version("0.1.0-beta.2", "v0.2.0-beta.1"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0-beta.9"));
+    }
+
+    #[test]
+    fn parses_checksum_and_verifies_sha256_bytes() {
+        let sums = "909d2c1a357dcdd41f5bd4ab3e477d4ede41ec5ac7c2dcb030dee01b2105dec3  Waystone-0.1.0-beta.2-x64-setup.exe\r\n";
+        let found = parse_sha256_for_file(sums, "Waystone-0.1.0-beta.2-x64-setup.exe").unwrap();
+        assert_eq!(
+            found,
+            "909d2c1a357dcdd41f5bd4ab3e477d4ede41ec5ac7c2dcb030dee01b2105dec3"
+        );
+
+        let payload = b"waystone-installer-payload";
+        let digest = format!("{:x}", Sha256::digest(payload));
+        assert!(verify_bytes_sha256(payload, &digest.to_uppercase()));
+        assert!(!verify_bytes_sha256(b"tampered", &digest));
+    }
+}

@@ -1,5 +1,5 @@
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::runtime::Handle;
@@ -12,7 +12,8 @@ use waystone_core::{
     AgentTransport, AuthMode, PluginManifest, PluginRuntime, SkillDetail,
 };
 use waystone_mcp::{
-    detect_chrome_path, launch_in_chrome, parse_google_oauth_client_json, McpGateway,
+    detect_chrome_path, is_write_or_destructive_tool, launch_in_chrome,
+    parse_google_oauth_client_json, sample_arguments_from_schema, McpGateway, PendingToolApproval,
     PluginAuthRequirement,
 };
 use waystone_skills::{
@@ -26,6 +27,11 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::tray::{spawn_windows_tray, TrayEvent, TrayMenuState};
+use crate::updater::{
+    check_for_updates, download_and_verify_installer, launch_installer, UpdateCheckResult,
+    UpdateInfo,
+};
+use crate::CURRENT_RELEASE_VERSION;
 
 slint::include_modules!();
 
@@ -42,9 +48,38 @@ pub fn run_gui(
     let initial_zh_hk = is_zh_hk(&initial_cfg.language);
     ui.invoke_apply_theme(initial_cfg.dark_mode);
     ui.invoke_apply_language(initial_zh_hk);
+    ui.set_app_version(CURRENT_RELEASE_VERSION.into());
     sync_skill_dropdown_labels(&ui, initial_zh_hk);
     let selected_tags: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let pending_enable_plugin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let approval_queue: Arc<Mutex<VecDeque<PendingToolApproval>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let latest_update: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
+
+    // Wire Human-in-the-Loop Interactive Tool Approval Channel
+    {
+        let (approval_tx, mut approval_rx) =
+            tokio::sync::mpsc::unbounded_channel::<PendingToolApproval>();
+        gateway.set_approval_channel(approval_tx);
+        let q_rx = Arc::clone(&approval_queue);
+        let ui_weak_app = ui.as_weak();
+        rt_handle.spawn(async move {
+            while let Some(req) = approval_rx.recv().await {
+                {
+                    let mut q = q_rx.lock().unwrap();
+                    q.push_back(req);
+                }
+                let q_ui = Arc::clone(&q_rx);
+                let w_copy = ui_weak_app.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        sync_approval_modal(&w, &q_ui);
+                        let _ = w.show();
+                    }
+                });
+            }
+        });
+    }
 
     // Setup Windows System Tray + instant event-loop wakeup thread
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
@@ -153,6 +188,8 @@ pub fn run_gui(
             w.set_setting_idle_secs(cfg.idle_timeout_secs.to_string().into());
             w.set_setting_minimize_to_tray(cfg.minimize_to_tray);
             w.set_setting_launch_on_startup(cfg.launch_on_startup);
+            w.set_setting_confirm_write_tools(cfg.confirm_write_tools);
+            w.set_setting_auto_check_updates(cfg.auto_check_updates);
             w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
             w.set_active_data_dir(waystone_data_dir().to_string_lossy().into_owned().into());
             w.set_setting_data_dir(custom_data_dir_override().unwrap_or_default().into());
@@ -268,6 +305,9 @@ pub fn run_gui(
                     bundled_skills: s.manifest.bundled_skill_names.len() as i32,
                     source_url: source_url.into(),
                     last_error: s.last_error.unwrap_or_default().into(),
+                    read_only: s.read_only_mode,
+                    disabled_tools_count: s.disabled_tools_count as i32,
+                    active_oauth_account: s.active_oauth_account.unwrap_or_default().into(),
                 }
             };
 
@@ -666,6 +706,7 @@ pub fn run_gui(
                             .unwrap_or(0);
                         let err_msg = enable_err.or_else(|| gw_oauth.last_plugin_error(&plugin_id));
                         let w_copy = ui_weak_oauth.clone();
+                        let gw_ui = Arc::clone(&gw_oauth);
                         let rp_c = rp_oauth.clone();
                         let rd_c = rd_oauth.clone();
                         let rs_c = rs_oauth.clone();
@@ -675,6 +716,11 @@ pub fn run_gui(
                             rs_c();
                             if let Some(w) = w_copy.upgrade() {
                                 w.set_show_plugin_auth_prompt(false);
+                                if w.get_show_plugin_config()
+                                    && w.get_selected_plugin_id().as_str() == plugin_id
+                                {
+                                    refresh_config_oauth_accounts(&w, &gw_ui, &plugin_id);
+                                }
                                 if let Some(err) = err_msg {
                                     w.set_banner_is_error(true);
                                     w.set_status_banner(
@@ -1177,6 +1223,7 @@ pub fn run_gui(
                 w.set_status_banner(format!("Refreshing tools for `{pid_str}`...").into());
             }
             let gw_bg = Arc::clone(&gw);
+            let rt_ui = rt.clone();
             let w_copy = ui_weak.clone();
             let rp_c = rp.clone();
             let rd_c = rd.clone();
@@ -1197,6 +1244,11 @@ pub fn run_gui(
                                     format!("Refresh `{pid_str}` failed: {e}").into(),
                                 );
                             }
+                        }
+                        if w.get_show_plugin_tools()
+                            && w.get_inspected_plugin_id().as_str() == pid_str
+                        {
+                            populate_inspector_drawer(&w, &gw_bg, &rt_ui, &pid_str);
                         }
                     }
                     rp_c();
@@ -1266,15 +1318,47 @@ pub fn run_gui(
 
     {
         let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
         let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
         ui.on_sign_out_plugin_oauth(move |pid| {
-            let _ = gw.vault().remove_oauth_token(&pid);
-            if let Some(w) = ui_weak.upgrade() {
-                w.set_banner_is_error(false);
-                w.set_status_banner(format!("Signed out OAuth token for `{pid}`").into());
-            }
-            rp();
+            let pid_str = pid.to_string();
+            let active = gw
+                .active_plugin_oauth_account(&pid_str)
+                .unwrap_or_else(|| "default".to_string());
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg.remove_plugin_oauth_account(&pid_str, &active).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(_) => {
+                                if w.get_show_plugin_config()
+                                    && w.get_selected_plugin_id().as_str() == pid_str
+                                {
+                                    refresh_config_oauth_accounts(&w, &gw_bg, &pid_str);
+                                }
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Signed out @{active} from `{pid_str}`").into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Sign out failed for `{pid_str}`: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
         });
     }
 
@@ -1325,32 +1409,506 @@ pub fn run_gui(
 
     {
         let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
         let ui_weak = ui.as_weak();
         ui.on_inspect_plugin_tools(move |pid| {
             let Some(w) = ui_weak.upgrade() else { return };
-            let pname = gw
-                .all_manifests()
-                .into_iter()
-                .find(|m| m.id == pid.as_str())
-                .map(|m| m.name)
-                .unwrap_or_else(|| pid.to_string());
-            let tools = gw
-                .db()
-                .list_tools_for_plugins(&[pid.to_string()])
-                .unwrap_or_default();
-            let rows: Vec<ToolInspectorRow> = tools
-                .into_iter()
-                .map(|t| ToolInspectorRow {
-                    qualified_name: t.qualified_name.into(),
-                    tool_name: t.tool_name.into(),
-                    description: t.description.into(),
-                })
-                .collect();
             w.set_show_plugin_config(false);
-            w.set_inspected_plugin_name(pname.into());
-            w.set_inspected_plugin_tools(ModelRc::new(VecModel::from(rows)));
+            w.set_inspector_subtab(0);
+            w.set_playground_output("".into());
+            w.set_playground_duration("".into());
+            populate_inspector_drawer(&w, &gw, &rt, pid.as_str());
             w.set_show_plugin_tools(true);
         });
+    }
+
+    // =========================================================================
+    // FEATURE 1 & 2: TOOL SAFETY, PLAYGROUND, LIVE LOGS & RESTART HANDLERS
+    // =========================================================================
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_plugin_read_only(move |pid, ro| {
+            let pid_str = pid.to_string();
+            let res = gw.set_plugin_read_only(&pid_str, ro);
+            if let Some(w) = ui_weak.upgrade() {
+                if let Err(e) = res {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(format!("Safe Mode toggle failed: {e}").into());
+                } else {
+                    w.set_banner_is_error(false);
+                    w.set_status_banner(
+                        if ro {
+                            format!("Enabled Read-Only Safe Mode on `{pid_str}`")
+                        } else {
+                            format!("Disabled Read-Only Safe Mode on `{pid_str}`")
+                        }
+                        .into(),
+                    );
+                    if w.get_show_plugin_tools()
+                        && w.get_inspected_plugin_id().as_str() == pid_str
+                    {
+                        populate_inspector_drawer(&w, &gw, &rt, &pid_str);
+                    }
+                }
+            }
+            rp();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_tool_enabled(move |pid, tname, enabled| {
+            let pid_str = pid.to_string();
+            let res = gw.set_tool_enabled(&pid_str, tname.as_str(), enabled);
+            if let Some(w) = ui_weak.upgrade() {
+                if let Err(e) = res {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(format!("Tool toggle failed: {e}").into());
+                } else if w.get_show_plugin_tools()
+                    && w.get_inspected_plugin_id().as_str() == pid_str
+                {
+                    populate_inspector_drawer(&w, &gw, &rt, &pid_str);
+                }
+            }
+            rp();
+            rd();
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_tool_approval(move |pid, tname, req| {
+            let pid_str = pid.to_string();
+            let res = gw.set_tool_require_approval(&pid_str, tname.as_str(), req);
+            if let Some(w) = ui_weak.upgrade() {
+                if let Err(e) = res {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(format!("Approval toggle failed: {e}").into());
+                } else if w.get_show_plugin_tools()
+                    && w.get_inspected_plugin_id().as_str() == pid_str
+                {
+                    populate_inspector_drawer(&w, &gw, &rt, &pid_str);
+                }
+            }
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_restart_plugin(move |pid| {
+            let pid_str = pid.to_string();
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(format!("Restarting `{pid_str}`...").into());
+            }
+            let gw_bg = Arc::clone(&gw);
+            let rt_ui = rt.clone();
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg.restart_plugin(&pid_str).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(count) => {
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Restarted `{pid_str}` ({count} tools indexed)")
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Restart `{pid_str}` failed: {e}").into(),
+                                );
+                            }
+                        }
+                        if w.get_show_plugin_tools()
+                            && w.get_inspected_plugin_id().as_str() == pid_str
+                        {
+                            populate_inspector_drawer(&w, &gw_bg, &rt_ui, &pid_str);
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_run_playground_tool(move |pid, tname, args_raw| {
+            let pid_str = pid.to_string();
+            let tool_str = tname.to_string();
+            let trimmed = args_raw.trim();
+            let parsed = if trimmed.is_empty() {
+                Ok(serde_json::json!({}))
+            } else {
+                serde_json::from_str::<serde_json::Value>(trimmed)
+            };
+            let args_val = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_playground_is_error(true);
+                        w.set_playground_duration("JSON Error".into());
+                        w.set_playground_output(format!("Invalid JSON arguments: {e}").into());
+                    }
+                    return;
+                }
+            };
+
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_playground_busy(true);
+                w.set_playground_is_error(false);
+                w.set_playground_duration("Running...".into());
+                w.set_playground_output("".into());
+            }
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let (result, elapsed_ms) = gw_bg.test_tool_call(&pid_str, &tool_str, args_val).await;
+                let logs = gw_bg.get_plugin_logs(&pid_str).await;
+                let logs_rc: Vec<SharedString> = logs.into_iter().map(Into::into).collect();
+                let pretty = serde_json::to_string_pretty(&result)
+                    .unwrap_or_else(|_| format!("{result:?}"));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        w.set_playground_busy(false);
+                        w.set_playground_is_error(result.is_error);
+                        w.set_playground_duration(format!("{elapsed_ms} ms").into());
+                        w.set_playground_output(pretty.into());
+                        if w.get_inspected_plugin_id().as_str() == pid_str {
+                            w.set_inspected_plugin_logs(ModelRc::new(VecModel::from(logs_rc)));
+                        }
+                    }
+                    rd_c();
+                });
+            });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_refresh_plugin_logs(move |pid| {
+            let pid_str = pid.to_string();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            rt.spawn(async move {
+                let logs = gw_bg.get_plugin_logs(&pid_str).await;
+                let rows: Vec<SharedString> = logs.into_iter().map(Into::into).collect();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        w.set_inspected_plugin_logs(ModelRc::new(VecModel::from(rows)));
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_clear_plugin_logs(move |pid| {
+            gw.clear_plugin_logs(pid.as_str());
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_inspected_plugin_logs(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            }
+        });
+    }
+
+    // =========================================================================
+    // FEATURE 4: MULTI-ACCOUNT OAUTH
+    // =========================================================================
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_start_plugin_oauth_account(move |pid, acct| {
+            let pid_str = pid.to_string();
+            let acct_trimmed = acct.trim().to_string();
+            let acct_opt = if acct_trimmed.is_empty() {
+                None
+            } else {
+                Some(acct_trimmed.clone())
+            };
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_banner_is_error(false);
+                w.set_status_banner(
+                    format!(
+                        "Starting OAuth login for `{pid_str}` (account @{})...",
+                        acct_opt.as_deref().unwrap_or("default")
+                    )
+                    .into(),
+                );
+            }
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            rt.spawn(async move {
+                let res = gw_bg
+                    .start_plugin_oauth_for_account(&pid_str, acct_opt.as_deref())
+                    .await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(_) => {
+                                w.set_selected_plugin_oauth_account_label("".into());
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Opened Google Chrome for `{pid_str}` account login. Complete sign-in in Chrome.")
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("OAuth launch failed for `{pid_str}`: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                });
+            });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_switch_plugin_oauth_account(move |pid, acct| {
+            let pid_str = pid.to_string();
+            let acct_str = acct.to_string();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg
+                    .set_active_plugin_oauth_account(&pid_str, &acct_str)
+                    .await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(()) => {
+                                refresh_config_oauth_accounts(&w, &gw_bg, &pid_str);
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Switched `{pid_str}` active OAuth account to @{acct_str}")
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Account switch failed for `{pid_str}`: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let rt = rt_handle.clone();
+        let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_remove_plugin_oauth_account(move |pid, acct| {
+            let pid_str = pid.to_string();
+            let acct_str = acct.to_string();
+            let gw_bg = Arc::clone(&gw);
+            let w_copy = ui_weak.clone();
+            let rp_c = rp.clone();
+            let rd_c = rd.clone();
+            rt.spawn(async move {
+                let res = gw_bg
+                    .remove_plugin_oauth_account(&pid_str, &acct_str)
+                    .await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        match res {
+                            Ok(_) => {
+                                refresh_config_oauth_accounts(&w, &gw_bg, &pid_str);
+                                w.set_banner_is_error(false);
+                                w.set_status_banner(
+                                    format!("Removed OAuth account @{acct_str} from `{pid_str}`")
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_status_banner(
+                                    format!("Failed removing @{acct_str}: {e}").into(),
+                                );
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                });
+            });
+        });
+    }
+
+    // =========================================================================
+    // FEATURE 1 & 3: SAFETY GATE, IN-APP UPDATER & INTERACTIVE APPROVAL MODAL
+    // =========================================================================
+    {
+        let gw = Arc::clone(&gateway);
+        ui.on_set_confirm_write_tools(move |confirm| {
+            let _ = gw.update_config(|c| {
+                c.confirm_write_tools = confirm;
+            });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        ui.on_set_auto_check_updates(move |auto_chk| {
+            let _ = gw.update_config(|c| {
+                c.auto_check_updates = auto_chk;
+            });
+        });
+    }
+
+    {
+        let rt = rt_handle.clone();
+        let ui_weak = ui.as_weak();
+        let upd_arc = Arc::clone(&latest_update);
+        ui.on_check_for_updates(move || {
+            trigger_update_check(&ui_weak, &rt, &upd_arc, false);
+        });
+    }
+
+    {
+        let rt = rt_handle.clone();
+        let ui_weak = ui.as_weak();
+        let upd_arc = Arc::clone(&latest_update);
+        ui.on_download_and_install_update(move || {
+            let info_opt = upd_arc.lock().unwrap().clone();
+            let Some(info) = info_opt else {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_banner_is_error(true);
+                    w.set_status_banner("Check for updates first before downloading.".into());
+                }
+                return;
+            };
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_update_busy(true);
+                w.set_update_status_text(
+                    format!("Downloading & verifying SHA-256 for v{}...", info.tag).into(),
+                );
+            }
+            let w_copy = ui_weak.clone();
+            rt.spawn(async move {
+                let res = download_and_verify_installer(&info).await;
+                let launch_res = match &res {
+                    Ok(path) => launch_installer(path),
+                    Err(_) => Ok(()),
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        w.set_update_busy(false);
+                        match res {
+                            Ok(path) => match launch_res {
+                                Ok(()) => {
+                                    w.set_banner_is_error(false);
+                                    w.set_update_status_text(
+                                        format!("Verified installer launched ({})", path.display())
+                                            .into(),
+                                    );
+                                    w.set_status_banner(
+                                        format!(
+                                            "Verified v{} installer launched. Follow installer steps to update.",
+                                            info.tag
+                                        )
+                                        .into(),
+                                    );
+                                }
+                                Err(e) => {
+                                    w.set_banner_is_error(true);
+                                    w.set_status_banner(
+                                        format!("Downloaded verified installer, launch failed: {e}")
+                                            .into(),
+                                    );
+                                }
+                            },
+                            Err(e) => {
+                                w.set_banner_is_error(true);
+                                w.set_update_status_text(format!("Update failed: {e}").into());
+                                w.set_status_banner(format!("Update download failed: {e}").into());
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let q_arc = Arc::clone(&approval_queue);
+        let ui_weak = ui.as_weak();
+        ui.on_approve_tool_call(move || {
+            let item = q_arc.lock().unwrap().pop_front();
+            if let Some(req) = item {
+                let _ = req.responder.send(true);
+            }
+            if let Some(w) = ui_weak.upgrade() {
+                sync_approval_modal(&w, &q_arc);
+            }
+        });
+    }
+
+    {
+        let q_arc = Arc::clone(&approval_queue);
+        let ui_weak = ui.as_weak();
+        ui.on_deny_tool_call(move || {
+            let item = q_arc.lock().unwrap().pop_front();
+            if let Some(req) = item {
+                let _ = req.responder.send(false);
+            }
+            if let Some(w) = ui_weak.upgrade() {
+                sync_approval_modal(&w, &q_arc);
+            }
+        });
+    }
+
+    // Non-blocking startup update check (skipped in isolated screenshot/test sandboxes)
+    if initial_cfg.auto_check_updates && std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+        trigger_update_check(&ui.as_weak(), &rt_handle, &latest_update, true);
     }
 
     {
@@ -2432,7 +2990,7 @@ pub fn run_gui(
         let ui_weak = ui.as_weak();
         ui.on_save_settings(
             move |port_str, idle_str, min_tray, launch_startup, chrome_str, data_dir_str| {
-                let port = port_str.trim().parse::<u16>().unwrap_or(47200);
+                let port = port_str.trim().parse::<u16>().unwrap_or(18964);
                 let idle = idle_str.trim().parse::<u64>().unwrap_or(300).max(30);
                 let chrome = chrome_str.trim().to_string();
                 let new_data_dir = data_dir_str.trim().to_string();
@@ -2963,7 +3521,135 @@ fn open_plugin_config_drawer(
     w.set_selected_plugin_oauth_client_secret("".into());
     w.set_selected_plugin_secret_input("".into());
     w.set_selected_plugin_dirs_input(dirs.into());
+    refresh_config_oauth_accounts(w, gw, pid);
+    w.set_selected_plugin_oauth_account_label("".into());
     w.set_show_plugin_config(true);
+}
+
+fn refresh_config_oauth_accounts(w: &WaystoneWindow, gw: &McpGateway, pid: &str) {
+    let accounts: Vec<SharedString> = gw
+        .list_plugin_oauth_accounts(pid)
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let active = gw.active_plugin_oauth_account(pid).unwrap_or_default();
+    w.set_selected_plugin_oauth_accounts(ModelRc::new(VecModel::from(accounts)));
+    w.set_selected_plugin_active_oauth_account(active.into());
+}
+
+fn populate_inspector_drawer(w: &WaystoneWindow, gw: &McpGateway, rt: &Handle, pid: &str) {
+    let pname = gw
+        .all_manifests()
+        .into_iter()
+        .find(|m| m.id == pid)
+        .map(|m| m.name)
+        .unwrap_or_else(|| pid.to_string());
+    let cfg = gw.config_snapshot();
+    let pcfg = cfg.plugins.get(pid);
+    let read_only = pcfg.map(|p| p.read_only_mode).unwrap_or(false);
+    let disabled: BTreeSet<&str> = pcfg
+        .map(|p| p.disabled_tools.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let req_approval: BTreeSet<&str> = pcfg
+        .map(|p| p.require_approval_tools.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let tools = gw
+        .db()
+        .list_tools_for_plugins(&[pid.to_string()])
+        .unwrap_or_default();
+    let rows: Vec<ToolInspectorRow> = tools
+        .into_iter()
+        .map(|t| {
+            let is_write = is_write_or_destructive_tool(&t.tool_name);
+            let sample_json = sample_arguments_from_schema(&t.input_schema);
+            ToolInspectorRow {
+                enabled: !disabled.contains(t.tool_name.as_str()),
+                require_approval: req_approval.contains(t.tool_name.as_str()),
+                is_write,
+                sample_json: sample_json.into(),
+                qualified_name: t.qualified_name.into(),
+                tool_name: t.tool_name.into(),
+                description: t.description.into(),
+            }
+        })
+        .collect();
+    let logs: Vec<SharedString> = rt
+        .block_on(gw.get_plugin_logs(pid))
+        .into_iter()
+        .map(Into::into)
+        .collect();
+
+    w.set_inspected_plugin_id(pid.into());
+    w.set_inspected_plugin_name(pname.into());
+    w.set_inspected_plugin_read_only(read_only);
+    w.set_inspected_plugin_tools(ModelRc::new(VecModel::from(rows)));
+    w.set_inspected_plugin_logs(ModelRc::new(VecModel::from(logs)));
+}
+
+fn sync_approval_modal(
+    w: &WaystoneWindow,
+    queue: &Arc<Mutex<VecDeque<PendingToolApproval>>>,
+) {
+    let guard = queue.lock().unwrap();
+    if let Some(front) = guard.front() {
+        w.set_approval_plugin_name(front.plugin_name.clone().into());
+        w.set_approval_tool_name(front.tool_name.clone().into());
+        w.set_approval_args_preview(front.arguments_preview.clone().into());
+        w.set_show_approval_modal(true);
+    } else {
+        w.set_show_approval_modal(false);
+    }
+}
+
+fn trigger_update_check(
+    ui_weak: &slint::Weak<WaystoneWindow>,
+    rt: &Handle,
+    latest_update: &Arc<Mutex<Option<UpdateInfo>>>,
+    silent_if_up_to_date: bool,
+) {
+    if let Some(w) = ui_weak.upgrade() {
+        if !silent_if_up_to_date {
+            w.set_update_busy(true);
+            w.set_update_status_text("Checking GitHub releases...".into());
+        }
+    }
+    let w_copy = ui_weak.clone();
+    let upd_arc = Arc::clone(latest_update);
+    rt.spawn(async move {
+        let res = check_for_updates(CURRENT_RELEASE_VERSION).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = w_copy.upgrade() else { return };
+            w.set_update_busy(false);
+            match res {
+                Ok(UpdateCheckResult::Available(info)) => {
+                    w.set_update_latest_version(info.tag.clone().into());
+                    w.set_update_release_url(info.release_url.clone().into());
+                    w.set_update_notes_preview(info.notes_preview.clone().into());
+                    w.set_update_status_text(
+                        format!("New release v{} is available.", info.tag).into(),
+                    );
+                    *upd_arc.lock().unwrap() = Some(info);
+                    w.set_update_available(true);
+                    w.set_update_dismissed(false);
+                }
+                Ok(UpdateCheckResult::UpToDate { latest, .. }) => {
+                    *upd_arc.lock().unwrap() = None;
+                    w.set_update_available(false);
+                    if !silent_if_up_to_date {
+                        w.set_update_status_text(format!("Up to date (latest: v{latest}).").into());
+                    }
+                }
+                Err(e) => {
+                    if !silent_if_up_to_date {
+                        w.set_update_status_text(format!("Check failed: {e}").into());
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Update check failed: {e}").into());
+                    }
+                }
+            }
+        });
+    });
 }
 
 fn apply_selected_skill_detail(
