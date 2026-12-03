@@ -71,7 +71,7 @@ jobs:
 
   build-macos:
     name: Build macOS (Apple Silicon arm64)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
