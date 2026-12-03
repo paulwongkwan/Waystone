@@ -9,10 +9,10 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Beta Release](https://img.shields.io/badge/release-v0.1.0--beta.1-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.1)
+[![Beta Release](https://img.shields.io/badge/release-v0.1.0--beta.2-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Fluent-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
-[![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-45%20Servers-10B981?style=for-the-badge)](#-45-official-mcp-servers-with-official-icons)
+[![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-46%20Servers-10B981?style=for-the-badge)](#-46-official-mcp-servers-with-official-icons)
 [![External Skills](https://img.shields.io/badge/Skills-31%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-5-skills-catalog-skills-tab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
@@ -27,7 +27,7 @@ Waystone gives Windows AI coding agents a single, lightweight discovery gateway 
 <p align="center">
   <img src="assets/screenshots/catalog-en-dark.png" alt="Waystone Dark Mode — English Catalog" width="92%" />
   <br />
-  <sub><b>Dark Theme (English)</b> — 45 official MCP servers, instant search, category filters, and live Gateway status (~20 MB RAM).</sub>
+  <sub><b>Dark Theme (English)</b> — 46 official MCP servers, instant search, category filters, and live Gateway status (~20 MB RAM).</sub>
 </p>
 
 <table>
@@ -64,10 +64,10 @@ flowchart LR
         PROJ["AI Client Skill Projection<br/>(~/.claude, ~/.gemini/antigravity, ~/.agents)"]
     end
 
-    subgraph Servers["45 Official MCP Servers + 31 External Skills"]
+    subgraph Servers["46 Official MCP Servers + 31 External Skills"]
         BI["Built-in Rust (4)<br/>filesystem · fetch · time · windows-diagnostics"]
         ST["Lazy npx / uvx Stdio (8)<br/>Spawned on call_tool, idle-reaped"]
-        OA["Remote HTTP & OAuth 2.1 (24)<br/>Docs · GitHub · GitLab · Stripe · Linear..."]
+        OA["Remote HTTP & OAuth 2.1 (25)<br/>Docs · GitHub · GitLab · Stripe · Linear..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
     end
 
@@ -83,11 +83,11 @@ flowchart LR
 - 🖥️ **Native Windows Fluent UI & System Tray** *(Slint Software Renderer + Win32 Tray)*:
   - Pure Rust native binary (~15–28 MB RAM with window open, ~4–8 MB minimized to tray).
   - Bilingual UI (**English** & **繁體中文（香港）**), **Dark / Light** themes, **Minimize to Tray**, **Start with Windows**, and auto-dismissing status toast notifications (4s info, 8s error, 15s background actions).
-- 🧩 **45 Curated Official MCP Servers (Zero Docker)**:
-  - **4 Built-in Rust servers** (0 extra RAM), **8 lazy-spawned `npx` / `uvx` stdio servers** (`CREATE_NO_WINDOW` + Windows Job Object cleanup), **4 public no-auth Remote HTTP servers**, **1 PAT Bearer server**, **19 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace remote servers**.
+- 🧩 **46 Curated Official MCP Servers (Zero Docker)**:
+  - **4 Built-in Rust servers** (0 extra RAM), **8 lazy-spawned `npx` / `uvx` stdio servers** (`CREATE_NO_WINDOW` + Windows Job Object cleanup), **4 public no-auth Remote HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **19 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace remote servers** with clickable **Source** links and instant catalog refresh on `mcp-add` / `mcp-remove`.
 - 🔐 **Auth-Before-Enable Gating & Windows DPAPI Vault**:
   - Prevents enabling unauthenticated OAuth or secret-required servers until signed in or configured.
-  - Supports RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 + PKCE `S256` via Google Chrome and encrypts all tokens/secrets with Windows DPAPI (`CryptProtectData`) in `secrets.bin`.
+  - Supports RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 + PKCE `S256` via Google Chrome (plus one-click Google Workspace OAuth sign-in via relay or custom GCP Client override) and encrypts all tokens/secrets with Windows DPAPI (`CryptProtectData`) in `secrets.bin`.
 - 📚 **31 Verified External Skills + Custom Links & Client Projection**:
   - Ships verified upstream external `SKILL.md` playbooks (no Waystone-hosted placeholders).
   - Add custom skills by link (`owner/repo`, GitHub/GitLab URL, raw `SKILL.md`, or JSON catalog) with a live progress bar.
@@ -97,7 +97,7 @@ flowchart LR
 
 ---
 
-## 🧩 45 Official MCP Servers (With Official Icons)
+## 🧩 46 Official MCP Servers (With Official Icons)
 
 ### Built-in Rust Servers (4) — Zero External Runtime
 
@@ -130,10 +130,11 @@ flowchart LR
 | <img src="assets/plugin-icons/anthropic-docs.svg" width="22" height="22" alt="Anthropic Docs" /> | **Anthropic Docs** (`anthropic-docs`) | Docs | `https://platform.claude.com/docs/mcp` |
 | <img src="assets/plugin-icons/deepwiki.svg" width="22" height="22" alt="DeepWiki" /> | **DeepWiki** (`deepwiki`) | Docs | `https://mcp.deepwiki.com/mcp` |
 
-### Remote Authenticated MCP Servers (20) — Bearer PAT & OAuth 2.1 + DCR
+### Remote Authenticated MCP Servers (21) — API Keys, Bearer PAT & OAuth 2.1 + DCR
 
 | Icon | Server | Auth | Category |
 | :---: | :--- | :--- | :--- |
+| <img src="assets/plugin-icons/google-developer-knowledge.svg" width="22" height="22" alt="Google Developer Knowledge" /> | **Google Developer Knowledge** (`google-developer-knowledge`) | Header (`X-Goog-Api-Key`) | Docs |
 | <img src="assets/readme-icons/github.svg" width="22" height="22" alt="GitHub" /> | **GitHub** (`github`) | Bearer (`GITHUB_PAT`) | VCS |
 | <img src="assets/plugin-icons/gitlab.svg" width="22" height="22" alt="GitLab" /> | **GitLab** (`gitlab`) | OAuth 2.1 + DCR / PAT | VCS |
 | <img src="assets/plugin-icons/linear.svg" width="22" height="22" alt="Linear" /> | **Linear** (`linear`) | OAuth 2.1 + DCR / PAT | Productivity |
@@ -155,7 +156,7 @@ flowchart LR
 | <img src="assets/readme-icons/square.svg" width="22" height="22" alt="Square" /> | **Square** (`square`) | OAuth 2.1 + DCR | Payments |
 | <img src="assets/plugin-icons/intercom.svg" width="22" height="22" alt="Intercom" /> | **Intercom** (`intercom`) | OAuth 2.1 + DCR / Token | Support |
 
-### Google Workspace Official Remote MCP Servers (9) — Shared OAuth Client
+### Google Workspace Official Remote MCP Servers (9) — 1-Click Chrome OAuth
 
 | Icon | Server | Service | Endpoint |
 | :---: | :--- | :--- | :--- |
@@ -169,7 +170,7 @@ flowchart LR
 | <img src="assets/plugin-icons/google-tasks.svg" width="22" height="22" alt="Google Tasks" /> | **Google Tasks** (`google-tasks`) | Task lists, due dates & action items | `tasksmcp.googleapis.com/mcp/v1self` |
 | <img src="assets/plugin-icons/google-people.svg" width="22" height="22" alt="Google People" /> | **Google People** (`google-people`) | Directory profiles & read-only contacts | `people.googleapis.com/mcp/v1` |
 
-*Plus unlimited custom Stdio or Streamable HTTP MCP servers via **+ Add Custom Server** (single entry or pasted `mcpServers` JSON).*
+*Plus unlimited custom Stdio or Streamable HTTP MCP servers via **+ Add Custom Server** (single entry or pasted `mcpServers` JSON), with delete buttons on custom servers and live Catalog / My Catalog sync when agents call `mcp-add` or `mcp-remove`.*
 
 ---
 
@@ -177,7 +178,7 @@ flowchart LR
 
 ### Option 1: Windows Installer *(Recommended)*
 
-1. Download **`Waystone-0.1.0-beta.1-x64-setup.exe`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.1).
+1. Download **`Waystone-0.1.0-beta.2-x64-setup.exe`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2).
 2. Run the installer (per-user install, no Administrator privileges required by default).
 3. Optional installer tasks:
    - Create a Desktop shortcut.
@@ -186,7 +187,7 @@ flowchart LR
 
 ### Option 2: Portable ZIP
 
-1. Download **`Waystone-0.1.0-beta.1-x64-portable.zip`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.1).
+1. Download **`Waystone-0.1.0-beta.2-x64-portable.zip`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2).
 2. Extract to any folder (e.g., `D:\Tools\Waystone\`).
 3. Run `waystone.exe`. Settings and databases still live cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 
@@ -205,7 +206,7 @@ cargo build --release
 To build both the Windows installer (`.exe`) and portable archive (`.zip`):
 
 ```powershell
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.1"
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.2"
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*
@@ -257,16 +258,11 @@ For each detected client, choose **Streamable HTTP** (`http://127.0.0.1:47200/mc
 
 ### 4. 🔐 Google Workspace MCP Setup (Through Chrome)
 
-All **9 Google Workspace servers** share **one** OAuth Client ID + Client Secret pair:
+All **9 Google Workspace servers** work out of the box via Waystone's stateless PKCE OAuth relay (tokens stay encrypted locally in Windows DPAPI — zero Client Secret required):
 
-1. Flip **Enable** on any Google Workspace server (or click **Setup / Configure**).
-2. Click **Open Google Auth Clients in Chrome** (`https://console.cloud.google.com/auth/clients`).
-3. Create an OAuth 2.0 Client in your Google Cloud project:
-   - Check **"Use this client for an AI-powered agent"** (`is_agentic`).
-   - Either select **Desktop app**, or select **Web application** and add Authorized Redirect URI `http://127.0.0.1:47200/oauth/callback`.
-   - Ensure the corresponding Google Workspace / Workspace MCP API is enabled in your project and your Google account is listed as a Test User if the OAuth consent screen is in Testing mode.
-4. Copy the Client ID & Client Secret (or paste the downloaded `client_secret_*.json` directly into the JSON shortcut box in Waystone) and click **Save & Sign in with Chrome**.
-5. Approve the scopes in Chrome *(if in Testing mode, click Advanced → Go to app)*. Once signed in, the shared Client ID & Secret automatically cover all 9 Workspace servers.
+1. Flip **Enable** on any Google Workspace server (or click **Sign in with Chrome**).
+2. Approve the requested permissions in Google Chrome *(until full Google app verification is completed, click **Advanced → Go to Waystone (unsafe)** to proceed)*.
+3. *(Optional BYO GCP Project)* Open **Configure** to override with your own Google Cloud OAuth 2.0 Client ID & Client Secret (or paste `client_secret_*.json` directly — shared across all 9 Workspace servers).
 
 ### 5. 📚 Skills Catalog (**Skills** Tab)
 

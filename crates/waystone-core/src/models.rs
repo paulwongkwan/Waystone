@@ -41,6 +41,12 @@ pub enum AuthMode {
         #[serde(default)]
         hint: String,
     },
+    HeaderSecret {
+        header_name: String,
+        secret_key: String,
+        #[serde(default)]
+        hint: String,
+    },
 }
 
 /// Static + catalog definition of an MCP plugin.
@@ -61,6 +67,8 @@ pub struct PluginManifest {
     pub setup_instructions: Option<String>,
     #[serde(default)]
     pub setup_url: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
     #[serde(default)]
     pub secret_required: bool,
 }

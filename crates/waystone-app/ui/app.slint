@@ -53,6 +53,7 @@ export struct PluginRow {
     is-filesystem: bool,
     indexed-tools: int,
     bundled-skills: int,
+    source-url: string,
     last-error: string,
 }
 
@@ -212,6 +213,7 @@ component PluginIcon inherits Rectangle {
             : plugin-id == "supabase" ? @image-url("../../../assets/plugin-icons/supabase.svg")
             : plugin-id == "netlify" ? @image-url("../../../assets/plugin-icons/netlify.svg")
             : plugin-id == "gemini-api-docs" ? @image-url("../../../assets/plugin-icons/gemini-api-docs.svg")
+            : plugin-id == "google-developer-knowledge" ? @image-url("../../../assets/plugin-icons/google-developer-knowledge.svg")
             : plugin-id == "mongodb-atlas" ? @image-url("../../../assets/plugin-icons/mongodb-atlas.svg")
             : plugin-id == "google-gmail" ? @image-url("../../../assets/plugin-icons/google-gmail.svg")
             : plugin-id == "google-drive" ? @image-url("../../../assets/plugin-icons/google-drive.svg")
@@ -537,7 +539,7 @@ component PluginConfigDrawer inherits Rectangle {
             }
             Text {
                 text: root.is-google-oauth
-                    ? (Tr.zh-hk ? "OAuth 2.0 Client ID（Google Workspace 必填）" : "OAuth 2.0 Client ID (required for Google Workspace)")
+                    ? (Tr.zh-hk ? "OAuth 2.0 Client ID（已預設 Waystone Google OAuth 中繼；如需使用自有 GCP 用戶端可覆寫）" : "OAuth 2.0 Client ID (pre-configured for Waystone Google OAuth relay; override with your own GCP client if desired)")
                     : (Tr.zh-hk ? "OAuth 2.0 Client ID（DCR 伺服器可留空）" : "OAuth 2.0 Client ID (optional for DCR servers)");
                 font-size: 11px;
                 color: root.text-muted;
@@ -549,7 +551,7 @@ component PluginConfigDrawer inherits Rectangle {
             }
             Text {
                 text: root.is-google-oauth
-                    ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（Google Workspace 必填；以 Windows DPAPI 加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (required for Google Workspace; encrypted via Windows DPAPI; leave blank to keep)")
+                    ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 Windows DPAPI 加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via Windows DPAPI)")
                     : (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via Windows DPAPI; leave blank to keep)");
                 font-size: 11px;
                 color: root.text-muted;
@@ -1432,7 +1434,12 @@ export component WaystoneWindow inherits Window {
                                                     vertical-alignment: center;
                                                     overflow: elide;
                                                 }
-                                                Badge {
+                                                if p.custom : Badge {
+                                                    text: Tr.zh-hk ? "自訂" : "Custom";
+                                                    bg: root.warn-bg;
+                                                    fg: root.warn-fg;
+                                                }
+                                                if !p.custom || p.category != "Custom" : Badge {
                                                     text: p.category;
                                                     bg: root.neutral-bg;
                                                     fg: root.neutral-fg;
@@ -1515,6 +1522,10 @@ export component WaystoneWindow inherits Window {
                                         if p.indexed-tools > 0 : Button {
                                             text: Tr.zh-hk ? "檢視工具" : "View Tools";
                                             clicked => { root.inspect-plugin-tools(p.id); }
+                                        }
+                                        if p.source-url != "" : Button {
+                                            text: Tr.zh-hk ? "官方來源" : "Source";
+                                            clicked => { root.open-skill-link(p.source-url); }
                                         }
                                         if p.custom : Button {
                                             text: Tr.zh-hk ? "刪除" : "Delete";
@@ -1679,6 +1690,11 @@ export component WaystoneWindow inherits Window {
                                                     vertical-alignment: center;
                                                     overflow: elide;
                                                 }
+                                                if p.custom : Badge {
+                                                    text: Tr.zh-hk ? "自訂" : "Custom";
+                                                    bg: root.warn-bg;
+                                                    fg: root.warn-fg;
+                                                }
                                                 Badge {
                                                     text: Tr.zh-hk ? (p.runtime-label == "Built-in" ? "內置" : (p.runtime-label == "Remote" ? "遠端" : p.runtime-label)) : p.runtime-label;
                                                     bg: root.info-bg;
@@ -1760,6 +1776,10 @@ export component WaystoneWindow inherits Window {
                                         if p.indexed-tools > 0 : Button {
                                             text: Tr.zh-hk ? "檢視工具" : "View Tools";
                                             clicked => { root.inspect-plugin-tools(p.id); }
+                                        }
+                                        if p.source-url != "" : Button {
+                                            text: Tr.zh-hk ? "官方來源" : "Source";
+                                            clicked => { root.open-skill-link(p.source-url); }
                                         }
                                         if p.custom : Button {
                                             text: Tr.zh-hk ? "刪除" : "Delete";

@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use url::Url;
 use waystone_core::{
     rank_documents, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime,
     PluginUserConfig, SearchCandidate, SecretVault, ToolRecord,
@@ -19,7 +20,7 @@ use crate::oauth::OAuthManager;
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef,
 };
-use crate::transport::http::HttpMcpClient;
+use crate::transport::http::{HttpAuth, HttpMcpClient};
 use crate::transport::stdio::StdioClient;
 
 struct RunningStdio {
@@ -61,6 +62,7 @@ pub struct McpGateway {
     stdio_pool: AsyncMutex<HashMap<String, RunningStdio>>,
     plugin_errors: RwLock<HashMap<String, String>>,
     on_plugins_changed: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    plugins_changed_tx: broadcast::Sender<()>,
 }
 
 impl McpGateway {
@@ -68,6 +70,7 @@ impl McpGateway {
         let skills = SkillCatalog::new(db.clone());
         let oauth = OAuthManager::new(vault.clone());
         let job = WindowsJobObject::new().ok();
+        let (plugins_changed_tx, _) = broadcast::channel(64);
 
         let gw = Arc::new(Self {
             db,
@@ -80,6 +83,7 @@ impl McpGateway {
             stdio_pool: AsyncMutex::new(HashMap::new()),
             plugin_errors: RwLock::new(HashMap::new()),
             on_plugins_changed: RwLock::new(None),
+            plugins_changed_tx,
         });
 
         gw.seed_builtin_tool_cache()?;
@@ -99,7 +103,12 @@ impl McpGateway {
         *self.on_plugins_changed.write().unwrap() = Some(Arc::new(cb));
     }
 
+    pub fn subscribe_plugins_changed(&self) -> broadcast::Receiver<()> {
+        self.plugins_changed_tx.subscribe()
+    }
+
     fn notify_plugins_changed(&self) {
+        let _ = self.plugins_changed_tx.send(());
         let cb = self.on_plugins_changed.read().unwrap().clone();
         if let Some(f) = cb {
             f();
@@ -147,7 +156,10 @@ impl McpGateway {
 
     fn all_manifests_from_cfg(&self, cfg: &AppConfig) -> Vec<PluginManifest> {
         let mut list = default_plugins();
-        list.extend(cfg.custom_plugins.clone());
+        for mut custom in cfg.custom_plugins.clone() {
+            custom.custom = true;
+            list.push(custom);
+        }
         list
     }
 
@@ -348,7 +360,8 @@ impl McpGateway {
             let _ = self.vault.remove(&format!("pat:{}", manifest.id));
             match &manifest.runtime {
                 PluginRuntime::RemoteHttp {
-                    auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                    auth_mode: AuthMode::BearerSecret { secret_key, .. }
+                        | AuthMode::HeaderSecret { secret_key, .. },
                     ..
                 } => {
                     let _ = self.vault.remove(&format!("secret:{}:{secret_key}", manifest.id));
@@ -584,6 +597,15 @@ impl McpGateway {
             }
         };
 
+        let source_url = args
+            .get("source_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| match &runtime {
+                PluginRuntime::RemoteHttp { url, .. } => Some(url.clone()),
+                _ => None,
+            });
         let manifest = PluginManifest {
             id,
             name: name.to_string(),
@@ -595,6 +617,7 @@ impl McpGateway {
             bundled_skill_names: vec![],
             setup_instructions,
             setup_url,
+            source_url,
             secret_required,
         };
 
@@ -675,7 +698,8 @@ impl McpGateway {
             };
             let secret_configured = match &m.runtime {
                 PluginRuntime::RemoteHttp {
-                    auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                    auth_mode: AuthMode::BearerSecret { secret_key, .. }
+                        | AuthMode::HeaderSecret { secret_key, .. },
                     ..
                 } => self
                     .vault
@@ -826,8 +850,8 @@ impl McpGateway {
                 client.list_tools().await?
             }
             PluginRuntime::RemoteHttp { url, auth_mode } => {
-                let bearer = self.resolve_bearer(&manifest.id, auth_mode).await?;
-                self.http_client.list_tools(url, bearer.as_deref()).await?
+                let auth = self.resolve_http_auth(&manifest.id, auth_mode).await?;
+                self.http_client.list_tools(url, auth.as_ref()).await?
             }
         };
 
@@ -850,22 +874,39 @@ impl McpGateway {
         Ok(count)
     }
 
-    async fn resolve_bearer(&self, plugin_id: &str, auth_mode: &AuthMode) -> Result<Option<String>> {
+    async fn resolve_http_auth(
+        &self,
+        plugin_id: &str,
+        auth_mode: &AuthMode,
+    ) -> Result<Option<HttpAuth>> {
         match auth_mode {
             AuthMode::None => Ok(None),
             AuthMode::OAuth2 { .. } => {
                 let tok = self.oauth.get_valid_access_token(plugin_id).await?;
-                if tok.is_none() {
-                    // Also allow optional personal access token stored under `pat:<plugin>`
-                    if let Some(pat) = self.vault.get(&format!("pat:{plugin_id}")) {
-                        return Ok(Some(pat));
-                    }
+                if let Some(t) = tok {
+                    return Ok(Some(HttpAuth::Bearer(t)));
                 }
-                Ok(tok)
+                // Also allow optional personal access token stored under `pat:<plugin>`
+                if let Some(pat) = self.vault.get(&format!("pat:{plugin_id}")) {
+                    return Ok(Some(HttpAuth::Bearer(pat)));
+                }
+                Ok(None)
             }
-            AuthMode::BearerSecret { secret_key, .. } => {
-                Ok(self.vault.get(&format!("secret:{plugin_id}:{secret_key}")))
-            }
+            AuthMode::BearerSecret { secret_key, .. } => Ok(self
+                .vault
+                .get(&format!("secret:{plugin_id}:{secret_key}"))
+                .map(HttpAuth::Bearer)),
+            AuthMode::HeaderSecret {
+                header_name,
+                secret_key,
+                ..
+            } => Ok(self
+                .vault
+                .get(&format!("secret:{plugin_id}:{secret_key}"))
+                .map(|val| HttpAuth::Header {
+                    name: header_name.clone(),
+                    value: val,
+                })),
         }
     }
 
@@ -948,6 +989,18 @@ impl McpGateway {
 
         let cid = self.resolved_oauth_client_id_with(plugin_id, &cfg, &user_cfg, client_id.as_deref());
         let csec = self.resolved_oauth_client_secret(plugin_id);
+        let using_relay = self.uses_manifest_oauth_relay(
+            plugin_id,
+            cid.as_deref(),
+            client_id.as_deref(),
+            token_endpoint.as_deref(),
+        );
+        let effective_token_ep = if plugin_id.starts_with("google-") && !using_relay {
+            Some("https://oauth2.googleapis.com/token")
+        } else {
+            token_endpoint.as_deref()
+        };
+        let effective_csec = if using_relay { None } else { csec.as_deref() };
         self.oauth
             .start_chrome_login(
                 plugin_id,
@@ -955,9 +1008,9 @@ impl McpGateway {
                 cfg.port,
                 scopes,
                 cid.as_deref(),
-                csec.as_deref(),
+                effective_csec,
                 authorization_endpoint.as_deref(),
-                token_endpoint.as_deref(),
+                effective_token_ep,
                 cfg.chrome_path.as_deref(),
             )
             .await
@@ -994,12 +1047,6 @@ impl McpGateway {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| {
-                manifest_client_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            })
-            .or_else(|| {
                 if plugin_id.starts_with("google-") {
                     cfg.plugins
                         .get("google-workspace")
@@ -1012,6 +1059,36 @@ impl McpGateway {
                     None
                 }
             })
+            .or_else(|| {
+                manifest_client_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+    }
+
+    fn uses_manifest_oauth_relay(
+        &self,
+        plugin_id: &str,
+        effective_cid: Option<&str>,
+        manifest_cid: Option<&str>,
+        token_endpoint: Option<&str>,
+    ) -> bool {
+        let is_non_google_direct_ep = token_endpoint
+            .and_then(|ep| Url::parse(ep).ok())
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| !h.eq_ignore_ascii_case("oauth2.googleapis.com"))
+            })
+            .unwrap_or(false);
+        let matches_manifest_cid = match (
+            effective_cid.map(str::trim).filter(|s| !s.is_empty()),
+            manifest_cid.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        is_non_google_direct_ep && matches_manifest_cid && !self.has_oauth_client_secret(plugin_id)
     }
 
     pub fn resolved_oauth_client_secret(&self, plugin_id: &str) -> Option<String> {
@@ -1045,7 +1122,12 @@ impl McpGateway {
 
         match &manifest.runtime {
             PluginRuntime::RemoteHttp {
-                auth_mode: AuthMode::OAuth2 { .. },
+                auth_mode:
+                    AuthMode::OAuth2 {
+                        client_id,
+                        token_endpoint,
+                        ..
+                    },
                 ..
             } => {
                 let has_pat = self
@@ -1056,16 +1138,25 @@ impl McpGateway {
                 if self.vault.has_oauth_token(plugin_id) || has_pat {
                     return PluginAuthRequirement::Ready;
                 }
-                if plugin_id.starts_with("google-")
-                    && (self.resolved_oauth_client_id(plugin_id).is_none()
-                        || !self.has_oauth_client_secret(plugin_id))
-                {
-                    return PluginAuthRequirement::NeedsGoogleOAuthCredentials;
+                if plugin_id.starts_with("google-") {
+                    let effective_cid = self.resolved_oauth_client_id(plugin_id);
+                    let using_relay = self.uses_manifest_oauth_relay(
+                        plugin_id,
+                        effective_cid.as_deref(),
+                        client_id.as_deref(),
+                        token_endpoint.as_deref(),
+                    );
+                    if !using_relay
+                        && (effective_cid.is_none() || !self.has_oauth_client_secret(plugin_id))
+                    {
+                        return PluginAuthRequirement::NeedsGoogleOAuthCredentials;
+                    }
                 }
                 PluginAuthRequirement::NeedsOAuthLogin
             }
             PluginRuntime::RemoteHttp {
-                auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                auth_mode: AuthMode::BearerSecret { secret_key, .. }
+                    | AuthMode::HeaderSecret { secret_key, .. },
                 ..
             } if manifest.secret_required => {
                 let configured = self
@@ -1859,10 +1950,10 @@ impl McpGateway {
             },
             PluginRuntime::RemoteHttp { url, auth_mode } => {
                 if matches!(auth_mode, AuthMode::OAuth2 { .. }) {
-                    match self.resolve_bearer(&manifest.id, auth_mode).await {
-                        Ok(Some(tok)) => {
+                    match self.resolve_http_auth(&manifest.id, auth_mode).await {
+                        Ok(Some(auth)) => {
                             self.http_client
-                                .call_tool(url, Some(&tok), &tool_name, arguments)
+                                .call_tool(url, Some(&auth), &tool_name, arguments)
                                 .await
                         }
                         Ok(None) => Ok(McpCallToolResult::error(format!(
@@ -1872,9 +1963,12 @@ impl McpGateway {
                         Err(e) => Err(e),
                     }
                 } else {
-                    let bearer = self.resolve_bearer(&manifest.id, auth_mode).await.unwrap_or(None);
+                    let auth = self
+                        .resolve_http_auth(&manifest.id, auth_mode)
+                        .await
+                        .unwrap_or(None);
                     self.http_client
-                        .call_tool(url, bearer.as_deref(), &tool_name, arguments)
+                        .call_tool(url, auth.as_ref(), &tool_name, arguments)
                         .await
                 }
             }
@@ -2402,6 +2496,16 @@ fn parse_single_json_server(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let source_url = obj
+        .get("source_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| match &runtime {
+            PluginRuntime::RemoteHttp { url, .. } => Some(url.clone()),
+            _ => None,
+        });
+
     Ok((
         PluginManifest {
             id,
@@ -2414,6 +2518,7 @@ fn parse_single_json_server(
             bundled_skill_names: vec![],
             setup_instructions,
             setup_url,
+            source_url,
             secret_required,
         },
         secrets,
@@ -2521,7 +2626,26 @@ mod tests {
         );
         assert_eq!(
             gw.plugin_auth_requirement("google-gmail"),
+            PluginAuthRequirement::NeedsOAuthLogin
+        );
+        gw.update_config(|c| {
+            c.plugins.entry("google-gmail".into()).or_default().oauth_client_id =
+                Some("custom-byo-client-id".into());
+        })
+        .unwrap();
+        assert_eq!(
+            gw.plugin_auth_requirement("google-gmail"),
             PluginAuthRequirement::NeedsGoogleOAuthCredentials
+        );
+        gw.update_config(|c| {
+            if let Some(entry) = c.plugins.get_mut("google-gmail") {
+                entry.oauth_client_id = None;
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            gw.plugin_auth_requirement("google-gmail"),
+            PluginAuthRequirement::NeedsOAuthLogin
         );
         assert_eq!(
             gw.plugin_auth_requirement("stripe"),
@@ -2901,5 +3025,87 @@ mod tests {
             .add_custom_plugins_from_json(dup_custom, None, None, false)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn plugins_changed_broadcast_and_legacy_custom_flag_normalization() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        // Simulate legacy config.toml where `custom` defaulted to false
+        cfg.custom_plugins.push(PluginManifest {
+            id: "legacy-custom".into(),
+            name: "Legacy Custom".into(),
+            description: "Custom server without explicit flag".into(),
+            category: "Custom".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://example.com/mcp".into(),
+                auth_mode: AuthMode::None,
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec![],
+            setup_instructions: None,
+            setup_url: None,
+            source_url: None,
+            secret_required: false,
+        });
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        let states = gw.plugin_states().await;
+        let legacy = states.iter().find(|s| s.manifest.id == "legacy-custom").unwrap();
+        assert!(legacy.manifest.custom);
+
+        let mut rx = gw.subscribe_plugins_changed();
+        let _ = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-add",
+                    "arguments": { "name": "windows-diagnostics" }
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_ok());
+
+        let _ = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "mcp-remove",
+                    "arguments": { "name": "windows-diagnostics" }
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_ok());
+
+        let del = gw.detach_or_remove_plugin("legacy-custom", true).await.unwrap();
+        assert_eq!(del["action"], "deleted_custom");
+        assert!(rx.try_recv().is_ok());
+        assert!(!gw
+            .all_manifests()
+            .into_iter()
+            .any(|m| m.id == "legacy-custom"));
     }
 }

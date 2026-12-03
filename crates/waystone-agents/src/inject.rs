@@ -383,6 +383,7 @@ mod tests {
             bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
+            source_url: None,
             secret_required: false,
         }
     }

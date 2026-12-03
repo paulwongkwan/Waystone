@@ -8,7 +8,14 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef};
 
-/// Streamable HTTP / SSE MCP client supporting optional Bearer authentication and session reuse.
+/// Outbound HTTP authentication credential for a remote MCP server.
+#[derive(Debug, Clone)]
+pub enum HttpAuth {
+    Bearer(String),
+    Header { name: String, value: String },
+}
+
+/// Streamable HTTP / SSE MCP client supporting optional Bearer/header authentication and session reuse.
 pub struct HttpMcpClient {
     http: reqwest::Client,
     next_id: AtomicU64,
@@ -35,36 +42,57 @@ impl HttpMcpClient {
         }
     }
 
-    fn session_key(url: &str, bearer: Option<&str>) -> String {
+    fn apply_auth(
+        builder: reqwest::RequestBuilder,
+        auth: Option<&HttpAuth>,
+    ) -> reqwest::RequestBuilder {
+        match auth {
+            Some(HttpAuth::Bearer(tok)) => builder.bearer_auth(tok),
+            Some(HttpAuth::Header { name, value }) => builder.header(name.as_str(), value.as_str()),
+            None => builder,
+        }
+    }
+
+    fn session_key(url: &str, auth: Option<&HttpAuth>) -> String {
         let mut h = Sha256::new();
         h.update(url.as_bytes());
         h.update(b"\0");
-        if let Some(b) = bearer {
-            h.update(b.as_bytes());
+        match auth {
+            Some(HttpAuth::Bearer(tok)) => {
+                h.update(b"bearer:");
+                h.update(tok.as_bytes());
+            }
+            Some(HttpAuth::Header { name, value }) => {
+                h.update(b"header:");
+                h.update(name.as_bytes());
+                h.update(b":");
+                h.update(value.as_bytes());
+            }
+            None => {}
         }
         format!("{:x}", h.finalize())
     }
 
-    async fn get_or_init_session(&self, url: &str, bearer: Option<&str>) -> Option<String> {
-        let key = Self::session_key(url, bearer);
+    async fn get_or_init_session(&self, url: &str, auth: Option<&HttpAuth>) -> Option<String> {
+        let key = Self::session_key(url, auth);
         if let Some(existing) = self.sessions.lock().await.get(&key).cloned() {
             return Some(existing);
         }
-        let sid = self.initialize(url, bearer).await.ok().flatten();
+        let sid = self.initialize(url, auth).await.ok().flatten();
         if let Some(ref s) = sid {
             self.sessions.lock().await.insert(key, s.clone());
         }
         sid
     }
 
-    async fn invalidate_session(&self, url: &str, bearer: Option<&str>) {
-        let key = Self::session_key(url, bearer);
+    async fn invalidate_session(&self, url: &str, auth: Option<&HttpAuth>) {
+        let key = Self::session_key(url, auth);
         self.sessions.lock().await.remove(&key);
     }
 
-    pub async fn list_tools(&self, url: &str, bearer: Option<&str>) -> Result<Vec<McpToolDef>> {
+    pub async fn list_tools(&self, url: &str, auth: Option<&HttpAuth>) -> Result<Vec<McpToolDef>> {
         let res = self
-            .rpc_with_session(url, bearer, "tools/list", Some(json!({})))
+            .rpc_with_session(url, auth, "tools/list", Some(json!({})))
             .await?;
         let tools_val = res.get("tools").cloned().unwrap_or_else(|| json!([]));
         let tools: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
@@ -74,14 +102,14 @@ impl HttpMcpClient {
     pub async fn call_tool(
         &self,
         url: &str,
-        bearer: Option<&str>,
+        auth: Option<&HttpAuth>,
         tool_name: &str,
         arguments: Value,
     ) -> Result<McpCallToolResult> {
         let res = self
             .rpc_with_session(
                 url,
-                bearer,
+                auth,
                 "tools/call",
                 Some(json!({ "name": tool_name, "arguments": arguments })),
             )
@@ -93,13 +121,13 @@ impl HttpMcpClient {
     async fn rpc_with_session(
         &self,
         url: &str,
-        bearer: Option<&str>,
+        auth: Option<&HttpAuth>,
         method: &str,
         params: Option<Value>,
     ) -> Result<Value> {
-        let session = self.get_or_init_session(url, bearer).await;
+        let session = self.get_or_init_session(url, auth).await;
         match self
-            .rpc(url, bearer, session.as_deref(), method, params.clone())
+            .rpc(url, auth, session.as_deref(), method, params.clone())
             .await
         {
             Ok(v) => Ok(v),
@@ -110,15 +138,14 @@ impl HttpMcpClient {
                 if !should_reinit {
                     return Err(err);
                 }
-                self.invalidate_session(url, bearer).await;
-                let fresh = self.get_or_init_session(url, bearer).await;
-                self.rpc(url, bearer, fresh.as_deref(), method, params)
-                    .await
+                self.invalidate_session(url, auth).await;
+                let fresh = self.get_or_init_session(url, auth).await;
+                self.rpc(url, auth, fresh.as_deref(), method, params).await
             }
         }
     }
 
-    async fn initialize(&self, url: &str, bearer: Option<&str>) -> Result<Option<String>> {
+    async fn initialize(&self, url: &str, auth: Option<&HttpAuth>) -> Result<Option<String>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -130,14 +157,13 @@ impl HttpMcpClient {
                 "clientInfo": { "name": "Waystone", "version": "0.1.0" }
             })),
         };
-        let mut builder = self
-            .http
-            .post(url)
-            .header("Accept", "application/json, text/event-stream")
-            .json(&req);
-        if let Some(tok) = bearer {
-            builder = builder.bearer_auth(tok);
-        }
+        let builder = Self::apply_auth(
+            self.http
+                .post(url)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&req),
+            auth,
+        );
         let resp = builder.send().await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             anyhow::bail!("401 Unauthorized from remote MCP server");
@@ -153,14 +179,13 @@ impl HttpMcpClient {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        let mut notif_builder = self
-            .http
-            .post(url)
-            .header("Accept", "application/json, text/event-stream")
-            .json(&notif);
-        if let Some(tok) = bearer {
-            notif_builder = notif_builder.bearer_auth(tok);
-        }
+        let mut notif_builder = Self::apply_auth(
+            self.http
+                .post(url)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&notif),
+            auth,
+        );
         if let Some(ref sid) = session_id {
             notif_builder = notif_builder.header("Mcp-Session-Id", sid);
         }
@@ -172,7 +197,7 @@ impl HttpMcpClient {
     async fn rpc(
         &self,
         url: &str,
-        bearer: Option<&str>,
+        auth: Option<&HttpAuth>,
         session_id: Option<&str>,
         method: &str,
         params: Option<Value>,
@@ -185,14 +210,13 @@ impl HttpMcpClient {
             params,
         };
 
-        let mut builder = self
-            .http
-            .post(url)
-            .header("Accept", "application/json, text/event-stream")
-            .json(&req);
-        if let Some(tok) = bearer {
-            builder = builder.bearer_auth(tok);
-        }
+        let mut builder = Self::apply_auth(
+            self.http
+                .post(url)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&req),
+            auth,
+        );
         if let Some(sid) = session_id {
             builder = builder.header("Mcp-Session-Id", sid);
         }
@@ -342,16 +366,80 @@ mod tests {
         let client = HttpMcpClient::new();
         let url = format!("http://{addr}/mcp");
 
-        let r1 = client.call_tool(&url, Some("tok"), "ping", json!({})).await.unwrap();
-        let r2 = client.call_tool(&url, Some("tok"), "ping", json!({})).await.unwrap();
+        let bearer_auth = HttpAuth::Bearer("tok".into());
+        let r1 = client
+            .call_tool(&url, Some(&bearer_auth), "ping", json!({}))
+            .await
+            .unwrap();
+        let r2 = client
+            .call_tool(&url, Some(&bearer_auth), "ping", json!({}))
+            .await
+            .unwrap();
         assert_eq!(r1.content[0].text.as_deref(), Some("ok:sess-1"));
         assert_eq!(r2.content[0].text.as_deref(), Some("ok:sess-1"));
         assert_eq!(st.init_count.load(Ordering::SeqCst), 1);
 
         // Expire current session -> client automatically re-initializes and retries cleanly
         st.expire_next.store(true, Ordering::SeqCst);
-        let r3 = client.call_tool(&url, Some("tok"), "ping", json!({})).await.unwrap();
+        let r3 = client
+            .call_tool(&url, Some(&bearer_auth), "ping", json!({}))
+            .await
+            .unwrap();
         assert_eq!(r3.content[0].text.as_deref(), Some("ok:sess-2"));
         assert_eq!(st.init_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn custom_header_auth_is_sent_on_rpc_requests() {
+        async fn header_handler(headers: HeaderMap, Json(req): Json<Value>) -> impl IntoResponse {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            if headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()) != Some("test-api-key") {
+                return (StatusCode::FORBIDDEN, "Missing X-Goog-Api-Key").into_response();
+            }
+            match method {
+                "initialize" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": "2025-03-26", "capabilities": { "tools": {} } }
+                    })),
+                )
+                    .into_response(),
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{ "name": "search_documents", "description": "Search docs", "inputSchema": { "type": "object" } }]
+                        }
+                    })),
+                )
+                    .into_response(),
+                _ => StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+
+        let app = Router::new().route("/mcp", post(header_handler));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpMcpClient::new();
+        let auth = HttpAuth::Header {
+            name: "X-Goog-Api-Key".into(),
+            value: "test-api-key".into(),
+        };
+        let tools = client
+            .list_tools(&format!("http://{addr}/mcp"), Some(&auth))
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "search_documents");
     }
 }

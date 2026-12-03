@@ -532,6 +532,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         bundled_skill_names: vec![],
         setup_instructions: None,
         setup_url: None,
+        source_url: None,
         secret_required: false,
     });
     cfg.custom_plugins.push(PluginManifest {
@@ -551,6 +552,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         bundled_skill_names: vec![],
         setup_instructions: None,
         setup_url: None,
+        source_url: None,
         secret_required: false,
     });
 

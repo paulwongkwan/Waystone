@@ -230,7 +230,11 @@ const BUNDLED_SKILLS: &[EmbeddedSkill] = &[
     },
 ];
 
-/// Returns the 45 curated official MCP servers for native Windows.
+pub const GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID: &str =
+    "1054515043691-b182c3l9ujj142mpjfjjgsbmn0dtdgev.apps.googleusercontent.com";
+pub const GOOGLE_WORKSPACE_TOKEN_RELAY_URL: &str = "https://gcloudauth.prism6.com/oauth/token";
+
+/// Returns the 46 curated official MCP servers for native Windows.
 pub fn default_plugins() -> Vec<PluginManifest> {
     vec![
         PluginManifest {
@@ -246,6 +250,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Enter semicolon-separated Windows folders the Filesystem server may access (e.g. C:\\Projects;D:\\Docs). Sensitive paths (Windows, System32, .ssh, .aws, .kube) are always blocked.".into(),
             ),
             setup_url: None,
+            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/filesystem.rs".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -259,6 +264,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/fetch.rs".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -272,6 +278,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/time.rs".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -285,6 +292,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://github.com/paulwongkwan/Waystone/blob/main/crates/waystone-mcp/src/builtins/windiag.rs".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -304,6 +312,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Optional: set MEMORY_FILE_PATH to a permanent local .jsonl file path (e.g. C:\\Users\\<you>\\Documents\\memory.jsonl) so npx cache clears do not wipe stored entities and relations.".into(),
             ),
             setup_url: Some("https://github.com/modelcontextprotocol/servers/tree/main/src/memory".into()),
+            source_url: Some("https://github.com/modelcontextprotocol/servers/tree/main/src/memory".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -324,6 +333,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -343,6 +353,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Works without an API key. For higher rate limits and private repositories:\n1. Sign in at context7.com/dashboard and create a free API key.\n2. Paste it into CONTEXT7_API_KEY below (encrypted via Windows DPAPI).".into(),
             ),
             setup_url: Some("https://context7.com/dashboard".into()),
+            source_url: Some("https://github.com/upstash/context7".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -360,6 +371,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec!["microsoft/playwright-cli".into()],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://playwright.dev/docs/getting-started-mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -377,6 +389,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://github.com/modelcontextprotocol/servers/tree/main/src/git".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -393,6 +406,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec!["cloudflare/agents-sdk".into()],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://github.com/cloudflare/mcp-server-cloudflare".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -417,6 +431,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "1. Open GitHub > Settings > Developer settings > Personal access tokens (Fine-grained or Classic).\n2. Fine-grained PAT: grant Contents, Issues, and Pull Requests (Read & write) on your target repositories. Classic PAT: select repo (plus workflow / read:org if needed).\n3. Generate the token and paste it into GITHUB_PAT below (encrypted via Windows DPAPI).".into(),
             ),
             setup_url: Some("https://github.com/settings/tokens".into()),
+            source_url: Some("https://github.com/github/github-mcp-server".into()),
             secret_required: true,
         },
         PluginManifest {
@@ -440,6 +455,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
             setup_url: Some("https://linear.app/docs/mcp".into()),
+            source_url: Some("https://linear.app/docs/mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -463,6 +479,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
             setup_url: Some("https://developers.notion.com/docs/mcp".into()),
+            source_url: Some("https://developers.notion.com/guides/mcp/overview".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -486,6 +503,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
             setup_url: Some("https://docs.sentry.io/product/sentry-mcp/".into()),
+            source_url: Some("https://docs.sentry.io/product/sentry-mcp/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -503,6 +521,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec!["ChromeDevTools/chrome-devtools".into()],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://github.com/ChromeDevTools/chrome-devtools-mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -526,6 +545,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
             setup_url: Some("https://developers.cloudflare.com/agents/model-context-protocol/".into()),
+            source_url: Some("https://developers.cloudflare.com/agents/model-context-protocol/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -549,6 +569,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.\nNote: Stripe OAuth sessions expire after 14 days; click Reconnect when prompted.".into(),
             ),
             setup_url: Some("https://docs.stripe.com/mcp".into()),
+            source_url: Some("https://docs.stripe.com/mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -568,6 +589,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Uses your local Firebase CLI login (no API key required):\n1. Run `npx -y firebase-tools@latest login` once in PowerShell and complete Google sign-in.\n2. Enable this server and click Refresh Tools.".into(),
             ),
             setup_url: Some("https://firebase.google.com/docs/cli".into()),
+            source_url: Some("https://firebase.google.com/docs/ai-assistance/mcp-server".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -591,6 +613,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
             setup_url: Some("https://developers.figma.com/docs/figma-mcp-server/".into()),
+            source_url: Some("https://developers.figma.com/docs/figma-mcp-server/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -614,6 +637,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
             setup_url: Some("https://supabase.com/docs/guides/getting-started/mcp".into()),
+            source_url: Some("https://supabase.com/docs/guides/ai-tools/mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -637,6 +661,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 (PKCE + DPAPI encrypted). Optionally paste a personal access token below as a fallback.".into(),
             ),
             setup_url: Some("https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/".into()),
+            source_url: Some("https://docs.netlify.com/build/build-with-ai/netlify-mcp-server/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -653,7 +678,31 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec!["google-gemini/gemini-api-dev".into()],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://ai.google.dev/gemini-api/docs/mcp".into()),
             secret_required: false,
+        },
+        PluginManifest {
+            id: "google-developer-knowledge".into(),
+            name: "Google Developer Knowledge".into(),
+            description: "Official Google Developer Knowledge remote MCP server for searching and retrieving Google Cloud, Android, Firebase, and Flutter docs as Markdown.".into(),
+            category: "Docs".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: "https://developerknowledge.googleapis.com/mcp".into(),
+                auth_mode: AuthMode::HeaderSecret {
+                    header_name: "X-Goog-Api-Key".into(),
+                    secret_key: "GOOGLE_DEV_KNOWLEDGE_API_KEY".into(),
+                    hint: "Google Cloud API Key (X-Goog-Api-Key)".into(),
+                },
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec![],
+            setup_instructions: Some(
+                "1. In Google Cloud Console, enable the Developer Knowledge API (`developerknowledge.googleapis.com`) on your project.\n2. Open APIs & Services > Credentials and create an API key (optionally restrict it to Developer Knowledge API).\n3. Paste the API key below (sent cleanly via the `X-Goog-Api-Key` header and encrypted with Windows DPAPI).".into(),
+            ),
+            setup_url: Some("https://console.cloud.google.com/apis/credentials".into()),
+            source_url: Some("https://developers.google.com/knowledge/mcp-sdk".into()),
+            secret_required: true,
         },
         PluginManifest {
             id: "mongodb-atlas".into(),
@@ -672,6 +721,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "1. Open MongoDB Atlas > Database > Connect > Drivers (or use your local MongoDB URI).\n2. Copy the URI: mongodb+srv://<user>:<password>@<cluster>.mongodb.net/<db>?retryWrites=true&w=majority (or mongodb://127.0.0.1:27017/<db>).\n3. Paste it into MDB_MCP_CONNECTION_STRING below (encrypted via Windows DPAPI; passed via environment variable, never CLI args).".into(),
             ),
             setup_url: Some("https://cloud.mongodb.com".into()),
+            source_url: Some("https://github.com/mongodb-js/mongodb-mcp-server".into()),
             secret_required: true,
         },
         // =====================================================================
@@ -690,18 +740,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/gmail.compose".into(),
                         "https://www.googleapis.com/auth/gmail.modify".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-gmail".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -716,18 +767,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/drive.readonly".into(),
                         "https://www.googleapis.com/auth/drive.file".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-drive".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -744,18 +796,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/documents.readonly".into(),
                         "https://www.googleapis.com/auth/documents".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-docs".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -772,18 +825,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/spreadsheets.readonly".into(),
                         "https://www.googleapis.com/auth/spreadsheets".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-sheets".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -800,18 +854,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/presentations.readonly".into(),
                         "https://www.googleapis.com/auth/presentations".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-slides".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -828,18 +883,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/calendar.events.readonly".into(),
                         "https://www.googleapis.com/auth/calendar.events".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-calendar".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -858,18 +914,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/chat.users.readstate".into(),
                         "https://www.googleapis.com/auth/chat.users.spacesettings".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-chat".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback. For write operations (sending messages), also configure the Chat app in Google Cloud Console > Google Chat API > Configuration.\n3. Paste your shared Google OAuth Client ID and Client Secret below, click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.\nNote: For write operations (sending messages), also configure the Chat app in Google Cloud Console > Google Chat API > Configuration.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -884,18 +941,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/tasks.readonly".into(),
                         "https://www.googleapis.com/auth/tasks".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-tasks".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -911,18 +969,19 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                         "https://www.googleapis.com/auth/userinfo.profile".into(),
                         "https://www.googleapis.com/auth/contacts.readonly".into(),
                     ],
-                    client_id: None,
+                    client_id: Some(GOOGLE_WORKSPACE_DEFAULT_CLIENT_ID.into()),
                     authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
-                    token_endpoint: Some("https://oauth2.googleapis.com/token".into()),
+                    token_endpoint: Some(GOOGLE_WORKSPACE_TOKEN_RELAY_URL.into()),
                 },
             },
             default_enabled: false,
             custom: false,
             bundled_skill_names: vec!["googleworkspace/gws-people".into()],
             setup_instructions: Some(
-                "1. Open Google Workspace MCP guide / Cloud Console (Personal mode onboarding or Google Auth Platform > Clients > Create Client with 'Use this client for an AI-powered agent' checked).\n2. Add Authorized Redirect URI: http://127.0.0.1:47200/oauth/callback (or create a Desktop app OAuth client).\n3. Paste your OAuth Client ID and Client Secret below once (shared across all 9 Google Workspace servers), click Save & Refresh, then click 'Sign in with Chrome'.".into(),
+                "Click 'Sign in with Chrome' to authorize via Waystone's Google OAuth relay (PKCE + Windows DPAPI encrypted; no Client Secret required). Optionally paste your own Google Cloud OAuth Client ID & Client Secret (or client_secret_*.json) below to use your own GCP project instead.".into(),
             ),
             setup_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
+            source_url: Some("https://developers.google.com/workspace/guides/configure-mcp-servers".into()),
             secret_required: false,
         },
         // =====================================================================
@@ -949,6 +1008,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize GitLab.com via OAuth 2.0 Dynamic Client Registration (mcp scope). Optionally enter a pre-registered OAuth Client ID/Secret or fine-grained PAT with MCP Execute permission below. For GitLab Self-Managed, add https://<host>/api/v4/mcp via '+ Add Custom Server'.".into(),
             ),
             setup_url: Some("https://docs.gitlab.com/user/model_context_protocol/mcp_server/".into()),
+            source_url: Some("https://docs.gitlab.com/user/model_context_protocol/mcp_server/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -965,6 +1025,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec!["anthropics/claude-api".into()],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://platform.claude.com/docs/en/mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -981,6 +1042,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             bundled_skill_names: vec![],
             setup_instructions: None,
             setup_url: None,
+            source_url: Some("https://docs.devin.ai/work-with-devin/deepwiki-mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1004,6 +1066,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a custom OAuth client or API token below.".into(),
             ),
             setup_url: Some("https://support.atlassian.com/rovo/docs/getting-started-with-the-atlassian-remote-mcp-server/".into()),
+            source_url: Some("https://support.atlassian.com/rovo/docs/getting-started-with-the-atlassian-remote-mcp-server/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1027,6 +1090,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize Vercel via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a token below as fallback.".into(),
             ),
             setup_url: Some("https://vercel.com/docs/mcp/vercel-mcp".into()),
+            source_url: Some("https://vercel.com/docs/agent-resources/vercel-mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1050,6 +1114,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize ClickUp via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure an API token below as fallback.".into(),
             ),
             setup_url: Some("https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server".into()),
+            source_url: Some("https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1073,6 +1138,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize Intercom via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a bearer token below as fallback.".into(),
             ),
             setup_url: Some("https://developers.intercom.com/docs/guides/mcp".into()),
+            source_url: Some("https://developers.intercom.com/docs/guides/mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1096,6 +1162,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize PostHog via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a personal API key below as fallback.".into(),
             ),
             setup_url: Some("https://posthog.com/docs/model-context-protocol".into()),
+            source_url: Some("https://posthog.com/docs/model-context-protocol".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1119,6 +1186,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize PayPal via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
             setup_url: Some("https://mcp.paypal.com/".into()),
+            source_url: Some("https://mcp.paypal.com/".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1142,6 +1210,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize Square via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
             setup_url: Some("https://developer.squareup.com/docs/mcp".into()),
+            source_url: Some("https://developer.squareup.com/docs/mcp".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1165,6 +1234,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize Neon via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted). Optionally configure a Neon API key below as fallback.".into(),
             ),
             setup_url: Some("https://neon.com/docs/ai/neon-mcp-server".into()),
+            source_url: Some("https://neon.com/docs/ai/neon-mcp-server".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1188,6 +1258,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize Prisma via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
             setup_url: Some("https://www.prisma.io/docs/postgres/integrations/mcp-server".into()),
+            source_url: Some("https://www.prisma.io/docs/ai/tools/mcp-server".into()),
             secret_required: false,
         },
         PluginManifest {
@@ -1211,6 +1282,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
                 "Click 'Sign in with Chrome' to authorize Webflow via OAuth 2.1 Dynamic Client Registration (PKCE + DPAPI encrypted).".into(),
             ),
             setup_url: Some("https://developers.webflow.com/data/docs/ai-tools".into()),
+            source_url: Some("https://developers.webflow.com/mcp/reference/overview".into()),
             secret_required: false,
         },
     ]
@@ -1306,7 +1378,7 @@ mod tests {
     fn catalog_plugins_have_icons_clean_names_and_token_instructions() {
         let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/plugin-icons");
         let plugins = default_plugins();
-        assert_eq!(plugins.len(), 45);
+        assert_eq!(plugins.len(), 46);
 
         for m in plugins {
             // Clean names: never embed third-party agent names in default catalog display names
@@ -1319,7 +1391,7 @@ mod tests {
                 );
             }
 
-            // Every plugin must have an official SVG or PNG icon asset
+            // Every plugin must have an official SVG or PNG icon asset and verified source_url
             let svg = icons_dir.join(format!("{}.svg", m.id));
             let png = icons_dir.join(format!("{}.png", m.id));
             assert!(
@@ -1328,11 +1400,22 @@ mod tests {
                 m.id,
                 icons_dir.display()
             );
+            assert!(
+                m.source_url
+                    .as_deref()
+                    .map(|s| s.starts_with("https://"))
+                    .unwrap_or(false),
+                "Plugin `{}` is missing an https:// source_url",
+                m.id
+            );
 
             // Any plugin requiring/accepting tokens, secrets, or OAuth must provide clear docs
             let needs_auth_docs = match &m.runtime {
                 PluginRuntime::RemoteHttp {
-                    auth_mode: AuthMode::BearerSecret { .. } | AuthMode::OAuth2 { .. },
+                    auth_mode:
+                        AuthMode::BearerSecret { .. }
+                        | AuthMode::HeaderSecret { .. }
+                        | AuthMode::OAuth2 { .. },
                     ..
                 } => true,
                 PluginRuntime::Stdio { env_keys, .. } => !env_keys.is_empty(),

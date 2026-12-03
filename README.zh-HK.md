@@ -9,10 +9,10 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![測試版發佈](https://img.shields.io/badge/發佈-v0.1.0--beta.1-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.1)
+[![測試版發佈](https://img.shields.io/badge/發佈-v0.1.0--beta.2-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2)
 [![支援平台](https://img.shields.io/badge/平台-Windows%2010%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20Fluent-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
-[![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-45%20個伺服器-10B981?style=for-the-badge)](#-45-個官方-mcp-伺服器目錄官方圖示總覽)
+[![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-46%20個伺服器-10B981?style=for-the-badge)](#-46-個官方-mcp-伺服器目錄官方圖示總覽)
 [![外部官方技能](https://img.shields.io/badge/技能庫-31%20項外部官方技能-8B5CF6?style=for-the-badge)](#-5-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
@@ -27,7 +27,7 @@ Waystone 為 Windows 上的 AI 編程助手提供單一、超輕量的 **Model C
 <p align="center">
   <img src="assets/screenshots/catalog-zh-hk.png" alt="Waystone 繁體中文（香港）深色主題介面" width="92%" />
   <br />
-  <sub><b>繁體中文（香港）深色主題</b> — 45 個官方 MCP 伺服器目錄、即時搜尋篩選與閘道狀態監察（約 20 MB RAM）。</sub>
+  <sub><b>繁體中文（香港）深色主題</b> — 46 個官方 MCP 伺服器目錄、即時搜尋篩選與閘道狀態監察（約 20 MB RAM）。</sub>
 </p>
 
 <table>
@@ -64,10 +64,10 @@ flowchart LR
         PROJ["AI 用戶端技能投影<br/>(~/.claude, ~/.gemini/antigravity, ~/.agents)"]
     end
 
-    subgraph Servers["45 個官方 MCP 伺服器 + 31 項外部官方技能"]
+    subgraph Servers["46 個官方 MCP 伺服器 + 31 項外部官方技能"]
         BI["內置 Rust (4)<br/>filesystem · fetch · time · windows-diagnostics"]
         ST["延遲啟動 npx / uvx Stdio (8)<br/>按需啟動、閒置自動回收"]
-        OA["遠端 HTTP 與 OAuth 2.1 (24)<br/>文件 · GitHub · GitLab · Stripe · Linear..."]
+        OA["遠端 HTTP 與 OAuth 2.1 (25)<br/>文件 · GitHub · GitLab · Stripe · Linear..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
     end
 
@@ -83,11 +83,11 @@ flowchart LR
 - 🖥️ **原生 Windows Fluent 介面與系統匣** *（Slint 軟件渲染 + Win32 系統匣）*：
   - 純 Rust 單一執行檔（開啟視窗約 15–28 MB RAM；縮小至系統匣約 4–8 MB）。
   - 支援 **繁體中文（香港）** 與 **English**、**深色／淺色主題**、**縮小至系統匣**、**開機自動啟動**，以及自動消失的狀態通知橫幅（一般提示 4 秒、錯誤 8 秒、背景操作 15 秒）。
-- 🧩 **45 個官方 MCP 伺服器目錄（免 Docker）**：
-  - **4 個內置 Rust 伺服器**（零額外執行環境）、**8 個延遲啟動 `npx` / `uvx` stdio 伺服器**（`CREATE_NO_WINDOW` 隱藏視窗 + Windows Job Object 自動清理）、**4 個免驗證遠端文件伺服器**、**1 個 PAT 遠端伺服器**、**19 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace 遠端伺服器**。
+- 🧩 **46 個官方 MCP 伺服器目錄（免 Docker）**：
+  - **4 個內置 Rust 伺服器**（零額外執行環境）、**8 個延遲啟動 `npx` / `uvx` stdio 伺服器**（`CREATE_NO_WINDOW` 隱藏視窗 + Windows Job Object 自動清理）、**4 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**19 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace 遠端伺服器**，每個伺服器均提供可點擊的 **官方來源** 連結，並在代理呼叫 `mcp-add` / `mcp-remove` 時即時同步目錄。
 - 🔐 **啟用前驗證把關與 Windows DPAPI 加密保險庫**：
   - 需要登入或金鑰的伺服器必須完成認證／設定後才會正式啟用。
-  - 支援 RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 + PKCE `S256` 透過 Google Chrome 登入，並以 Windows DPAPI（`CryptProtectData`）加密儲存於 `secrets.bin`。
+  - 支援 RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 + PKCE `S256` 透過 Google Chrome 登入（Google Workspace 支援一鍵 Chrome 登入或自訂 GCP 用戶端覆寫），並以 Windows DPAPI（`CryptProtectData`）加密儲存於 `secrets.bin`。
 - 📚 **31 項已驗證外部官方技能 ＋ 自訂連結與用戶端投影**：
   - 所有內建技能均來自各官方上游外部儲存庫（不依賴 Waystone 佔位檔案）。
   - 支援 `owner/repo`、GitHub / GitLab 連結、Raw `SKILL.md` 或 JSON 目錄連結匯入，並顯示即時同步進度條。
@@ -97,7 +97,7 @@ flowchart LR
 
 ---
 
-## 🧩 45 個官方 MCP 伺服器目錄（官方圖示總覽）
+## 🧩 46 個官方 MCP 伺服器目錄（官方圖示總覽）
 
 ### 內置 Rust 伺服器（4 個）— 零外部執行環境
 
@@ -130,10 +130,11 @@ flowchart LR
 | <img src="assets/plugin-icons/anthropic-docs.svg" width="22" height="22" alt="Anthropic Docs" /> | **Anthropic Docs** (`anthropic-docs`) | Docs | `https://platform.claude.com/docs/mcp` |
 | <img src="assets/plugin-icons/deepwiki.svg" width="22" height="22" alt="DeepWiki" /> | **DeepWiki** (`deepwiki`) | Docs | `https://mcp.deepwiki.com/mcp` |
 
-### 需要認證的遠端 MCP 伺服器（20 個）— Bearer PAT 與 OAuth 2.1 + DCR
+### 需要認證的遠端 MCP 伺服器（21 個）— API 金鑰、Bearer PAT 與 OAuth 2.1 + DCR
 
 | 圖示 | 伺服器名稱 | 驗證方式 | 分類 |
 | :---: | :--- | :--- | :--- |
+| <img src="assets/plugin-icons/google-developer-knowledge.svg" width="22" height="22" alt="Google Developer Knowledge" /> | **Google Developer Knowledge** (`google-developer-knowledge`) | Header (`X-Goog-Api-Key`) | Docs |
 | <img src="assets/readme-icons/github.svg" width="22" height="22" alt="GitHub" /> | **GitHub** (`github`) | Bearer (`GITHUB_PAT`) | VCS |
 | <img src="assets/plugin-icons/gitlab.svg" width="22" height="22" alt="GitLab" /> | **GitLab** (`gitlab`) | OAuth 2.1 + DCR / PAT | VCS |
 | <img src="assets/plugin-icons/linear.svg" width="22" height="22" alt="Linear" /> | **Linear** (`linear`) | OAuth 2.1 + DCR / PAT | Productivity |
@@ -155,7 +156,7 @@ flowchart LR
 | <img src="assets/readme-icons/square.svg" width="22" height="22" alt="Square" /> | **Square** (`square`) | OAuth 2.1 + DCR | Payments |
 | <img src="assets/plugin-icons/intercom.svg" width="22" height="22" alt="Intercom" /> | **Intercom** (`intercom`) | OAuth 2.1 + DCR / Token | Support |
 
-### Google Workspace 官方遠端 MCP 伺服器（9 個）— 共用 OAuth 用戶端
+### Google Workspace 官方遠端 MCP 伺服器（9 個）— 一鍵 Chrome OAuth 登入
 
 | 圖示 | 伺服器名稱 | 服務功能 | 端點 |
 | :---: | :--- | :--- | :--- |
@@ -169,7 +170,7 @@ flowchart LR
 | <img src="assets/plugin-icons/google-tasks.svg" width="22" height="22" alt="Google Tasks" /> | **Google Tasks** (`google-tasks`) | 管理待辦清單、到期日與工作項目 | `tasksmcp.googleapis.com/mcp/v1self` |
 | <img src="assets/plugin-icons/google-people.svg" width="22" height="22" alt="Google People" /> | **Google People** (`google-people`) | 查閱組織聯絡人與個人檔案（唯讀） | `people.googleapis.com/mcp/v1` |
 
-*另可透過 **+ 新增自訂伺服器** 自由新增任意數量的自訂 Stdio / Streamable HTTP MCP 伺服器（單一表單或貼上 `mcpServers` JSON）。*
+*另可透過 **+ 新增自訂伺服器** 自由新增任意數量的自訂 Stdio / Streamable HTTP MCP 伺服器（單一表單或貼上 `mcpServers` JSON），支援刪除按鈕，並於 AI 代理呼叫 `mcp-add` / `mcp-remove` 時即時更新介面目錄。*
 
 ---
 
@@ -177,7 +178,7 @@ flowchart LR
 
 ### 方法一：使用 Windows 安裝程式 *（建議）*
 
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.1) 下載 **`Waystone-0.1.0-beta.1-x64-setup.exe`**。
+1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2) 下載 **`Waystone-0.1.0-beta.2-x64-setup.exe`**。
 2. 執行安裝程式（預設為單一使用者安裝，毋須系統管理員權限）。
 3. 安裝時可選擇：
    - 建立桌面捷徑。
@@ -186,7 +187,7 @@ flowchart LR
 
 ### 方法二：免安裝便攜版 ZIP
 
-1. 下載 **`Waystone-0.1.0-beta.1-x64-portable.zip`**。
+1. 下載 **`Waystone-0.1.0-beta.2-x64-portable.zip`**（[GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.2)）。
 2. 解壓縮至任意資料夾（例如 `D:\Tools\Waystone\`）。
 3. 執行 `waystone.exe`。設定檔與資料庫同樣會儲存於 `%APPDATA%\Waystone\`（或你指定的自訂資料目錄）。
 
@@ -205,7 +206,7 @@ cargo build --release
 建置 Windows 安裝檔（`.exe`）及便攜版（`.zip`）：
 
 ```powershell
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.1"
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.2"
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*
@@ -257,16 +258,11 @@ Waystone 會自動掃描以下 10 款用戶端設定檔位置：
 
 ### 4. 🔐 Google Workspace MCP 設定（透過 Chrome 登入）
 
-所有 **9 個 Google Workspace 伺服器**共用**同一組** OAuth Client ID 與 Client Secret：
+所有 **9 個 Google Workspace 伺服器**已預設透過 Waystone 的無狀態 PKCE OAuth 中繼服務實現開箱即用（Token 僅以 Windows DPAPI 加密儲存於本機，毋須填寫 Client Secret）：
 
-1. 點擊任一 Google Workspace 伺服器的 **啟用**（或「設定指南／配置」）。
-2. 點擊 **在 Chrome 開啟 Google OAuth 用戶端頁面**（`https://console.cloud.google.com/auth/clients`）。
-3. 於你的 Google Cloud 專案建立 OAuth 2.0 用戶端：
-   - 勾選 **「Use this client for an AI-powered agent」**（`is_agentic`）。
-   - 選擇 **Desktop app**（桌面應用程式），或選擇 **Web application** 並新增已授權的重新導向 URI：`http://127.0.0.1:47200/oauth/callback`。
-   - 確認已在 Google Cloud 專案啟用相應 Workspace / Workspace MCP API；如 OAuth 同意畫面仍處於 Testing 狀態，請將自己的 Google 帳號加入 Test users。
-4. 貼上 Client ID 及 Client Secret（或直接把下載的 `client_secret_*.json` 貼入快速輸入框），按 **儲存並使用 Chrome 登入**。
-5. 於 Chrome 確認授權 *（Testing 狀態下請點「進階 → 前往應用程式（不安全）」）*。完成一次後，所有 9 個 Google Workspace 伺服器均會共用該組 OAuth 用戶端設定。
+1. 點擊任一 Google Workspace 伺服器的 **啟用**（或按 **使用 Chrome 登入**）。
+2. 於 Chrome 確認授權權限 *（在完整 Google 應用程式驗證完成前，請點「進階 → 前往 Waystone（不安全）」繼續）*。
+3. *（選用自訂 GCP 專案）* 開啟 **設定指南／配置** 即可覆寫為你自己的 Google Cloud OAuth 2.0 Client ID 與 Client Secret（或直接貼上 `client_secret_*.json`，9 個 Workspace 伺服器共用）。
 
 ### 5. 📚 技能目錄（**技能庫** 分頁）
 

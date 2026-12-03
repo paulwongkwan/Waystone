@@ -228,10 +228,23 @@ pub fn run_gui(
                 let has_secret_key = matches!(
                     &s.manifest.runtime,
                     PluginRuntime::RemoteHttp {
-                        auth_mode: AuthMode::OAuth2 { .. } | AuthMode::BearerSecret { .. },
+                        auth_mode: AuthMode::OAuth2 { .. }
+                            | AuthMode::BearerSecret { .. }
+                            | AuthMode::HeaderSecret { .. },
                         ..
                     }
                 ) || matches!(&s.manifest.runtime, PluginRuntime::Stdio { env_keys, .. } if !env_keys.is_empty());
+
+                let source_url = s
+                    .manifest
+                    .source_url
+                    .clone()
+                    .or_else(|| s.manifest.setup_url.clone())
+                    .or_else(|| match &s.manifest.runtime {
+                        PluginRuntime::RemoteHttp { url, .. } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
 
                 PluginRow {
                     id: s.manifest.id.clone().into(),
@@ -253,14 +266,16 @@ pub fn run_gui(
                     is_filesystem: s.manifest.id == "filesystem",
                     indexed_tools: s.indexed_tools as i32,
                     bundled_skills: s.manifest.bundled_skill_names.len() as i32,
+                    source_url: source_url.into(),
                     last_error: s.last_error.unwrap_or_default().into(),
                 }
             };
 
             let all_rows: Vec<PluginRow> = states.into_iter().map(to_row).collect();
-            let active_rows: Vec<PluginRow> =
+            let mut active_rows: Vec<PluginRow> =
                 all_rows.iter().filter(|r| r.enabled).cloned().collect();
-            let filtered_rows: Vec<PluginRow> = all_rows
+            active_rows.sort_by_key(|r| !r.custom);
+            let mut filtered_rows: Vec<PluginRow> = all_rows
                 .into_iter()
                 .filter(|r| {
                     let matches_search = search.is_empty()
@@ -273,16 +288,13 @@ pub fn run_gui(
                             r.runtime_label == "Stdio (npx/uvx)" || r.runtime_label == "Stdio"
                         }
                         "Remote / OAuth" => r.runtime_label == "Remote",
-                        "Custom" => gw
-                            .config_snapshot()
-                            .custom_plugins
-                            .iter()
-                            .any(|m| m.id == r.id.as_str()),
+                        "Custom" => r.custom,
                         _ => true,
                     };
                     matches_search && matches_kind
                 })
                 .collect();
+            filtered_rows.sort_by_key(|r| !r.custom);
 
             w.set_active_plugins(ModelRc::new(VecModel::from(active_rows)));
             w.set_plugins(ModelRc::new(VecModel::from(filtered_rows)));
@@ -699,6 +711,42 @@ pub fn run_gui(
         });
     }
 
+    // Instantly refresh Catalog, My Catalog, Gateway logs, and Skills when an AI agent calls `mcp-add` / `mcp-remove`
+    {
+        let mut plugins_rx = gateway.subscribe_plugins_changed();
+        let ui_weak_p = ui.as_weak();
+        let gw_p = Arc::clone(&gateway);
+        let rp_p = refresh_plugins.clone();
+        let rd_p = refresh_dashboard.clone();
+        let rs_p = refresh_skills.clone();
+        rt_handle.spawn(async move {
+            while let Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) = plugins_rx.recv().await {
+                let w_copy = ui_weak_p.clone();
+                let gw_c = Arc::clone(&gw_p);
+                let rp_c = rp_p.clone();
+                let rd_c = rd_p.clone();
+                let rs_c = rs_p.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = w_copy.upgrade() {
+                        if w.get_show_plugin_config() {
+                            let sel = w.get_selected_plugin_id();
+                            let exists = gw_c
+                                .all_manifests()
+                                .into_iter()
+                                .any(|m| m.id == sel.as_str());
+                            if !exists {
+                                w.set_show_plugin_config(false);
+                            }
+                        }
+                    }
+                    rp_c();
+                    rd_c();
+                    rs_c();
+                });
+            }
+        });
+    }
+
     // Wire Callbacks
     {
         let rd = refresh_dashboard.clone();
@@ -927,7 +975,8 @@ pub fn run_gui(
         ui.on_toggle_plugin_enabled(move |pid, enabled| {
             let pid_str = pid.to_string();
             if enabled {
-                match gw.plugin_auth_requirement(&pid_str) {
+                let auth_req = gw.plugin_auth_requirement(&pid_str);
+                match auth_req {
                     PluginAuthRequirement::NeedsGoogleOAuthCredentials
                     | PluginAuthRequirement::NeedsRequiredSecret => {
                         *pending_toggle.lock().unwrap() = Some(pid_str.clone());
@@ -936,7 +985,7 @@ pub fn run_gui(
                             open_plugin_config_drawer(&w, &gw, &pid_str, true);
                             let zh_hk = is_zh_hk(&gw.config_snapshot().language);
                             w.set_banner_is_error(false);
-                            let msg = if pid_str.starts_with("google-") {
+                            let msg = if auth_req == PluginAuthRequirement::NeedsGoogleOAuthCredentials {
                                 if zh_hk {
                                     format!("啟用 `{pid_str}` 前，請先填寫 Google OAuth Client ID 與 Client Secret（或貼上 client_secret_*.json）並使用 Chrome 登入。")
                                 } else {
@@ -1422,7 +1471,8 @@ pub fn run_gui(
                                 let _ = gw.vault().set(format!("pat:{pid_str}"), trimmed_sec);
                             }
                             PluginRuntime::RemoteHttp {
-                                auth_mode: AuthMode::BearerSecret { secret_key, .. },
+                                auth_mode: AuthMode::BearerSecret { secret_key, .. }
+                                    | AuthMode::HeaderSecret { secret_key, .. },
                                 ..
                             } => {
                                 let _ = gw
@@ -1688,6 +1738,10 @@ pub fn run_gui(
                 }
             };
 
+            let source_url = match &runtime {
+                PluginRuntime::RemoteHttp { url, .. } => Some(url.clone()),
+                _ => None,
+            };
             let manifest = PluginManifest {
                 id: pid.clone(),
                 name: pname,
@@ -1699,6 +1753,7 @@ pub fn run_gui(
                 bundled_skill_names: vec![],
                 setup_instructions: None,
                 setup_url: None,
+                source_url,
                 secret_required: false,
             };
 
@@ -2837,7 +2892,8 @@ fn open_plugin_config_drawer(
             );
             let (skeys, sel_k, sec_lbl, has_sec) = match &m.runtime {
                 PluginRuntime::RemoteHttp {
-                    auth_mode: AuthMode::BearerSecret { secret_key, hint },
+                    auth_mode: AuthMode::BearerSecret { secret_key, hint }
+                        | AuthMode::HeaderSecret { secret_key, hint, .. },
                     ..
                 } => (
                     vec![SharedString::from(secret_key.as_str())],

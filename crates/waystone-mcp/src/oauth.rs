@@ -110,6 +110,13 @@ impl OAuthManager {
         let is_google_auth = parsed_auth_ep
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
+        let is_google_direct_token_ep = Url::parse(&meta.token_endpoint)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case("oauth2.googleapis.com"))
+            })
+            .unwrap_or(false);
 
         let cleaned_secret = configured_client_secret
             .map(str::trim)
@@ -120,12 +127,18 @@ impl OAuthManager {
             let cid = configured_client_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            match (cid, cleaned_secret) {
-                (Some(id), Some(sec)) => (id, Some(sec)),
-                _ => anyhow::bail!(
-                    "Google Workspace MCP requires a Google Cloud OAuth 2.0 Client ID and Client Secret (Google does not support Dynamic Client Registration). Click 'Setup / Configure' and paste your Client ID & Client Secret or Google Cloud client_secret_*.json (shared across all 9 Google Workspace servers)."
-                ),
+                .map(ToString::to_string)
+                .context(
+                    "Google Workspace MCP requires a Google Cloud OAuth 2.0 Client ID (Google does not support Dynamic Client Registration). Click 'Setup / Configure' and paste your Client ID & Client Secret or Google Cloud client_secret_*.json.",
+                )?;
+            if is_google_direct_token_ep {
+                let sec = cleaned_secret.context(
+                    "Direct Google OAuth token exchange (oauth2.googleapis.com) requires a Google Cloud OAuth 2.0 Client Secret. Click 'Setup / Configure' and paste your Client ID & Client Secret or Google Cloud client_secret_*.json.",
+                )?;
+                (cid, Some(sec))
+            } else {
+                // Token relay endpoint injects client_secret server-side.
+                (cid, cleaned_secret)
             }
         } else if let Some(cid) = configured_client_id
             .map(str::trim)
@@ -714,6 +727,84 @@ mod tests {
         assert_eq!(saved.access_token, "g_access");
         assert_eq!(saved.refresh_token.as_deref(), Some("g_refresh"));
         assert_eq!(saved.client_secret.as_deref(), Some("g-client-secret"));
+    }
+
+    #[tokio::test]
+    async fn google_oauth_direct_endpoint_requires_client_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mgr = OAuthManager::new(vault);
+        let scopes = vec!["https://www.googleapis.com/auth/gmail.readonly".into()];
+
+        let err = mgr
+            .prepare_login_flow(
+                "google-gmail",
+                "https://gmailmcp.googleapis.com/mcp/v1self",
+                47200,
+                &scopes,
+                Some("g-cid"),
+                None,
+                Some("https://accounts.google.com/o/oauth2/v2/auth"),
+                Some("https://oauth2.googleapis.com/token"),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Client Secret"));
+    }
+
+    #[tokio::test]
+    async fn google_oauth_relay_endpoint_works_without_client_secret() {
+        let app = Router::new().route(
+            "/oauth/token",
+            post(|axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                assert_eq!(form.get("client_id").unwrap(), "g-cid");
+                assert!(!form.contains_key("client_secret"));
+                Json(serde_json::json!({
+                    "access_token": "relay_access",
+                    "refresh_token": "relay_refresh",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mgr = OAuthManager::new(vault.clone());
+        let scopes = vec!["https://www.googleapis.com/auth/gmail.readonly".into()];
+        let relay_ep = format!("http://{addr}/oauth/token");
+
+        let auth_url = mgr
+            .prepare_login_flow(
+                "google-gmail",
+                "https://gmailmcp.googleapis.com/mcp/v1self",
+                47200,
+                &scopes,
+                Some("g-cid"),
+                None,
+                Some("https://accounts.google.com/o/oauth2/v2/auth"),
+                Some(&relay_ep),
+            )
+            .await
+            .unwrap();
+        let parsed = Url::parse(&auth_url).unwrap();
+        let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(qp.get("access_type").map(String::as_str), Some("offline"));
+        assert_eq!(qp.get("prompt").map(String::as_str), Some("consent"));
+        assert_eq!(qp.get("client_id").map(String::as_str), Some("g-cid"));
+
+        let state = qp.get("state").unwrap().clone();
+        let pid = mgr.handle_callback("code_relay", &state).await.unwrap();
+        assert_eq!(pid, "google-gmail");
+        let saved = vault.get_oauth_token("google-gmail").unwrap();
+        assert_eq!(saved.access_token, "relay_access");
+        assert_eq!(saved.refresh_token.as_deref(), Some("relay_refresh"));
+        assert!(saved.client_secret.is_none());
     }
 
     #[test]
