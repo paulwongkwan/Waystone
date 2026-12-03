@@ -230,6 +230,13 @@ pub enum AgentKind {
     Codex,
     Cline,
     Zed,
+    OpenCode,
+    QwenCode,
+    CopilotCli,
+    RooCode,
+    Kiro,
+    Amp,
+    LmStudio,
 }
 
 impl AgentKind {
@@ -245,6 +252,13 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Cline => "cline",
             Self::Zed => "zed",
+            Self::OpenCode => "opencode",
+            Self::QwenCode => "qwen-code",
+            Self::CopilotCli => "copilot-cli",
+            Self::RooCode => "roo-code",
+            Self::Kiro => "kiro",
+            Self::Amp => "amp",
+            Self::LmStudio => "lm-studio",
         }
     }
 
@@ -260,6 +274,13 @@ impl AgentKind {
             Self::Codex => "OpenAI Codex CLI",
             Self::Cline => "Cline (VS Code)",
             Self::Zed => "Zed",
+            Self::OpenCode => "OpenCode",
+            Self::QwenCode => "Qwen Code (CLI)",
+            Self::CopilotCli => "GitHub Copilot CLI",
+            Self::RooCode => "Roo Code (VS Code)",
+            Self::Kiro => "Kiro (AWS)",
+            Self::Amp => "Amp (Sourcegraph)",
+            Self::LmStudio => "LM Studio",
         }
     }
 }
@@ -271,6 +292,42 @@ pub enum AgentTransport {
     #[default]
     Http,
     Stdio,
+}
+
+/// Global strategy for dynamically injected Waystone agent guidance (Skill / Brief Rule).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentGuidanceMode {
+    None,
+    #[default]
+    SkillOnly,
+    SkillAndRule,
+}
+
+impl AgentGuidanceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SkillOnly => "skill_only",
+            Self::SkillAndRule => "skill_and_rule",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Self::None,
+            "skill_and_rule" | "both" | "rule" => Self::SkillAndRule,
+            _ => Self::SkillOnly,
+        }
+    }
+
+    pub fn wants_skill(self) -> bool {
+        matches!(self, Self::SkillOnly | Self::SkillAndRule)
+    }
+
+    pub fn wants_rule(self) -> bool {
+        matches!(self, Self::SkillAndRule)
+    }
 }
 
 /// Detected status of an AI agent on the local Windows PC.
@@ -287,6 +344,9 @@ pub struct AgentStatus {
     pub stdio_command: String,
     pub router_skill_installed: bool,
     pub router_skill_supported: bool,
+    pub router_rule_installed: bool,
+    pub router_rule_supported: bool,
+    pub guidance_mode: AgentGuidanceMode,
     pub detection_reason: String,
     pub extra: BTreeMap<String, String>,
 }

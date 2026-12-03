@@ -9,11 +9,12 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.4-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.5-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.5)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-26%20個伺服器-10B981?style=for-the-badge)](#-26-個官方-mcp-伺服器目錄官方圖示總覽)
+[![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2017%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
 [![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-5-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
@@ -25,12 +26,12 @@ Waystone 為 **Windows** 與 **macOS（Apple Silicon）** 的 AI 編程助手提
 
 ## 🤔 甚麼是 MCP Gateway？為甚麼你需要閘道？
 
-**MCP Gateway（MCP 閘道）** 是部署在本機的單一控制平面與探索代理，統一管理你所有的 MCP 伺服器與 Agent Skills。你毋須在每個 AI 編輯器重複設定相同的伺服器和權杖，只需讓 Claude Code、Claude Desktop、Cursor、VS Code、Windsurf、Gemini CLI、Antigravity、Codex CLI、Cline 與 Zed 全部連向 **同一個端點**（`http://127.0.0.1:18964/mcp` 或 `waystone stdio`）。
+**MCP Gateway（MCP 閘道）** 是部署在本機的單一控制平面與探索代理，統一管理你所有的 MCP 伺服器與 Agent Skills。你毋須在每個 AI 編輯器重複設定相同的伺服器和權杖，只需讓 Claude Code、Claude Desktop、Cursor、VS Code、Windsurf、Gemini CLI、Antigravity、Codex CLI、Cline、Zed、OpenCode、Qwen Code、Copilot CLI、Roo Code、Kiro、Amp 與 LM Studio 全部連向 **同一個端點**（`http://127.0.0.1:18964/mcp` 或 `waystone stdio`）。
 
 | 沒有閘道時的常見痛點 | 使用 Waystone MCP Gateway 後 |
 | :--- | :--- |
 | **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **按需探索（`search_tools` / `search_skills`）** — 用戶端只載入 6 個精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 混合搜尋即時取用真正需要的工具。 |
-| **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 26+ 個官方與自訂 MCP 伺服器，一鍵連接多達 **10 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
+| **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 26+ 個官方與自訂 MCP 伺服器，一鍵連接多達 **17 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
 | **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
 | **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI** 或 **macOS 鑰匙圈 AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
 | **缺乏執行把關與除錯視角** — AI 代理直接調用寫入／刪除工具卻無人工審查或紀錄。 | **安全審查閘道、測試場與即時日誌** — 支援 **唯讀模式（Safe Mode）**、個別工具停用、高風險工具 **互動式人工審批彈窗**、**工具測試場（Playground）** 及 `stderr` 即時日誌。 |
@@ -66,18 +67,18 @@ Waystone 為 **Windows** 與 **macOS（Apple Silicon）** 的 AI 編程助手提
 
 ```mermaid
 flowchart LR
-    subgraph Clients["10 款支援的 Windows 與 macOS AI 用戶端"]
+    subgraph Clients["17 款支援的 Windows 與 macOS AI 用戶端"]
         CC["Claude Code / Desktop"]
         VSC["VS Code / Cursor / Windsurf"]
-        GEM["Gemini CLI / Antigravity"]
-        OT["Codex CLI / Cline / Zed"]
+        GEM["Gemini CLI / Antigravity / Codex"]
+        OT["OpenCode / Qwen / Copilot / Roo / Kiro / Amp / Cline / Zed / LM Studio"]
     end
 
     subgraph GW["Waystone 閘道 (127.0.0.1:18964/mcp 及 stdio)"]
-        DISC["search_tools 及 search_skills<br/>(BM25 + SQLite FTS5 混合搜尋)"]
+        DISC["search_tools 及 search_skills<br/>(BM25 + SQLite FTS5 + list_changed SSE)"]
         SAFE["安全策略、互動審批彈窗<br/>工具測試場及即時日誌"]
         AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI / macOS 鑰匙圈保險庫"]
-        PROJ["AI 用戶端技能投影<br/>(~/.claude, ~/.gemini/antigravity, ~/.agents)"]
+        PROJ["動態導引監控 (Skill / Rule)<br/>及全代理自動技能投影"]
     end
 
     subgraph Servers["26 個官方 MCP 伺服器 + 36 項外部官方技能"]
@@ -95,23 +96,23 @@ flowchart LR
 
 ## ✨ 核心特色
 
-- 🖥️ **原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
+- 🖥️ **自適應原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
   - 同一套 Rust 程式碼編譯原生支援 **Windows（x64）** 及 **macOS（Apple Silicon arm64）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
-  - 支援 **繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**、**開機自動啟動**（Windows Registry / macOS `LaunchAgent`），以及自動消失的狀態通知橫幅。
+  - 全面適配精簡（`800×600`）、預設與寬螢幕視窗（檢查器抽屜自動貼合內容高度、卡片／標籤自動換行、「我的目錄」一鍵 `×` 移除）、**繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**及 **開機自動啟動**。
 - 🧩 **26 個精選官方 MCP 伺服器目錄（免 Docker）**：
-  - **5 個延遲啟動 `npx` / `uvx` stdio 伺服器**（Windows Job Object / Unix PGID 程序管理，並隔離 `npx` 工作目錄避免舊版全域／家目錄套件干擾）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace 遠端伺服器**，支援 **官方來源** 連結與 `mcp-add` / `mcp-remove` 即時目錄同步。
-- 🛡️ **每工具安全審查、互動審批彈窗、測試場與即時日誌**：
-  - 可為任何伺服器開啟 **唯讀模式（Safe Mode）** 封鎖寫入操作、逐一開關工具、標記工具執行前須經 **人工審批彈窗確認**（附參數 JSON 預覽），並透過 **工具測試場（Playground）** 測試工具與檢視 `stderr` 即時日誌。
+  - **5 個延遲啟動 `npx` / `uvx` stdio 伺服器**（Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄，並於 Windows 直接透過 `node.exe` 執行內置 `npx-cli.js` 及清理 `PATH` 引號，徹底解決 Firebase MCP 及舊版全域 npm shim 問題）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，並透過 Streamable HTTP SSE 與 stdio 即時推送 MCP `list_changed` 通知。
+- 🛡️ **每工具安全審查、互動表單授權彈窗、測試場與即時日誌**：
+  - 可為任何伺服器開啟 **唯讀模式（Safe Mode）** 封鎖寫入操作、逐一開關工具、支援 **MCP 無狀態 HTTP 表單授權（`2026-07-28`）** 及高風險工具 **人工審批彈窗確認**（附參數 JSON 預覽），並透過 **工具測試場（Playground）** 測試工具與檢視 `stderr` 即時日誌。
 - 🔐 **啟用前驗證把關、多帳戶 OAuth 與加密保險庫**：
   - 必須先完成登入／設定才會正式啟用需認證的伺服器，支援多帳戶標籤切換與一鍵重新連線。
   - 所有 Token 與金鑰均以 **Windows DPAPI**（`CryptProtectData`）或 **macOS 鑰匙圈（AES-256-GCM）** 加密儲存於 `secrets.bin`。
 - 🔄 **內建 SHA-256 驗證自動更新器**：
-  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（`-x64-setup.exe` 或 `-macos-arm64.dmg`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝。
-- 📚 **36 項已驗證外部官方技能（包含全數 15 項官方 Firebase Agent Skills）**：
-  - 內建來自官方上游儲存庫的 `SKILL.md` 指南，並支援 `owner/repo`、GitHub / GitLab、Raw `SKILL.md` 或 JSON 目錄連結匯入（附即時進度條）。
-  - 支援 MCP `prompts/*`、`resources/*`、`io.modelcontextprotocol/skills`、REST API（`/api/skills/...`）及一鍵安全投影至 **Claude Code**、**Antigravity** 與 **`.agents`**。
-- 🔌 **一鍵連接本機 AI 用戶端**：
-  - 自動偵測 **10 款 Windows / macOS AI 開發工具**並原子化寫入設定（先備份 `.waystone.bak`）。
+  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（`-x64-setup.exe` 或 `-macos-arm64.dmg`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝（Windows 安裝程式升級時會自動強制結束背景執行中的 `waystone.exe`）。
+- 📚 **36 項已驗證外部官方技能（全代理自動投影）**：
+  - 內建來自官方上游儲存庫的 **36 項 `SKILL.md`**（完整收錄全部 **15 項官方 Firebase Agent Skills**），並支援 `owner/repo`、GitHub / GitLab、Raw `SKILL.md` 或 JSON 目錄連結匯入（附即時進度條）。
+  - 透過 MCP `prompts/*`、`resources/*`、`io.modelcontextprotocol/skills` 與 REST API（`/api/skills/...`）暴露技能，切換 **已啟用／已停用** 時會自動投影或移除至電腦上所有支援的 AI 代理技能目錄。
+- 🔌 **一鍵連接 17 款 AI 用戶端與動態導引模式**：
+  - 自動偵測 **17 款 Windows / macOS AI 開發工具**並原子化寫入設定（先備份 `.waystone.bak`），同時支援為每款用戶端獨立選擇 **`無` / `技能` / `技能 + 規則`** 動態導引模式（附即時 Token 預估與背景漂移自動修復，且不會混入技能庫列表）。
 
 ---
 
@@ -153,14 +154,14 @@ flowchart LR
 
 | 圖示 | 伺服器名稱 | 服務功能 | 端點 |
 | :---: | :--- | :--- | :--- |
-| <img src="assets/plugin-icons/google-gmail.svg" width="22" height="22" alt="Gmail" /> | **Gmail** (`google-gmail`) | 搜尋、閱讀、標記及草擬電郵 | `gmailmcp.googleapis.com/mcp/v1self` |
-| <img src="assets/plugin-icons/google-drive.svg" width="22" height="22" alt="Google Drive" /> | **Google Drive** (`google-drive`) | 搜尋檔案、讀取中繼資料及資料夾管理 | `drivemcp.googleapis.com/mcp/v1self` |
-| <img src="assets/plugin-icons/google-docs.svg" width="22" height="22" alt="Google Docs" /> | **Google Docs** (`google-docs`) | 閱讀、建立及編輯文件 | `docsmcp.googleapis.com/mcp/v1self` |
-| <img src="assets/plugin-icons/google-sheets.svg" width="22" height="22" alt="Google Sheets" /> | **Google Sheets** (`google-sheets`) | 讀取試算表範圍、更新儲存格及新增列 | `sheetsmcp.googleapis.com/mcp/v1self` |
-| <img src="assets/plugin-icons/google-slides.svg" width="22" height="22" alt="Google Slides" /> | **Google Slides** (`google-slides`) | 檢視簡報、講者備忘及編輯投影片 | `slidesmcp.googleapis.com/mcp/v1self` |
-| <img src="assets/plugin-icons/google-calendar.svg" width="22" height="22" alt="Google Calendar" /> | **Google Calendar** (`google-calendar`) | 查閱空檔、活動及安排會議 | `calendarmcp.googleapis.com/mcp/v1self` |
-| <img src="assets/plugin-icons/google-chat.svg" width="22" height="22" alt="Google Chat" /> | **Google Chat** (`google-chat`) | 聊天室、訊息串搜尋、成員及發送訊息 | `chatmcp.googleapis.com/mcp/v1self` |
-| <img src="assets/plugin-icons/google-tasks.svg" width="22" height="22" alt="Google Tasks" /> | **Google Tasks** (`google-tasks`) | 管理待辦清單、到期日與工作項目 | `tasksmcp.googleapis.com/mcp/v1self` |
+| <img src="assets/plugin-icons/google-gmail.svg" width="22" height="22" alt="Gmail" /> | **Gmail** (`google-gmail`) | 搜尋、閱讀、標記、草擬、回覆及傳送電郵 | `gmailmcp.googleapis.com/mcp/v1` |
+| <img src="assets/plugin-icons/google-drive.svg" width="22" height="22" alt="Google Drive" /> | **Google Drive** (`google-drive`) | 搜尋檔案、讀取中繼資料及資料夾管理 | `drivemcp.googleapis.com/mcp/v1` |
+| <img src="assets/plugin-icons/google-docs.svg" width="22" height="22" alt="Google Docs" /> | **Google Docs** (`google-docs`) | 閱讀、建立及編輯文件 | `docsmcp.googleapis.com/mcp/v1` |
+| <img src="assets/plugin-icons/google-sheets.svg" width="22" height="22" alt="Google Sheets" /> | **Google Sheets** (`google-sheets`) | 讀取試算表範圍、更新儲存格及新增列 | `sheetsmcp.googleapis.com/mcp/v1` |
+| <img src="assets/plugin-icons/google-slides.svg" width="22" height="22" alt="Google Slides" /> | **Google Slides** (`google-slides`) | 檢視簡報、講者備忘及編輯投影片 | `slidesmcp.googleapis.com/mcp/v1` |
+| <img src="assets/plugin-icons/google-calendar.svg" width="22" height="22" alt="Google Calendar" /> | **Google Calendar** (`google-calendar`) | 查閱空檔、活動及安排會議 | `calendarmcp.googleapis.com/mcp/v1` |
+| <img src="assets/plugin-icons/google-chat.svg" width="22" height="22" alt="Google Chat" /> | **Google Chat** (`google-chat`) | 聊天室、訊息串搜尋、成員及發送訊息 | `chatmcp.googleapis.com/mcp/v1` |
+| <img src="assets/plugin-icons/google-tasks.svg" width="22" height="22" alt="Google Tasks" /> | **Google Tasks** (`google-tasks`) | 管理待辦清單、到期日與工作項目 | `tasksmcp.googleapis.com/mcp/v1` |
 | <img src="assets/plugin-icons/google-people.svg" width="22" height="22" alt="Google People" /> | **Google People** (`google-people`) | 查閱組織聯絡人與個人檔案（唯讀） | `people.googleapis.com/mcp/v1` |
 
 *另可透過 **+ 新增自訂伺服器** 自由新增任意數量的自訂 Stdio / Streamable HTTP MCP 伺服器（單一表單或貼上 `mcpServers` JSON），支援刪除按鈕，並於 AI 代理呼叫 `mcp-add` / `mcp-remove` 時即時更新介面目錄。*
@@ -171,12 +172,12 @@ flowchart LR
 
 ### Windows 10 / 11（x64）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4) 下載 **`Waystone-0.1.0-beta.4-x64-setup.exe`**。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.4-x64-portable.zip`**，解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.5) 下載 **`Waystone-0.1.0-beta.5-x64-setup.exe`**。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.5-x64-portable.zip`**，解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
 ### macOS（Apple Silicon `arm64`，macOS 13+）
 
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.4) 下載 **`Waystone-0.1.0-beta.4-macos-arm64.dmg`**。
+1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.5) 下載 **`Waystone-0.1.0-beta.5-macos-arm64.dmg`**。
 2. 開啟 `.dmg` 並將 **`Waystone.app`** 拖曳至 **應用程式（Applications）** 資料夾。
 3. **首次啟動 Gatekeeper 說明 *（Ad-hoc 簽章版本）***：由於此開源版本採用 Ad-hoc 簽章（無付費 Apple Developer ID 憑證），首次開啟若遭 macOS 攔截，請於終端機執行一次：
    ```bash
@@ -195,13 +196,13 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.4"
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.5"
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.4
+./scripts/build-macos-dmg.sh 0.1.0-beta.5
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*
@@ -223,7 +224,7 @@ cargo test --workspace
 
 ### 2. 連接 AI 用戶端（**AI 用戶端** 分頁）
 
-Waystone 會自動掃描以下 10 款 Windows / macOS 用戶端設定檔位置：
+Waystone 會自動掃描以下 **17 款** Windows / macOS 用戶端設定檔位置：
 
 | 用戶端 | Windows 設定檔路徑 | macOS 設定檔路徑 | 欄位 |
 | :--- | :--- | :--- | :--- |
@@ -237,8 +238,15 @@ Waystone 會自動掃描以下 10 款 Windows / macOS 用戶端設定檔位置�
 | **OpenAI Codex CLI** | `%USERPROFILE%\.codex\config.toml` | `~/.codex/config.toml` | `mcp_servers` |
 | **Cline** | `%APPDATA%\Code\User\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` | `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `mcpServers` |
 | **Zed** | `%APPDATA%\Zed\settings.json` | `~/.config/zed/settings.json` | `context_servers` |
+| **OpenCode** | `%USERPROFILE%\.config\opencode\opencode.json` | `~/.config/opencode/opencode.json` | `mcp` |
+| **Qwen Code** | `%USERPROFILE%\.qwen\settings.json` | `~/.qwen/settings.json` | `mcpServers` |
+| **GitHub Copilot CLI** | `%USERPROFILE%\.copilot\mcp-config.json` | `~/.copilot/mcp-config.json` | `mcpServers` |
+| **Roo Code** | `%APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\settings\mcp_settings.json` | `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | `mcpServers` |
+| **Kiro (AWS)** | `%USERPROFILE%\.kiro\settings\mcp.json` | `~/.kiro/settings/mcp.json` | `mcpServers` |
+| **Amp (Sourcegraph)** | `%USERPROFILE%\.config\amp\settings.json` | `~/.config/amp/settings.json` | `amp.mcpServers` |
+| **LM Studio** | `%USERPROFILE%\.lmstudio\mcp.json` | `~/.lmstudio/mcp.json` | `mcpServers` |
 
-在偵測到的用戶端上選擇 **Streamable HTTP**（`http://127.0.0.1:18964/mcp`，預設）或 **Stdio**（`waystone stdio`），亦可選擇是否安裝「Waystone 路由技能」，再切換 **已連接** 即可。
+在偵測到的用戶端上選擇 **Streamable HTTP**（`http://127.0.0.1:18964/mcp`，預設）或 **Stdio**（`waystone stdio`），為每款用戶端獨立揀選 **導引模式**（`無` / `技能` / `技能 + 規則`，附即時 Token 預估），再切換 **已連接** 即可。
 
 ### 3. 啟用、設定與檢查伺服器（**伺服器目錄**／**我的目錄** 分頁）
 
@@ -254,7 +262,7 @@ Waystone 會自動掃描以下 10 款 Windows / macOS 用戶端設定檔位置�
 
 ### 4. 🔐 Google Workspace MCP 設定（透過 Chrome 登入）
 
-所有 **9 個 Google Workspace 伺服器**已預設透過 Waystone 的 PKCE OAuth 中繼服務實現開箱即用（Token 僅加密儲存於本機，毋須填寫 Client Secret）：
+所有 **9 個 Google Workspace 伺服器**（`/mcp/v1`）已預設透過 Waystone 的 PKCE OAuth 中繼服務實現開箱即用，並支援 **無狀態 HTTP 表單授權（`2026-07-28`）** *（Token 僅加密儲存於本機，毋須填寫 Client Secret）*：
 
 1. 點擊任一 Google Workspace 伺服器的 **啟用**（或按 **使用 Chrome 登入**）。
 2. 於 Chrome 確認授權權限 *（若在完整 Google 應用程式審查通過前使用測試模式，請點「進階 → 前往 Waystone（不安全）」繼續）*。
@@ -264,7 +272,7 @@ Waystone 會自動掃描以下 10 款 Windows / macOS 用戶端設定檔位置�
 
 - **官方外部技能**：內置 **36 個來自各官方上游 GitHub 儲存庫的 `SKILL.md`**，完整收錄 **15 項官方 Firebase Agent Skills**（`extension-to-functions-codebase`、`firebase-ai-logic-basics`、`firebase-analytics`、`firebase-app-hosting-basics`、`firebase-auth-basics`、`firebase-basics`、`firebase-crashlytics`、`firebase-data-connect`、`firebase-firestore`、`firebase-hosting-basics`、`firebase-remote-config-basics`、`firebase-security-rules-auditor`、`firebase-ssr`、`firestore-rules-creation`、`xcode-project-setup`），以及 Cloudflare、GitHub、Playwright、Anthropic、Stripe、Google Workspace、Figma、MongoDB、Chrome DevTools、Atlassian 與 Gemini API。
 - **以連結新增自訂技能**：輸入 `owner/repo`、GitHub / GitLab tree/blob/raw 網址或 JSON 技能目錄網址，即時顯示匯入與更新進度。
-- **AI 用戶端互動與投影**：控制各技能是否透過 MCP Prompts / Resources 提供給代理，並可安全投影至 **Claude Code**、**Antigravity** 或 **`.agents`** 目錄而不會覆寫你原有的未管理檔案。
+- **監控資料夾與全代理自動投影**：於右上方開關切換技能 **已啟用／已停用**，即會透過 MCP `prompts/*`、`resources/*` 暴露並自動安全投影（或移除）至本機所有 AI 代理的技能資料夾，絕不覆寫你原有的未管理檔案。
 
 ---
 

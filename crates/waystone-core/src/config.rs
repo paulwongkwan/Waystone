@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::models::{AgentTransport, PluginManifest};
+use crate::models::{AgentGuidanceMode, AgentKind, AgentTransport, PluginManifest};
 
 pub const DEFAULT_PORT: u16 = 18964;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -38,6 +38,8 @@ pub struct AgentPreference {
     pub transport: AgentTransport,
     #[serde(default)]
     pub install_router_skill: bool,
+    #[serde(default)]
+    pub guidance_mode: Option<AgentGuidanceMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +62,8 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub confirm_write_tools: bool,
+    #[serde(default)]
+    pub agent_guidance_mode: AgentGuidanceMode,
     #[serde(default)]
     pub watched_skill_dirs: Vec<String>,
     #[serde(default)]
@@ -105,6 +109,7 @@ impl Default for AppConfig {
             launch_on_startup: false,
             auto_check_updates: true,
             confirm_write_tools: false,
+            agent_guidance_mode: AgentGuidanceMode::SkillOnly,
             watched_skill_dirs: default_skill_dirs(),
             linked_skill_urls: Vec::new(),
             plugins: BTreeMap::new(),
@@ -261,6 +266,18 @@ impl AppConfig {
             .map(|c| c.enabled)
             .unwrap_or(default_enabled)
     }
+
+    pub fn effective_guidance_mode(&self, kind: AgentKind) -> AgentGuidanceMode {
+        if let Some(pref) = self.agent_prefs.get(kind.as_str()) {
+            if let Some(mode) = pref.guidance_mode {
+                return mode;
+            }
+            if pref.install_router_skill {
+                return AgentGuidanceMode::SkillOnly;
+            }
+        }
+        self.agent_guidance_mode
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +361,72 @@ install_router_skill = false
         assert_eq!(
             loaded.plugins["google-gmail"].active_oauth_account.as_deref(),
             Some("work")
+        );
+    }
+
+    #[test]
+    fn agent_guidance_mode_defaults_to_skill_only_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Legacy TOML omitting `agent_guidance_mode`
+        std::fs::write(&cfg_path, "port = 47200\n").unwrap();
+        let legacy = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(legacy.agent_guidance_mode, AgentGuidanceMode::SkillOnly);
+
+        for mode in [
+            AgentGuidanceMode::None,
+            AgentGuidanceMode::SkillOnly,
+            AgentGuidanceMode::SkillAndRule,
+        ] {
+            let cfg = AppConfig {
+                agent_guidance_mode: mode,
+                ..Default::default()
+            };
+            cfg.save_to_path(&cfg_path).unwrap();
+            let loaded = AppConfig::load_from_path(&cfg_path).unwrap();
+            assert_eq!(loaded.agent_guidance_mode, mode);
+        }
+
+        // Per-client override takes precedence over global default and legacy flag
+        let mut per_client = AppConfig::default();
+        assert_eq!(
+            per_client.effective_guidance_mode(AgentKind::Antigravity),
+            AgentGuidanceMode::SkillOnly
+        );
+        per_client.agent_prefs.insert(
+            "antigravity".into(),
+            AgentPreference {
+                transport: AgentTransport::Http,
+                install_router_skill: true,
+                guidance_mode: Some(AgentGuidanceMode::SkillAndRule),
+            },
+        );
+        per_client.agent_prefs.insert(
+            "codex".into(),
+            AgentPreference {
+                transport: AgentTransport::Http,
+                install_router_skill: false,
+                guidance_mode: Some(AgentGuidanceMode::None),
+            },
+        );
+        assert_eq!(
+            per_client.effective_guidance_mode(AgentKind::Antigravity),
+            AgentGuidanceMode::SkillAndRule
+        );
+        assert_eq!(
+            per_client.effective_guidance_mode(AgentKind::Codex),
+            AgentGuidanceMode::None
+        );
+        per_client.save_to_path(&cfg_path).unwrap();
+        let reloaded = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(
+            reloaded.effective_guidance_mode(AgentKind::Antigravity),
+            AgentGuidanceMode::SkillAndRule
+        );
+        assert_eq!(
+            reloaded.effective_guidance_mode(AgentKind::Codex),
+            AgentGuidanceMode::None
         );
     }
 }

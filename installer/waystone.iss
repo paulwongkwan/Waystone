@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0-beta.4"
+  #define MyAppVersion "0.1.0-beta.5"
 #endif
 
 [Setup]
@@ -25,8 +25,9 @@ UninstallDisplayIcon={app}\waystone.exe
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=force
 CloseApplicationsFilter=waystone.exe
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -49,4 +50,25 @@ Name: "{autodesktop}\Waystone"; Filename: "{app}\waystone.exe"; Tasks: desktopic
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Waystone"; ValueData: """{app}\waystone.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: startup
 
 [Run]
-Filename: "{app}\waystone.exe"; Description: "{cm:LaunchProgram,Waystone}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\waystone.exe"; Description: "{cm:LaunchProgram,Waystone}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[Code]
+procedure StopRunningWaystone();
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /T /IM waystone.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(400);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningWaystone();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningWaystone();
+  Result := True;
+end;

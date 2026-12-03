@@ -13,14 +13,43 @@ pub enum ProjectionTarget {
     ClaudeCode,
     Antigravity,
     Agents,
+    Cursor,
+    GeminiCli,
+    OpenCode,
+    QwenCode,
+    CopilotCli,
+    RooCode,
+    Kiro,
 }
 
 impl ProjectionTarget {
+    pub fn all() -> &'static [ProjectionTarget] {
+        &[
+            Self::ClaudeCode,
+            Self::Antigravity,
+            Self::Agents,
+            Self::Cursor,
+            Self::GeminiCli,
+            Self::OpenCode,
+            Self::QwenCode,
+            Self::CopilotCli,
+            Self::RooCode,
+            Self::Kiro,
+        ]
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Antigravity => "antigravity",
             Self::Agents => "agents",
+            Self::Cursor => "cursor",
+            Self::GeminiCli => "gemini-cli",
+            Self::OpenCode => "opencode",
+            Self::QwenCode => "qwen-code",
+            Self::CopilotCli => "copilot-cli",
+            Self::RooCode => "roo-code",
+            Self::Kiro => "kiro",
         }
     }
 
@@ -29,14 +58,28 @@ impl ProjectionTarget {
             Self::ClaudeCode => "Claude Code",
             Self::Antigravity => "Antigravity",
             Self::Agents => ".agents",
+            Self::Cursor => "Cursor",
+            Self::GeminiCli => "Gemini CLI",
+            Self::OpenCode => "OpenCode",
+            Self::QwenCode => "Qwen Code",
+            Self::CopilotCli => "Copilot CLI",
+            Self::RooCode => "Roo Code",
+            Self::Kiro => "Kiro",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude-code" | "claude" => Some(Self::ClaudeCode),
-            "antigravity" | "gemini" => Some(Self::Antigravity),
+            "antigravity" => Some(Self::Antigravity),
             "agents" | ".agents" => Some(Self::Agents),
+            "cursor" => Some(Self::Cursor),
+            "gemini-cli" | "gemini" => Some(Self::GeminiCli),
+            "opencode" => Some(Self::OpenCode),
+            "qwen-code" | "qwen" => Some(Self::QwenCode),
+            "copilot-cli" | "copilot" => Some(Self::CopilotCli),
+            "roo-code" | "roo" => Some(Self::RooCode),
+            "kiro" => Some(Self::Kiro),
             _ => None,
         }
     }
@@ -47,6 +90,31 @@ impl ProjectionTarget {
             Self::ClaudeCode => home.join(".claude").join("skills"),
             Self::Antigravity => home.join(".gemini").join("config").join("skills"),
             Self::Agents => home.join(".agents").join("skills"),
+            Self::Cursor => home.join(".cursor").join("skills"),
+            Self::GeminiCli => home.join(".gemini").join("skills"),
+            Self::OpenCode => home.join(".config").join("opencode").join("skills"),
+            Self::QwenCode => home.join(".qwen").join("skills"),
+            Self::CopilotCli => home.join(".copilot").join("skills"),
+            Self::RooCode => home.join(".roo").join("skills"),
+            Self::Kiro => home.join(".kiro").join("skills"),
+        }
+    }
+
+    /// Only auto-project into agents whose local config directory is already present,
+    /// avoiding phantom dot-directories for uninstalled tools.
+    pub fn is_agent_present(self) -> bool {
+        let home = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        match self {
+            Self::ClaudeCode => home.join(".claude").is_dir(),
+            Self::Antigravity => home.join(".gemini").join("config").is_dir(),
+            Self::Agents => home.join(".agents").is_dir(),
+            Self::Cursor => home.join(".cursor").is_dir(),
+            Self::GeminiCli => home.join(".gemini").join("settings.json").is_file(),
+            Self::OpenCode => home.join(".config").join("opencode").is_dir(),
+            Self::QwenCode => home.join(".qwen").is_dir(),
+            Self::CopilotCli => home.join(".copilot").is_dir(),
+            Self::RooCode => home.join(".roo").is_dir(),
+            Self::Kiro => home.join(".kiro").is_dir(),
         }
     }
 }
@@ -110,38 +178,59 @@ pub fn project_skill_to_dir(
         );
     }
 
-    if dest_dir.exists() {
-        std::fs::remove_dir_all(&dest_dir)?;
-    }
-    std::fs::create_dir_all(&dest_dir)?;
-    std::fs::write(dest_dir.join("SKILL.md"), content)?;
-
+    let mut file_blobs: Vec<(String, String)> = Vec::new();
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-
     for f in &detail.files {
         if let Ok(Some(text)) = catalog.read_skill_file(&detail.qualified_name, &f.rel_path) {
             let rel_clean = f.rel_path.replace('\\', "/");
-            let file_dest = dest_dir.join(&rel_clean);
-            if let Some(parent) = file_dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&file_dest, text.as_bytes())?;
             hasher.update(rel_clean.as_bytes());
             hasher.update(text.as_bytes());
+            file_blobs.push((rel_clean, text));
         }
     }
 
     let now = Utc::now().to_rfc3339();
     let projected_hash = format!("{:x}", hasher.finalize());
-    let marker = serde_json::json!({
-        "managedBy": "waystone",
-        "qualifiedName": detail.qualified_name,
-        "target": target.as_str(),
-        "projectedHash": projected_hash,
-        "updatedAt": now,
-    });
-    std::fs::write(&marker_path, serde_json::to_string_pretty(&marker)?)?;
+
+    let unchanged_on_disk = if marker_path.is_file() && dest_dir.join("SKILL.md").is_file() {
+        std::fs::read_to_string(&marker_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("projectedHash")
+                    .and_then(|h| h.as_str())
+                    .map(|h| h == projected_hash)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if !unchanged_on_disk {
+        if dest_dir.exists() {
+            std::fs::remove_dir_all(&dest_dir)?;
+        }
+        std::fs::create_dir_all(&dest_dir)?;
+        std::fs::write(dest_dir.join("SKILL.md"), content)?;
+
+        for (rel_clean, text) in &file_blobs {
+            let file_dest = dest_dir.join(rel_clean);
+            if let Some(parent) = file_dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file_dest, text.as_bytes())?;
+        }
+
+        let marker = serde_json::json!({
+            "managedBy": "waystone",
+            "qualifiedName": detail.qualified_name,
+            "target": target.as_str(),
+            "projectedHash": projected_hash,
+            "updatedAt": now,
+        });
+        std::fs::write(&marker_path, serde_json::to_string_pretty(&marker)?)?;
+    }
 
     let rec = SkillProjectionRecord {
         qualified_name: detail.qualified_name,
@@ -152,6 +241,94 @@ pub fn project_skill_to_dir(
     };
     db.upsert_skill_projection(&rec)?;
     Ok(rec)
+}
+
+fn source_already_under_base(skill_path: Option<&str>, base_dir: &Path) -> bool {
+    let Some(raw) = skill_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let p = Path::new(raw);
+    if p.starts_with(base_dir) {
+        return true;
+    }
+    if let (Ok(cp), Ok(cb)) = (std::fs::canonicalize(p), std::fs::canonicalize(base_dir)) {
+        return cp.starts_with(&cb);
+    }
+    false
+}
+
+/// Automatically projects an active skill across every supported AI client skills folder.
+pub fn project_skill_to_all_targets(
+    db: &Database,
+    catalog: &SkillCatalog,
+    qualified_name: &str,
+) -> Result<usize> {
+    let Some(detail) = catalog.get_skill(qualified_name, false, false)? else {
+        anyhow::bail!("Skill `{qualified_name}` not found");
+    };
+    let mut projected = 0usize;
+    for &target in ProjectionTarget::all() {
+        if !target.is_agent_present() {
+            continue;
+        }
+        let base_dir = target.default_base_dir();
+        if source_already_under_base(detail.skill_path.as_deref(), &base_dir) {
+            continue;
+        }
+        match project_skill_to_dir(db, catalog, qualified_name, target, &base_dir) {
+            Ok(_) => projected += 1,
+            Err(err) => {
+                tracing::debug!(
+                    "Skipping projection of `{qualified_name}` to {}: {err}",
+                    target.display_name()
+                );
+            }
+        }
+    }
+    Ok(projected)
+}
+
+/// Synchronizes all active skills to all AI agent folders and cleans up projections for disabled skills.
+pub fn sync_all_active_skill_projections(
+    db: &Database,
+    catalog: &SkillCatalog,
+) -> Result<(usize, usize)> {
+    let mut projected_skills = 0usize;
+    let mut unprojected_skills = 0usize;
+    let mut page = 1usize;
+
+    loop {
+        let resp = catalog.list_skills(&crate::catalog::SkillListQuery {
+            filter: crate::catalog::SkillFilter::default(),
+            sort: crate::catalog::SortBy::Name,
+            order: None,
+            page,
+            page_size: 200,
+        })?;
+
+        for s in &resp.items {
+            if s.available {
+                if project_skill_to_all_targets(db, catalog, &s.qualified_name)
+                    .map(|c| c > 0)
+                    .unwrap_or(false)
+                {
+                    projected_skills += 1;
+                }
+            } else if unproject_all_for_skill(db, &s.qualified_name)
+                .map(|c| c > 0)
+                .unwrap_or(false)
+            {
+                unprojected_skills += 1;
+            }
+        }
+
+        if !resp.has_more {
+            break;
+        }
+        page += 1;
+    }
+
+    Ok((projected_skills, unprojected_skills))
 }
 
 /// Removes a Waystone-managed projection from the client skills directory and database.
@@ -249,5 +426,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("unmanaged"));
+
+        // Re-projecting into clean targets is idempotent and preserves hashes
+        let clean_tmp = tempfile::tempdir().unwrap();
+        let rec1 = project_skill_to_dir(
+            &db,
+            &catalog,
+            &entry.qualified_name,
+            ProjectionTarget::Antigravity,
+            clean_tmp.path(),
+        )
+        .unwrap();
+        let rec2 = project_skill_to_dir(
+            &db,
+            &catalog,
+            &entry.qualified_name,
+            ProjectionTarget::Antigravity,
+            clean_tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(rec1.projected_hash, rec2.projected_hash);
+        assert_eq!(ProjectionTarget::all().len(), 10);
     }
 }

@@ -58,10 +58,27 @@ pub fn remove_watched_directory(db: &Database, dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` for the auto-generated Waystone router skill directory so it is never
+/// indexed as a user-facing entry in the Skills Catalog.
+fn is_managed_router_skill_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("waystone-gateway"))
+}
+
+fn is_managed_router_skill_entry(entry: &SkillIndexEntry) -> bool {
+    entry.qualified_name.eq_ignore_ascii_case("waystone/waystone-gateway")
+        || (entry.owner.eq_ignore_ascii_case("waystone")
+            && entry.name.eq_ignore_ascii_case("waystone-gateway"))
+}
+
 /// Synchronizes all configured local skill directories into SQLite.
 pub fn sync_skill_directories(db: &Database, dirs: &[String]) -> Result<usize> {
     let mut total_indexed = 0usize;
     let mut active_sources = 0usize;
+
+    // Purge any previously indexed Waystone-managed router skill row.
+    let _ = db.delete_skill("waystone/waystone-gateway");
 
     for raw_dir in dirs {
         let root = PathBuf::from(raw_dir);
@@ -88,6 +105,9 @@ fn scan_dir_recursive(
     db: &Database,
     found_qnames: &mut Vec<String>,
 ) -> Result<()> {
+    if is_managed_router_skill_dir(current) || current.join(".waystone-managed.json").is_file() {
+        return Ok(());
+    }
     let skill_md = current.join("SKILL.md");
     if skill_md.is_file() {
         let default_owner = current
@@ -98,8 +118,10 @@ fn scan_dir_recursive(
 
         match parse_skill_dir(current, default_owner, source_key) {
             Ok(entry) => {
-                found_qnames.push(entry.qualified_name.clone());
-                db.upsert_skill(&entry)?;
+                if !is_managed_router_skill_entry(&entry) {
+                    found_qnames.push(entry.qualified_name.clone());
+                    db.upsert_skill(&entry)?;
+                }
             }
             Err(err) => {
                 tracing::warn!("Skipping malformed SKILL.md in {}: {err}", current.display());
@@ -115,7 +137,11 @@ fn scan_dir_recursive(
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if !name.starts_with('.') && name != "node_modules" && name != "target" {
+            if !name.starts_with('.')
+                && name != "node_modules"
+                && name != "target"
+                && !is_managed_router_skill_dir(&path)
+            {
                 scan_dir_recursive(root, &path, source_key, db, found_qnames)?;
             }
         }
@@ -253,4 +279,73 @@ pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<Arc<SkillW
         dirs: dirs_state,
         watcher: Mutex::new(watcher),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_skill_directories_excludes_managed_router_skill_and_purges_existing_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let cat = crate::catalog::SkillCatalog::new(db.clone());
+
+        let watched = dir.path().join("skills");
+        let router_dir = watched.join("waystone-gateway");
+        let user_dir = watched.join("custom-helper");
+        std::fs::create_dir_all(&router_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            router_dir.join("SKILL.md"),
+            "---\nname: waystone-gateway\nqualifiedName: waystone/waystone-gateway\nowner: waystone\ndescription: router\n---\n# Router\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("SKILL.md"),
+            "---\nname: custom-helper\nowner: user\ndescription: helper\n---\n# Helper\n",
+        )
+        .unwrap();
+
+        let projected_copy = watched.join("projected-copy");
+        std::fs::create_dir_all(&projected_copy).unwrap();
+        std::fs::write(projected_copy.join(".waystone-managed.json"), "{}").unwrap();
+        std::fs::write(
+            projected_copy.join("SKILL.md"),
+            "---\nname: custom-helper\nowner: user\ndescription: duplicate\n---\n# Duplicate\n",
+        )
+        .unwrap();
+
+        // Seed a stale `waystone/waystone-gateway` row as if indexed by an older version
+        db.upsert_skill(&SkillIndexEntry {
+            qualified_name: "waystone/waystone-gateway".into(),
+            name: "waystone-gateway".into(),
+            owner: "waystone".into(),
+            description: "router".into(),
+            category: Some("gateway".into()),
+            tags: vec![],
+            version: None,
+            license: None,
+            plugin_id: None,
+            source: "dir:stale".into(),
+            source_url: None,
+            etag: None,
+            skill_path: None,
+            inline_content: None,
+            available: true,
+            files: vec![],
+        })
+        .unwrap();
+
+        let count = sync_skill_directories(&db, &[watched.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(count, 1);
+        assert!(cat
+            .get_skill("waystone/waystone-gateway", false, false)
+            .unwrap()
+            .is_none());
+        assert!(cat
+            .get_skill("user/custom-helper", false, false)
+            .unwrap()
+            .is_some());
+    }
 }

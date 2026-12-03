@@ -12,6 +12,7 @@ tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+futures-util.workspace = true
 waystone-core = { path = "../waystone-core" }
 waystone-skills = { path = "../waystone-skills" }
 waystone-mcp = { path = "../waystone-mcp" }

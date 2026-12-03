@@ -1,14 +1,24 @@
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use waystone_mcp::protocol::JsonRpcRequest;
 
 use crate::AppState;
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const LIST_CHANGED_METHODS: [&str; 3] = [
+    "notifications/tools/list_changed",
+    "notifications/prompts/list_changed",
+    "notifications/resources/list_changed",
+];
 
 /// MCP Streamable HTTP (`2025-03-26`) endpoint exposed at `/mcp`.
 pub fn router() -> Router<AppState> {
@@ -37,7 +47,16 @@ fn is_allowed_origin(headers: &HeaderMap) -> bool {
     )
 }
 
-async fn mcp_get_handler(headers: HeaderMap) -> Response {
+fn extract_session_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(MCP_SESSION_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_allowed_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
     }
@@ -49,11 +68,41 @@ async fn mcp_get_handler(headers: HeaderMap) -> Response {
         .unwrap_or(false);
 
     if wants_sse {
-        return (
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "POST, DELETE")],
-        )
+        let incoming_session = extract_session_id(&headers);
+        let rx = state.gateway.subscribe_plugins_changed();
+        let pending: VecDeque<Event> = VecDeque::new();
+        let stream = futures_util::stream::unfold(
+            (rx, pending),
+            |(mut rx, mut pending)| async move {
+                if let Some(ev) = pending.pop_front() {
+                    return Some((Ok::<Event, Infallible>(ev), (rx, pending)));
+                }
+                loop {
+                    match rx.recv().await {
+                        Ok(()) | Err(RecvError::Lagged(_)) => {
+                            for method in LIST_CHANGED_METHODS {
+                                let payload =
+                                    json!({ "jsonrpc": "2.0", "method": method }).to_string();
+                                pending.push_back(Event::default().event("message").data(payload));
+                            }
+                            if let Some(ev) = pending.pop_front() {
+                                return Some((Ok::<Event, Infallible>(ev), (rx, pending)));
+                            }
+                        }
+                        Err(RecvError::Closed) => return None,
+                    }
+                }
+            },
+        );
+
+        let resp = Sse::new(stream)
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(20))
+                    .text("keepalive"),
+            )
             .into_response();
+        return with_session_header(resp, incoming_session.as_deref());
     }
 
     let tools: Vec<String> = waystone_mcp::gateway::gateway_meta_tools()
@@ -98,12 +147,7 @@ async fn mcp_post_handler(
     if !is_allowed_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
     }
-    let incoming_session = headers
-        .get(MCP_SESSION_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let incoming_session = extract_session_id(&headers);
 
     if let Some(arr) = payload.as_array() {
         let has_initialize = arr.iter().any(|item| {
@@ -298,7 +342,7 @@ mod tests {
             .unwrap()
             .contains("cloudflare-docs__search_docs"));
 
-        // 4. GET /mcp: 405 with Allow header for SSE Accept, 200 JSON otherwise
+        // 4. GET /mcp: 200 text/event-stream for SSE Accept delivering list_changed events, 200 JSON otherwise
         let get_sse = app
             .clone()
             .oneshot(
@@ -306,19 +350,46 @@ mod tests {
                     .method("GET")
                     .uri("/mcp")
                     .header("accept", "text/event-stream")
+                    .header(MCP_SESSION_ID_HEADER, session_id.as_str())
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(get_sse.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(get_sse.status(), StatusCode::OK);
+        assert!(get_sse
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream"));
         assert_eq!(
             get_sse
                 .headers()
-                .get(header::ALLOW)
+                .get(MCP_SESSION_ID_HEADER)
                 .and_then(|v| v.to_str().ok()),
-            Some("POST, DELETE")
+            Some(session_id.as_str())
         );
+
+        gw.notify_plugins_changed();
+        let mut sse_body = get_sse.into_body();
+        let mut collected = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !collected.contains("notifications/resources/list_changed") {
+                if let Some(Ok(frame)) = sse_body.frame().await {
+                    if let Some(data) = frame.data_ref() {
+                        collected.push_str(&String::from_utf8_lossy(data));
+                    }
+                } else {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for SSE list_changed events");
+        assert!(collected.contains("notifications/tools/list_changed"));
+        assert!(collected.contains("notifications/prompts/list_changed"));
+        assert!(collected.contains("notifications/resources/list_changed"));
 
         let get_info = app
             .clone()

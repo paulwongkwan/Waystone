@@ -227,6 +227,59 @@ fn enriched_unix_path() -> String {
 }
 
 #[cfg(windows)]
+fn sanitize_windows_path(raw: &str, prepend_dir: Option<&Path>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let cleaned = candidate.trim().replace('"', "");
+        if cleaned.is_empty() {
+            return;
+        }
+        if !parts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
+        {
+            parts.push(cleaned);
+        }
+    };
+
+    if let Some(dir) = prepend_dir {
+        push_unique(&dir.to_string_lossy());
+    }
+    for entry in raw.split(';') {
+        push_unique(entry);
+    }
+    for dir in fallback_bin_dirs() {
+        if dir.is_dir() {
+            push_unique(&dir.to_string_lossy());
+        }
+    }
+    parts.join(";")
+}
+
+#[cfg(windows)]
+fn resolve_windows_npx_direct(resolved_npx: &Path) -> Option<(PathBuf, PathBuf)> {
+    let check_dir = |dir: &Path| -> Option<(PathBuf, PathBuf)> {
+        let node_exe = dir.join("node.exe");
+        let npx_cli = dir
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js");
+        if node_exe.is_file() && npx_cli.is_file() {
+            Some((node_exe, npx_cli))
+        } else {
+            None
+        }
+    };
+
+    if let Some(hit) = resolved_npx.parent().and_then(check_dir) {
+        return Some(hit);
+    }
+    let node_path = resolve_command("node");
+    node_path.parent().and_then(check_dir)
+}
+
+#[cfg(windows)]
 fn quote_cmd_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
@@ -289,21 +342,50 @@ pub fn spawn_hidden_stdio(
 
     #[cfg(windows)]
     let mut command = {
-        let ext = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext == "cmd" || ext == "bat" {
-            let mut c = Command::new("cmd.exe");
-            let cmdline = build_cmd_line(&resolved, args);
-            c.raw_arg("/D /S /C");
-            c.raw_arg(format!("\"{cmdline}\""));
-            c
+        let raw_path = std::env::var("PATH").unwrap_or_default();
+        if is_npx_command(cmd, &resolved) {
+            if let Some((node_exe, npx_cli_js)) = resolve_windows_npx_direct(&resolved) {
+                let mut c = Command::new(&node_exe);
+                c.arg(&npx_cli_js);
+                c.args(args);
+                c.env("PATH", sanitize_windows_path(&raw_path, node_exe.parent()));
+                for (k, v) in [
+                    ("npm_config_update_notifier", "false"),
+                    ("npm_config_fund", "false"),
+                    ("npm_config_audit", "false"),
+                ] {
+                    if !env.contains_key(k) {
+                        c.env(k, v);
+                    }
+                }
+                c
+            } else {
+                let mut c = Command::new("cmd.exe");
+                let cmdline = build_cmd_line(&resolved, args);
+                c.raw_arg("/D /S /C");
+                c.raw_arg(format!("\"{cmdline}\""));
+                c.env("PATH", sanitize_windows_path(&raw_path, resolved.parent()));
+                c
+            }
         } else {
-            let mut c = Command::new(&resolved);
-            c.args(args);
-            c
+            let ext = resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "cmd" || ext == "bat" {
+                let mut c = Command::new("cmd.exe");
+                let cmdline = build_cmd_line(&resolved, args);
+                c.raw_arg("/D /S /C");
+                c.raw_arg(format!("\"{cmdline}\""));
+                c.env("PATH", sanitize_windows_path(&raw_path, resolved.parent()));
+                c
+            } else {
+                let mut c = Command::new(&resolved);
+                c.args(args);
+                c.env("PATH", sanitize_windows_path(&raw_path, resolved.parent()));
+                c
+            }
         }
     };
 
@@ -389,6 +471,49 @@ mod tests {
 
         let quoted = build_cmd_line(&npx, &["-y".into(), "@playwright/mcp@latest".into()]);
         assert!(quoted.starts_with('"') && quoted.contains("npx.cmd\" -y @playwright/mcp@latest"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_windows_path_strips_quotes_and_prepends_node_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_dir = dir.path().join("node24");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let raw = format!(
+            "C:\\Program Files\\WSL\";C:\\Windows\\System32;{};C:\\WINDOWS\\system32",
+            node_dir.display()
+        );
+        let sanitized = sanitize_windows_path(&raw, Some(&node_dir));
+        assert!(!sanitized.contains('"'));
+        let parts: Vec<&str> = sanitized.split(';').collect();
+        assert_eq!(parts[0], node_dir.to_string_lossy());
+        assert!(parts.contains(&"C:\\Program Files\\WSL"));
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|p| p.eq_ignore_ascii_case("C:\\Windows\\System32"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_windows_npx_direct_finds_bundled_node_and_npx_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_dir = dir.path().join("nodejs");
+        let npx_bin = node_dir.join("node_modules").join("npm").join("bin");
+        std::fs::create_dir_all(&npx_bin).unwrap();
+        let node_exe = node_dir.join("node.exe");
+        let npx_cmd = node_dir.join("npx.cmd");
+        let npx_cli = npx_bin.join("npx-cli.js");
+        std::fs::write(&node_exe, b"MZ").unwrap();
+        std::fs::write(&npx_cmd, "@echo off\n").unwrap();
+        std::fs::write(&npx_cli, "// npx-cli\n").unwrap();
+
+        let (found_node, found_cli) = resolve_windows_npx_direct(&npx_cmd).unwrap();
+        assert_eq!(found_node, node_exe);
+        assert_eq!(found_cli, npx_cli);
     }
 
     #[cfg(unix)]

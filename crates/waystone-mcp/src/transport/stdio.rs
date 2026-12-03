@@ -209,7 +209,16 @@ impl StdioClient {
                         let mut child = self.child.lock().await;
                         match child.try_wait() {
                             Ok(Some(status)) => format!("exit={status}"),
-                            Ok(None) => "still running".to_string(),
+                            Ok(None) => match tokio::time::timeout(
+                                Duration::from_millis(250),
+                                child.wait(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(status)) => format!("exit={status}"),
+                                Ok(Err(_)) => "exit unknown".to_string(),
+                                Err(_) => "still running".to_string(),
+                            },
                             Err(_) => "exit unknown".to_string(),
                         }
                     };

@@ -617,7 +617,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         &fake_exe,
         47200,
         AgentTransport::Stdio,
-        true,
+        &cfg,
         &enabled_manifests,
         &agent_env,
     )
@@ -634,7 +634,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
             &fake_exe,
             47200,
             AgentTransport::Http,
-            false,
+            &cfg,
             &enabled_manifests,
             &agent_env,
         )
@@ -688,17 +688,34 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     assert_eq!(show_resp.status(), reqwest::StatusCode::OK);
     assert!(show_rx.try_recv().is_ok());
 
-    assert_eq!(
-        agent
-            .http
-            .get(format!("http://{gw_addr}/mcp"))
-            .header("Accept", "text/event-stream")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::METHOD_NOT_ALLOWED
-    );
+    let mut sse_resp = agent
+        .http
+        .get(format!("http://{gw_addr}/mcp"))
+        .header("Accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    assert!(sse_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/event-stream"));
+    gw.notify_plugins_changed();
+    let mut sse_collected = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !sse_collected.contains("notifications/tools/list_changed") {
+            match sse_resp.chunk().await {
+                Ok(Some(chunk)) => sse_collected.push_str(&String::from_utf8_lossy(&chunk)),
+                _ => break,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for live SSE tools/list_changed notification");
+    assert!(sse_collected.contains("notifications/tools/list_changed"));
+    drop(sse_resp);
     assert_eq!(
         agent
             .http

@@ -55,12 +55,26 @@ impl WindowsEnvDirs {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum RouterRuleTarget {
+    /// Isolated Antigravity plugin dir (`plugin.json` + `rules/AGENTS.md`)
+    AntigravityPlugin { plugin_dir: PathBuf },
+    /// Dedicated standalone markdown rule file (Claude Code, Cline)
+    StandaloneFile { path: PathBuf },
+    /// Dedicated VS Code / Copilot instructions file (`applyTo: "**"` frontmatter)
+    CopilotInstructions { path: PathBuf },
+    /// Dedicated Kiro steering file (`inclusion: always` frontmatter)
+    KiroSteering { path: PathBuf },
+    /// Non-destructive fenced block inside a shared global rules file (Gemini CLI, Codex, Windsurf, etc.)
+    FencedSection { path: PathBuf },
+}
+
 pub(crate) struct AgentSpec {
     pub config_path: PathBuf,
     pub root_key: &'static str,
     pub is_toml: bool,
     pub router_skill_dir: Option<PathBuf>,
-    pub router_plugin_dir: Option<PathBuf>,
+    pub router_rule_target: Option<RouterRuleTarget>,
 }
 
 pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
@@ -75,14 +89,20 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
-            router_plugin_dir: None,
+            router_rule_target: Some(RouterRuleTarget::StandaloneFile {
+                path: env
+                    .user_profile
+                    .join(".claude")
+                    .join("rules")
+                    .join("waystone-gateway.md"),
+            }),
         },
         AgentKind::ClaudeDesktop => AgentSpec {
             config_path: env.app_data.join("Claude").join("claude_desktop_config.json"),
             root_key: "mcpServers",
             is_toml: false,
             router_skill_dir: None,
-            router_plugin_dir: None,
+            router_rule_target: None,
         },
         AgentKind::VsCode => AgentSpec {
             config_path: env.app_data.join("Code").join("User").join("mcp.json"),
@@ -94,7 +114,13 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
-            router_plugin_dir: None,
+            router_rule_target: Some(RouterRuleTarget::CopilotInstructions {
+                path: env
+                    .user_profile
+                    .join(".copilot")
+                    .join("instructions")
+                    .join("waystone-gateway.instructions.md"),
+            }),
         },
         AgentKind::Cursor => AgentSpec {
             config_path: env.user_profile.join(".cursor").join("mcp.json"),
@@ -106,7 +132,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
-            router_plugin_dir: None,
+            router_rule_target: None,
         },
         AgentKind::Windsurf => AgentSpec {
             config_path: env
@@ -117,7 +143,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             root_key: "mcpServers",
             is_toml: false,
             router_skill_dir: None,
-            router_plugin_dir: None,
+            router_rule_target: Some(RouterRuleTarget::FencedSection {
+                path: env
+                    .user_profile
+                    .join(".codeium")
+                    .join("windsurf")
+                    .join("memories")
+                    .join("global_rules.md"),
+            }),
         },
         AgentKind::GeminiCli => AgentSpec {
             config_path: env.user_profile.join(".gemini").join("settings.json"),
@@ -129,7 +162,9 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
-            router_plugin_dir: None,
+            router_rule_target: Some(RouterRuleTarget::FencedSection {
+                path: env.user_profile.join(".gemini").join("GEMINI.md"),
+            }),
         },
         AgentKind::Antigravity => AgentSpec {
             config_path: env
@@ -146,13 +181,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
-            router_plugin_dir: Some(
-                env.user_profile
+            router_rule_target: Some(RouterRuleTarget::AntigravityPlugin {
+                plugin_dir: env
+                    .user_profile
                     .join(".gemini")
                     .join("config")
                     .join("plugins")
                     .join("waystone-router"),
-            ),
+            }),
         },
         AgentKind::Codex => AgentSpec {
             config_path: env.user_profile.join(".codex").join("config.toml"),
@@ -164,7 +200,9 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
-            router_plugin_dir: None,
+            router_rule_target: Some(RouterRuleTarget::FencedSection {
+                path: env.user_profile.join(".codex").join("AGENTS.md"),
+            }),
         },
         AgentKind::Cline => AgentSpec {
             config_path: env
@@ -178,7 +216,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             root_key: "mcpServers",
             is_toml: false,
             router_skill_dir: None,
-            router_plugin_dir: None,
+            router_rule_target: Some(RouterRuleTarget::StandaloneFile {
+                path: env
+                    .user_profile
+                    .join("Documents")
+                    .join("Cline")
+                    .join("Rules")
+                    .join("waystone-gateway.md"),
+            }),
         },
         AgentKind::Zed => AgentSpec {
             config_path: if cfg!(windows) {
@@ -192,7 +237,131 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             root_key: "context_servers",
             is_toml: false,
             router_skill_dir: None,
-            router_plugin_dir: None,
+            router_rule_target: None,
+        },
+        AgentKind::OpenCode => AgentSpec {
+            config_path: env
+                .user_profile
+                .join(".config")
+                .join("opencode")
+                .join("opencode.json"),
+            root_key: "mcp",
+            is_toml: false,
+            router_skill_dir: Some(
+                env.user_profile
+                    .join(".config")
+                    .join("opencode")
+                    .join("skills")
+                    .join("waystone-gateway"),
+            ),
+            router_rule_target: Some(RouterRuleTarget::FencedSection {
+                path: env
+                    .user_profile
+                    .join(".config")
+                    .join("opencode")
+                    .join("AGENTS.md"),
+            }),
+        },
+        AgentKind::QwenCode => AgentSpec {
+            config_path: env.user_profile.join(".qwen").join("settings.json"),
+            root_key: "mcpServers",
+            is_toml: false,
+            router_skill_dir: Some(
+                env.user_profile
+                    .join(".qwen")
+                    .join("skills")
+                    .join("waystone-gateway"),
+            ),
+            router_rule_target: Some(RouterRuleTarget::FencedSection {
+                path: env.user_profile.join(".qwen").join("QWEN.md"),
+            }),
+        },
+        AgentKind::CopilotCli => AgentSpec {
+            config_path: env.user_profile.join(".copilot").join("mcp-config.json"),
+            root_key: "mcpServers",
+            is_toml: false,
+            router_skill_dir: Some(
+                env.user_profile
+                    .join(".copilot")
+                    .join("skills")
+                    .join("waystone-gateway"),
+            ),
+            router_rule_target: Some(RouterRuleTarget::CopilotInstructions {
+                path: env
+                    .user_profile
+                    .join(".copilot")
+                    .join("instructions")
+                    .join("waystone-gateway.instructions.md"),
+            }),
+        },
+        AgentKind::RooCode => AgentSpec {
+            config_path: env
+                .app_data
+                .join("Code")
+                .join("User")
+                .join("globalStorage")
+                .join("rooveterinaryinc.roo-cline")
+                .join("settings")
+                .join("mcp_settings.json"),
+            root_key: "mcpServers",
+            is_toml: false,
+            router_skill_dir: Some(
+                env.user_profile
+                    .join(".roo")
+                    .join("skills")
+                    .join("waystone-gateway"),
+            ),
+            router_rule_target: Some(RouterRuleTarget::StandaloneFile {
+                path: env
+                    .user_profile
+                    .join(".roo")
+                    .join("rules")
+                    .join("waystone-gateway.md"),
+            }),
+        },
+        AgentKind::Kiro => AgentSpec {
+            config_path: env.user_profile.join(".kiro").join("settings").join("mcp.json"),
+            root_key: "mcpServers",
+            is_toml: false,
+            router_skill_dir: Some(
+                env.user_profile
+                    .join(".kiro")
+                    .join("skills")
+                    .join("waystone-gateway"),
+            ),
+            router_rule_target: Some(RouterRuleTarget::KiroSteering {
+                path: env
+                    .user_profile
+                    .join(".kiro")
+                    .join("steering")
+                    .join("waystone-gateway.md"),
+            }),
+        },
+        AgentKind::Amp => AgentSpec {
+            config_path: env
+                .user_profile
+                .join(".config")
+                .join("amp")
+                .join("settings.json"),
+            root_key: "amp.mcpServers",
+            is_toml: false,
+            router_skill_dir: Some(
+                env.user_profile
+                    .join(".config")
+                    .join("agents")
+                    .join("skills")
+                    .join("waystone-gateway"),
+            ),
+            router_rule_target: Some(RouterRuleTarget::FencedSection {
+                path: env.user_profile.join(".config").join("amp").join("AGENTS.md"),
+            }),
+        },
+        AgentKind::LmStudio => AgentSpec {
+            config_path: env.user_profile.join(".lmstudio").join("mcp.json"),
+            root_key: "mcpServers",
+            is_toml: false,
+            router_skill_dir: None,
+            router_rule_target: None,
         },
     }
 }
@@ -209,6 +378,13 @@ pub fn all_agent_kinds() -> &'static [AgentKind] {
         AgentKind::Codex,
         AgentKind::Cline,
         AgentKind::Zed,
+        AgentKind::OpenCode,
+        AgentKind::QwenCode,
+        AgentKind::CopilotCli,
+        AgentKind::RooCode,
+        AgentKind::Kiro,
+        AgentKind::Amp,
+        AgentKind::LmStudio,
     ]
 }
 
@@ -346,6 +522,84 @@ fn detect_one(
                 (false, "Not detected".into())
             }
         }
+        AgentKind::OpenCode => {
+            if (check_path && which::which("opencode").is_ok())
+                || config_exists
+                || env.user_profile.join(".config").join("opencode").is_dir()
+            {
+                (true, "Found OpenCode (~/.config/opencode)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::QwenCode => {
+            if (check_path && which::which("qwen").is_ok())
+                || config_exists
+                || env.user_profile.join(".qwen").is_dir()
+            {
+                (true, "Found Qwen Code (~/.qwen)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::CopilotCli => {
+            if (check_path && which::which("copilot").is_ok())
+                || config_exists
+                || env
+                    .user_profile
+                    .join(".copilot")
+                    .join("config.json")
+                    .is_file()
+            {
+                (true, "Found GitHub Copilot CLI (~/.copilot)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::RooCode => {
+            let ext_dir = env
+                .app_data
+                .join("Code")
+                .join("User")
+                .join("globalStorage")
+                .join("rooveterinaryinc.roo-cline");
+            if config_exists || ext_dir.is_dir() || env.user_profile.join(".roo").is_dir() {
+                (true, "Found Roo Code VS Code extension".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::Kiro => {
+            if (check_path && (which::which("kiro").is_ok() || which::which("kiro-cli").is_ok()))
+                || config_exists
+                || env.user_profile.join(".kiro").is_dir()
+                || Path::new("/Applications/Kiro.app").is_dir()
+            {
+                (true, "Found Kiro (~/.kiro)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::Amp => {
+            if (check_path && which::which("amp").is_ok())
+                || config_exists
+                || env.user_profile.join(".config").join("amp").is_dir()
+            {
+                (true, "Found Amp (~/.config/amp)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::LmStudio => {
+            if config_exists
+                || env.user_profile.join(".lmstudio").is_dir()
+                || Path::new("/Applications/LM Studio.app").is_dir()
+            {
+                (true, "Found LM Studio (~/.lmstudio)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
     };
 
     let detected_transport =
@@ -371,6 +625,21 @@ fn detect_one(
         .as_ref()
         .map(|d| d.join("SKILL.md").is_file())
         .unwrap_or(false);
+    let router_rule_installed = spec
+        .router_rule_target
+        .as_ref()
+        .map(|t| match t {
+            RouterRuleTarget::AntigravityPlugin { plugin_dir } => {
+                plugin_dir.join("rules").join("AGENTS.md").is_file()
+            }
+            RouterRuleTarget::StandaloneFile { path }
+            | RouterRuleTarget::CopilotInstructions { path }
+            | RouterRuleTarget::KiroSteering { path } => path.is_file(),
+            RouterRuleTarget::FencedSection { path } => std::fs::read_to_string(path)
+                .map(|s| s.contains(crate::inject::WAYSTONE_RULE_START))
+                .unwrap_or(false),
+        })
+        .unwrap_or(false);
 
     AgentStatus {
         kind,
@@ -384,6 +653,9 @@ fn detect_one(
         stdio_command,
         router_skill_installed,
         router_skill_supported: spec.router_skill_dir.is_some(),
+        router_rule_installed,
+        router_rule_supported: spec.router_rule_target.is_some(),
+        guidance_mode: config.effective_guidance_mode(kind),
         detection_reason: reason,
         extra: BTreeMap::new(),
     }

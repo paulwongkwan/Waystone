@@ -6,7 +6,7 @@ mod stdio_bridge;
 mod tray;
 mod updater;
 
-pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.4";
+pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.5";
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ fn main() -> Result<()> {
             .filter(|m| config.is_plugin_enabled(&m.id, m.default_enabled))
             .collect();
         let count = waystone_agents::sync_connected_agent_routers(&config, &enabled)?;
-        println!("Synced Waystone router skills for {count} connected agent(s)");
+        println!("Synced Waystone router skills/rules for {count} connected agent(s)");
         return Ok(());
     }
 
@@ -77,6 +77,10 @@ fn main() -> Result<()> {
                 &gw_sync.config_snapshot(),
                 &gw_sync.enabled_manifests(),
             );
+            let _ = waystone_skills::sync_all_active_skill_projections(
+                gw_sync.db(),
+                gw_sync.skills(),
+            );
         });
         let _ = waystone_agents::sync_connected_agent_routers(
             &gateway.config_snapshot(),
@@ -93,6 +97,38 @@ fn main() -> Result<()> {
     let gw_srv = Arc::clone(&gateway);
     let handles = rt.block_on(async move {
         gw_srv.spawn_idle_reaper();
+        if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+            let gw_proj = Arc::clone(&gw_srv);
+            tokio::task::spawn_blocking(move || {
+                let _ = waystone_skills::sync_all_active_skill_projections(
+                    gw_proj.db(),
+                    gw_proj.skills(),
+                );
+            });
+            let gw_mon = Arc::clone(&gw_srv);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(15));
+                // Skip initial immediate tick (already synced synchronously above).
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let cfg = gw_mon.config_snapshot();
+                    let enabled = gw_mon.enabled_manifests();
+                    let res = tokio::task::spawn_blocking(move || {
+                        waystone_agents::sync_connected_agent_routers_report(&cfg, &enabled)
+                    })
+                    .await;
+                    if let Ok(Ok(report)) = res {
+                        if report.changed_agents > 0 {
+                            tracing::info!(
+                                "Guidance monitor healed/updated {} connected client(s)",
+                                report.changed_agents
+                            );
+                        }
+                    }
+                }
+            });
+        }
         if !startup_links.is_empty() {
             let db_bg = gw_srv.db().clone();
             let gh_tok = gw_srv.github_token();

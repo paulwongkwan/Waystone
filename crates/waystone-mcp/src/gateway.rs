@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use url::Url;
 use waystone_core::{
-    rank_documents, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime,
+    is_zh_hk, rank_documents, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime,
     PluginUserConfig, SearchCandidate, SecretVault, ToolRecord,
 };
 use waystone_skills::{SkillCatalog, SkillFilter, SkillListQuery, SkillResolution, SortBy};
@@ -19,7 +19,9 @@ use crate::oauth::OAuthManager;
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef,
 };
-use crate::transport::http::{HttpAuth, HttpMcpClient};
+use crate::transport::http::{
+    is_google_workspace_mcp_url, ElicitationDecision, HttpAuth, HttpMcpClient,
+};
 use crate::transport::stdio::StdioClient;
 
 struct RunningStdio {
@@ -35,13 +37,22 @@ pub enum PluginAuthRequirement {
     NeedsRequiredSecret,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOption {
+    pub value: String,
+    pub label: String,
+    pub is_deny: bool,
+}
+
 pub struct PendingToolApproval {
     pub id: String,
     pub plugin_id: String,
     pub plugin_name: String,
     pub tool_name: String,
+    pub prompt_title: String,
     pub arguments_preview: String,
-    pub responder: oneshot::Sender<bool>,
+    pub options: Vec<ApprovalOption>,
+    pub responder: oneshot::Sender<Option<String>>,
 }
 
 /// Returns true when a tool name contains mutating/destructive action verbs.
@@ -369,7 +380,7 @@ impl McpGateway {
         self.plugins_changed_tx.subscribe()
     }
 
-    fn notify_plugins_changed(&self) {
+    pub fn notify_plugins_changed(&self) {
         let _ = self.plugins_changed_tx.send(());
         let cb = self.on_plugins_changed.read().unwrap().clone();
         if let Some(f) = cb {
@@ -452,6 +463,11 @@ impl McpGateway {
         );
         for m in &enabled {
             out.push_str(&format!("- {} ({}, {}): {}\n", m.name, m.id, m.category, m.description));
+        }
+        if enabled.iter().any(|m| m.id.starts_with("google-")) {
+            out.push_str(
+                "Google Workspace MCP rules: (1) Call the tool matching user intent directly (e.g., `send_message` to send email); sensitive calls pause automatically for user confirmation via MCP form elicitation. (2) If a call fails because the user denied/declined/canceled confirmation, stop and acknowledge without retrying or substituting another write tool.\n",
+            );
         }
         out.push_str(
             "Always call `search_tools` (optionally filtered by `plugin` ID) before assuming any of these integrations is unavailable. To attach another catalog server or register a custom MCP server on the fly, call `mcp-add`.",
@@ -1110,7 +1126,9 @@ impl McpGateway {
             }
             PluginRuntime::RemoteHttp { url, auth_mode } => {
                 let auth = self.resolve_http_auth(&manifest.id, auth_mode).await?;
-                self.http_client.list_tools(url, auth.as_ref()).await?
+                self.http_client
+                    .list_tools_with_lang(url, auth.as_ref(), Some(self.accept_language()))
+                    .await?
             }
         };
 
@@ -1212,11 +1230,24 @@ impl McpGateway {
             }
         }
 
-        let client = Arc::new(
-            StdioClient::spawn_and_initialize(command, &merged_args, &env_map, self.job.as_ref())
-                .await?,
+        self.append_plugin_log(
+            &manifest.id,
+            format!("Spawning stdio process `{command}` ({})", merged_args.join(" ")),
         );
-        self.append_plugin_log(&manifest.id, format!("Spawned stdio process `{command}`"));
+        let client = match StdioClient::spawn_and_initialize(
+            command,
+            &merged_args,
+            &env_map,
+            self.job.as_ref(),
+        )
+        .await
+        {
+            Ok(c) => Arc::new(c),
+            Err(err) => {
+                self.append_plugin_log(&manifest.id, format!("Startup failed: {err}"));
+                return Err(err);
+            }
+        };
 
         let mut pool = self.stdio_pool.lock().await;
         pool.insert(
@@ -2246,42 +2277,72 @@ impl McpGateway {
         }
 
         let user_cfg = cfg.plugins.get(&manifest.id).cloned().unwrap_or_default();
-        let needs_approval = user_cfg.require_approval_tools.iter().any(|t| t == &tool_name)
-            || (cfg.confirm_write_tools && is_write_or_destructive_tool(&tool_name));
+        let is_google_ws_http = matches!(
+            &manifest.runtime,
+            PluginRuntime::RemoteHttp { url, .. } if is_google_workspace_mcp_url(url)
+        );
+        let explicit_approval = user_cfg.require_approval_tools.iter().any(|t| t == &tool_name);
+        let needs_approval = explicit_approval
+            || (!is_google_ws_http
+                && cfg.confirm_write_tools
+                && is_write_or_destructive_tool(&tool_name));
         if needs_approval {
-            let tx_opt = self.approval_tx.read().unwrap().clone();
-            if let Some(tx) = tx_opt {
-                let (resp_tx, resp_rx) = oneshot::channel();
-                let preview = serde_json::to_string_pretty(&arguments).unwrap_or_else(|_| "{}".into());
-                let approval = PendingToolApproval {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    plugin_id: manifest.id.clone(),
-                    plugin_name: manifest.name.clone(),
-                    tool_name: tool_name.clone(),
-                    arguments_preview: preview,
-                    responder: resp_tx,
-                };
-                if tx.send(approval).is_ok() {
-                    let allowed = matches!(
-                        tokio::time::timeout(Duration::from_secs(60), resp_rx).await,
-                        Ok(Ok(true))
+            let preview = serde_json::to_string_pretty(&arguments).unwrap_or_else(|_| "{}".into());
+            let prompt_title = if is_zh_hk(&cfg.language) {
+                "確認執行敏感／寫入工具".to_string()
+            } else {
+                "Confirm Tool Execution".to_string()
+            };
+            let local_options = vec![
+                ApprovalOption {
+                    value: "ALLOW_ONCE".into(),
+                    label: if is_zh_hk(&cfg.language) {
+                        "僅允許此次".into()
+                    } else {
+                        "Allow Once".into()
+                    },
+                    is_deny: false,
+                },
+                ApprovalOption {
+                    value: "DENY_ONCE".into(),
+                    label: if is_zh_hk(&cfg.language) {
+                        "拒絕".into()
+                    } else {
+                        "Deny".into()
+                    },
+                    is_deny: true,
+                },
+            ];
+            if let Some(decision) = self
+                .request_gui_approval(
+                    &manifest.id,
+                    &manifest.name,
+                    &tool_name,
+                    prompt_title,
+                    preview,
+                    local_options,
+                    60,
+                )
+                .await
+            {
+                let allowed = decision
+                    .as_deref()
+                    .is_some_and(|v| !v.to_ascii_uppercase().starts_with("DENY"));
+                if !allowed {
+                    let ms = start.elapsed().as_millis() as i64;
+                    let msg = format!(
+                        "Execution of `{plugin_id}__{tool_name}` denied or timed out waiting for user approval."
                     );
-                    if !allowed {
-                        let ms = start.elapsed().as_millis() as i64;
-                        let msg = format!(
-                            "Execution of `{plugin_id}__{tool_name}` denied or timed out waiting for user approval."
-                        );
-                        self.append_plugin_log(&manifest.id, &msg);
-                        let _ = self.db.log_audit(
-                            "call_tool",
-                            &format!("{plugin_id}__{tool_name}"),
-                            Some(&plugin_id),
-                            ms,
-                            false,
-                            &msg,
-                        );
-                        return McpCallToolResult::error(msg);
-                    }
+                    self.append_plugin_log(&manifest.id, &msg);
+                    let _ = self.db.log_audit(
+                        "call_tool",
+                        &format!("{plugin_id}__{tool_name}"),
+                        Some(&plugin_id),
+                        ms,
+                        false,
+                        &msg,
+                    );
+                    return McpCallToolResult::error(msg);
                 }
             }
         }
@@ -2387,6 +2448,46 @@ impl McpGateway {
         }
     }
 
+    fn accept_language(&self) -> &'static str {
+        if is_zh_hk(&self.config_snapshot().language) {
+            "zh-HK, zh;q=0.9, en;q=0.8"
+        } else {
+            "en-US, en;q=0.9"
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_gui_approval(
+        &self,
+        plugin_id: &str,
+        plugin_name: &str,
+        tool_name: &str,
+        prompt_title: String,
+        arguments_preview: String,
+        options: Vec<ApprovalOption>,
+        timeout_secs: u64,
+    ) -> Option<Option<String>> {
+        let tx = self.approval_tx.read().unwrap().clone()?;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let approval = PendingToolApproval {
+            id: uuid::Uuid::new_v4().to_string(),
+            plugin_id: plugin_id.to_string(),
+            plugin_name: plugin_name.to_string(),
+            tool_name: tool_name.to_string(),
+            prompt_title,
+            arguments_preview,
+            options,
+            responder: resp_tx,
+        };
+        if tx.send(approval).is_err() {
+            return Some(None);
+        }
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), resp_rx).await {
+            Ok(Ok(decision)) => Some(decision),
+            _ => Some(None),
+        }
+    }
+
     async fn invoke_plugin_tool(
         &self,
         manifest: &PluginManifest,
@@ -2412,28 +2513,65 @@ impl McpGateway {
                 Err(e) => Err(e),
             },
             PluginRuntime::RemoteHttp { url, auth_mode } => {
-                if matches!(auth_mode, AuthMode::OAuth2 { .. }) {
-                    match self.resolve_http_auth(&manifest.id, auth_mode).await {
-                        Ok(Some(auth)) => {
-                            self.http_client
-                                .call_tool(url, Some(&auth), tool_name, arguments)
-                                .await
-                        }
-                        Ok(None) => Ok(McpCallToolResult::error(format!(
+                let auth = match self.resolve_http_auth(&manifest.id, auth_mode).await {
+                    Ok(Some(a)) => Some(a),
+                    Ok(None) if matches!(auth_mode, AuthMode::OAuth2 { .. }) => {
+                        return Ok(McpCallToolResult::error(format!(
                             "Plugin `{}` requires OAuth login. Open Waystone -> Plugins -> `{}` and click \"Sign in with Chrome\".",
                             manifest.id, manifest.name
-                        ))),
-                        Err(e) => Err(e),
+                        )));
                     }
-                } else {
-                    let auth = self
-                        .resolve_http_auth(&manifest.id, auth_mode)
-                        .await
-                        .unwrap_or(None);
-                    self.http_client
-                        .call_tool(url, auth.as_ref(), tool_name, arguments)
-                        .await
-                }
+                    Ok(None) => None,
+                    Err(e) => return Err(e),
+                };
+                let accept_lang = self.accept_language();
+                self.http_client
+                    .call_tool_with_elicitation(
+                        url,
+                        auth.as_ref(),
+                        tool_name,
+                        arguments,
+                        Some(accept_lang),
+                        |challenge| async move {
+                            let options: Vec<ApprovalOption> = challenge
+                                .options
+                                .into_iter()
+                                .map(|o| {
+                                    let is_deny = o.value.to_ascii_uppercase().starts_with("DENY");
+                                    ApprovalOption {
+                                        value: o.value,
+                                        label: o.label,
+                                        is_deny,
+                                    }
+                                })
+                                .collect();
+                            match self
+                                .request_gui_approval(
+                                    &manifest.id,
+                                    &manifest.name,
+                                    tool_name,
+                                    challenge.question,
+                                    challenge.message,
+                                    options,
+                                    120,
+                                )
+                                .await
+                            {
+                                None => {
+                                    self.append_plugin_log(
+                                        &manifest.id,
+                                        format!(
+                                            "`{tool_name}` requires interactive approval in Waystone GUI (form elicitation)."
+                                        ),
+                                    );
+                                    ElicitationDecision::Cancel
+                                }
+                                Some(None) => ElicitationDecision::Cancel,
+                                Some(Some(val)) => ElicitationDecision::Selected(val),
+                            }
+                        },
+                    )
+                    .await
             }
         }
     }
@@ -3710,7 +3848,7 @@ for line in sys.stdin:
             }
         });
         let req1 = rx.recv().await.unwrap();
-        let _ = req1.responder.send(false);
+        let _ = req1.responder.send(Some("DENY_ONCE".into()));
         assert!(deny_task.await.unwrap().is_error);
 
         let allow_task = tokio::spawn({
@@ -3721,7 +3859,7 @@ for line in sys.stdin:
             }
         });
         let req2 = rx.recv().await.unwrap();
-        let _ = req2.responder.send(true);
+        let _ = req2.responder.send(Some("ALLOW_ONCE".into()));
         assert!(!allow_task.await.unwrap().is_error);
         gw.set_tool_require_approval("mock-time", "get_current_time", false).unwrap();
 

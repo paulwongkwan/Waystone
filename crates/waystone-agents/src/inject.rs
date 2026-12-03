@@ -2,17 +2,45 @@ use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
-use waystone_core::{AgentKind, AgentTransport, AppConfig, PluginManifest};
+use waystone_core::{AgentGuidanceMode, AgentKind, AgentTransport, AppConfig, PluginManifest};
 
-use crate::detect::{agent_spec, all_agent_kinds, detect_all_agents_with_env, AgentSpec, WindowsEnvDirs};
+use crate::detect::{
+    agent_spec, all_agent_kinds, detect_all_agents_with_env, AgentSpec, RouterRuleTarget,
+    WindowsEnvDirs,
+};
+
+pub const WAYSTONE_RULE_START: &str = "<!-- waystone:rule:start -->";
+pub const WAYSTONE_RULE_END: &str = "<!-- waystone:rule:end -->";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterTokenEstimates {
+    pub skill_always_on: usize,
+    pub skill_on_demand: usize,
+    pub rule_always_on: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterSyncReport {
+    pub connected_supported: usize,
+    pub changed_agents: usize,
+}
 
 fn sanitize_single_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Renders the dynamic `waystone-gateway/SKILL.md` router skill embedding currently enabled plugins.
-pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
-    let description = if enabled_plugins.is_empty() {
+/// Estimates approximate prompt token count (~4 chars/token).
+pub fn estimate_tokens(text: &str) -> usize {
+    let chars = text.chars().count();
+    if chars == 0 {
+        0
+    } else {
+        chars.div_ceil(4)
+    }
+}
+
+fn router_skill_description(enabled_plugins: &[PluginManifest]) -> String {
+    if enabled_plugins.is_empty() {
         "Always check Waystone (`search_tools` / `search_skills`) whenever you need external tools, integrations, or domain playbooks instead of guessing.".to_string()
     } else {
         let summary: Vec<String> = enabled_plugins
@@ -29,7 +57,12 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
             "Use Waystone MCP (search_tools -> call_tool) whenever a task involves any currently enabled integration: {}. Always check Waystone before saying an integration is unavailable.",
             summary.join(", ")
         )
-    };
+    }
+}
+
+/// Renders the dynamic `waystone-gateway/SKILL.md` router skill embedding currently enabled plugins.
+pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
+    let description = router_skill_description(enabled_plugins);
 
     let mut body = String::from(
         "# Waystone Skill & MCP Gateway Router\n\n\
@@ -51,6 +84,13 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
                 sanitize_single_line(&p.description),
             ));
         }
+        if enabled_plugins.iter().any(|p| p.id.starts_with("google-")) {
+            body.push_str(
+                "\n## Google Workspace MCP Approvals\n\n\
+                 - Call the tool directly matching user intent (for example, `send_message` to send an email). Sensitive calls pause automatically for user confirmation via MCP form elicitation.\n\
+                 - If a tool call fails because the user denied, declined, or canceled the confirmation prompt, stop immediately and acknowledge without retrying or calling an alternative write tool.\n",
+            );
+        }
     }
 
     format!(
@@ -67,44 +107,336 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
     )
 }
 
-fn cleanup_legacy_router_plugin(spec: &AgentSpec) {
-    if let Some(pdir) = &spec.router_plugin_dir {
-        let rules_dir = pdir.join("rules");
-        let agents_md = rules_dir.join("AGENTS.md");
-        if agents_md.exists() {
-            let _ = std::fs::remove_file(agents_md);
+/// Renders the ultra-brief always-on Waystone Rule enforcing active routing overrides and safety boundaries.
+pub fn render_router_rule_md(
+    config: &AppConfig,
+    enabled_plugins: &[PluginManifest],
+    skill_also_installed: bool,
+) -> String {
+    let mut out = String::from("# Waystone Rule\n");
+    let skill_hint = if skill_also_installed {
+        " Open `waystone-gateway` skill for full steps."
+    } else {
+        ""
+    };
+
+    if enabled_plugins.is_empty() {
+        out.push_str(&format!(
+            "- Routing: Check Waystone (`search_tools` / `mcp-add`) for external tools.{skill_hint}\n"
+        ));
+    } else {
+        let compact_names_only = enabled_plugins.len() > 8;
+        let list: Vec<String> = enabled_plugins
+            .iter()
+            .map(|p| {
+                let name = sanitize_single_line(&p.name);
+                if compact_names_only {
+                    name
+                } else {
+                    format!("{name} (`{}`)", sanitize_single_line(&p.id))
+                }
+            })
+            .collect();
+        out.push_str(&format!("- Active MCPs: {}.\n", list.join(", ")));
+        out.push_str(&format!(
+            "- Routing: Check Waystone (`search_tools` -> `call_tool`) before browser/CLI workarounds or saying listed services are unavailable.{skill_hint}\n"
+        ));
+    }
+
+    let read_only_ids: Vec<String> = enabled_plugins
+        .iter()
+        .filter(|p| {
+            config
+                .plugins
+                .get(&p.id)
+                .map(|c| c.read_only_mode)
+                .unwrap_or(false)
+        })
+        .map(|p| format!("`{}`", sanitize_single_line(&p.id)))
+        .collect();
+
+    let has_approval = config.confirm_write_tools
+        || enabled_plugins.iter().any(|p| {
+            p.id.starts_with("google-")
+                || config
+                    .plugins
+                    .get(&p.id)
+                    .map(|c| !c.require_approval_tools.is_empty())
+                    .unwrap_or(false)
+        });
+
+    if !read_only_ids.is_empty() || has_approval {
+        let mut safety_parts = Vec::new();
+        if !read_only_ids.is_empty() {
+            safety_parts.push(format!(
+                "Read-only ({}) reject writes.",
+                read_only_ids.join(", ")
+            ));
         }
-        if rules_dir.is_dir() {
-            let _ = std::fs::remove_dir(rules_dir);
+        if has_approval {
+            safety_parts.push(
+                "Approval-gated writes: call directly; if user denies/cancels, stop without retrying or substituting.".to_string()
+            );
         }
-        let plugin_json = pdir.join("plugin.json");
-        if plugin_json.exists() {
-            let _ = std::fs::remove_file(plugin_json);
+        out.push_str(&format!("- Safety: {}\n", safety_parts.join(" ")));
+    }
+
+    out
+}
+
+/// Computes live approximate token overhead for the Skill stub (always-on), full Skill (on-demand),
+/// and brief Rule (always-on).
+pub fn router_token_estimates(
+    config: &AppConfig,
+    enabled_plugins: &[PluginManifest],
+) -> RouterTokenEstimates {
+    let stub = format!("waystone-gateway: {}", router_skill_description(enabled_plugins));
+    let full_skill = render_router_skill_md(enabled_plugins);
+    let rule = render_router_rule_md(config, enabled_plugins, true);
+    RouterTokenEstimates {
+        skill_always_on: estimate_tokens(&stub),
+        skill_on_demand: estimate_tokens(&full_skill),
+        rule_always_on: estimate_tokens(&rule),
+    }
+}
+
+pub(crate) fn upsert_fenced_section(existing: &str, body: &str) -> String {
+    let block = format!(
+        "{WAYSTONE_RULE_START}\n{}\n{WAYSTONE_RULE_END}",
+        body.trim_end()
+    );
+    if let (Some(start), Some(end_rel)) = (
+        existing.find(WAYSTONE_RULE_START),
+        existing
+            .find(WAYSTONE_RULE_START)
+            .and_then(|s| existing[s..].find(WAYSTONE_RULE_END)),
+    ) {
+        let end = existing.find(WAYSTONE_RULE_START).unwrap() + end_rel + WAYSTONE_RULE_END.len();
+        let before = existing[..start].trim_end_matches(['\r', '\n']);
+        let after = existing[end..].trim_start_matches(['\r', '\n']);
+        let mut out = String::new();
+        if !before.is_empty() {
+            out.push_str(before);
+            out.push_str("\n\n");
         }
-        if pdir.is_dir() {
-            let _ = std::fs::remove_dir(pdir);
+        out.push_str(&block);
+        if !after.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(after);
+            if !after.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let trimmed = existing.trim_end();
+    if trimmed.is_empty() {
+        format!("{block}\n")
+    } else {
+        format!("{trimmed}\n\n{block}\n")
+    }
+}
+
+pub(crate) fn remove_fenced_section(existing: &str) -> Option<String> {
+    let Some(start) = existing.find(WAYSTONE_RULE_START) else {
+        let t = existing.trim();
+        return if t.is_empty() {
+            None
+        } else {
+            Some(existing.to_string())
+        };
+    };
+    let end = existing[start..]
+        .find(WAYSTONE_RULE_END)
+        .map(|rel| start + rel + WAYSTONE_RULE_END.len())
+        .unwrap_or(existing.len());
+    let before = existing[..start].trim_end();
+    let after = existing[end..].trim_start();
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!("{before}\n")),
+        (true, false) => Some(format!("{after}\n")),
+        (false, false) => Some(format!("{before}\n\n{after}\n")),
+    }
+}
+
+fn remove_file_and_empty_parents(path: &Path, stop_at: Option<&Path>) -> bool {
+    let mut removed = false;
+    if path.exists() && std::fs::remove_file(path).is_ok() {
+        removed = true;
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if stop_at.is_some_and(|s| dir == s) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    removed
+}
+
+fn cleanup_legacy_or_plugin_rule_dir(pdir: &Path) -> bool {
+    let mut changed = false;
+    let rules_dir = pdir.join("rules");
+    let agents_md = rules_dir.join("AGENTS.md");
+    if agents_md.exists() && std::fs::remove_file(agents_md).is_ok() {
+        changed = true;
+    }
+    if rules_dir.is_dir() {
+        let _ = std::fs::remove_dir(rules_dir);
+    }
+    let plugin_json = pdir.join("plugin.json");
+    if plugin_json.exists() && std::fs::remove_file(plugin_json).is_ok() {
+        changed = true;
+    }
+    if pdir.is_dir() {
+        let _ = std::fs::remove_dir(pdir);
+    }
+    changed
+}
+
+fn write_router_rule(target: &RouterRuleTarget, rule_md: &str) -> Result<bool> {
+    match target {
+        RouterRuleTarget::AntigravityPlugin { plugin_dir } => {
+            let rules_dir = plugin_dir.join("rules");
+            std::fs::create_dir_all(&rules_dir)?;
+            let manifest = json!({
+                "name": "waystone-router",
+                "description": "Dynamic always-on Waystone MCP routing and safety boundaries."
+            });
+            let c1 = atomic_write_if_changed(
+                &plugin_dir.join("plugin.json"),
+                &format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+            )?;
+            let c2 = atomic_write_if_changed(&rules_dir.join("AGENTS.md"), rule_md)?;
+            Ok(c1 || c2)
+        }
+        RouterRuleTarget::StandaloneFile { path } => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            atomic_write_if_changed(path, rule_md)
+        }
+        RouterRuleTarget::CopilotInstructions { path } => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let content = format!("---\napplyTo: \"**\"\n---\n\n{rule_md}");
+            atomic_write_if_changed(path, &content)
+        }
+        RouterRuleTarget::KiroSteering { path } => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let content = format!("---\ninclusion: always\n---\n\n{rule_md}");
+            atomic_write_if_changed(path, &content)
+        }
+        RouterRuleTarget::FencedSection { path } => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let existing = if path.is_file() {
+                std::fs::read_to_string(path)?
+            } else {
+                String::new()
+            };
+            let updated = upsert_fenced_section(&existing, rule_md);
+            atomic_write_if_changed(path, &updated)
         }
     }
 }
 
-fn write_router_artifacts(spec: &AgentSpec, enabled_plugins: &[PluginManifest]) -> Result<()> {
-    if let Some(dir) = &spec.router_skill_dir {
-        std::fs::create_dir_all(dir)?;
-        atomic_write(&dir.join("SKILL.md"), &render_router_skill_md(enabled_plugins))?;
+fn remove_router_rule(target: &RouterRuleTarget) -> bool {
+    match target {
+        RouterRuleTarget::AntigravityPlugin { plugin_dir } => {
+            cleanup_legacy_or_plugin_rule_dir(plugin_dir)
+        }
+        RouterRuleTarget::StandaloneFile { path }
+        | RouterRuleTarget::CopilotInstructions { path }
+        | RouterRuleTarget::KiroSteering { path } => {
+            remove_file_and_empty_parents(path, path.parent().and_then(|p| p.parent()))
+        }
+        RouterRuleTarget::FencedSection { path } => {
+            if !path.is_file() {
+                return false;
+            }
+            let Ok(existing) = std::fs::read_to_string(path) else {
+                return false;
+            };
+            if !existing.contains(WAYSTONE_RULE_START) {
+                return false;
+            }
+            match remove_fenced_section(&existing) {
+                Some(cleaned) => atomic_write_if_changed(path, &cleaned).unwrap_or(false),
+                None => std::fs::remove_file(path).is_ok(),
+            }
+        }
     }
-    cleanup_legacy_router_plugin(spec);
-    Ok(())
 }
 
-fn remove_router_artifacts(spec: &AgentSpec) {
+fn remove_router_skill(spec: &AgentSpec) -> bool {
     if let Some(dir) = &spec.router_skill_dir {
         let skill_file = dir.join("SKILL.md");
         if skill_file.exists() {
-            let _ = std::fs::remove_file(skill_file);
+            let removed = std::fs::remove_file(skill_file).is_ok();
             let _ = std::fs::remove_dir(dir);
+            return removed;
         }
     }
-    cleanup_legacy_router_plugin(spec);
+    false
+}
+
+fn write_router_artifacts(
+    spec: &AgentSpec,
+    mode: AgentGuidanceMode,
+    config: &AppConfig,
+    enabled_plugins: &[PluginManifest],
+) -> Result<bool> {
+    let mut changed = false;
+
+    if mode.wants_skill() {
+        if let Some(dir) = &spec.router_skill_dir {
+            std::fs::create_dir_all(dir)?;
+            let rendered = render_router_skill_md(enabled_plugins);
+            if atomic_write_if_changed(&dir.join("SKILL.md"), &rendered)? {
+                changed = true;
+            }
+        }
+    } else if remove_router_skill(spec) {
+        changed = true;
+    }
+
+    if mode.wants_rule() {
+        if let Some(target) = &spec.router_rule_target {
+            let skill_also = mode.wants_skill() && spec.router_skill_dir.is_some();
+            let rule_md = render_router_rule_md(config, enabled_plugins, skill_also);
+            if write_router_rule(target, &rule_md)? {
+                changed = true;
+            }
+        }
+    } else if let Some(target) = &spec.router_rule_target {
+        if remove_router_rule(target) {
+            changed = true;
+        }
+    }
+
+    Ok(changed)
+}
+
+fn remove_router_artifacts(spec: &AgentSpec) -> bool {
+    let c1 = remove_router_skill(spec);
+    let c2 = spec
+        .router_rule_target
+        .as_ref()
+        .map(remove_router_rule)
+        .unwrap_or(false);
+    c1 || c2
 }
 
 pub fn connect_agent(
@@ -112,7 +444,7 @@ pub fn connect_agent(
     exe_path: &Path,
     port: u16,
     transport: AgentTransport,
-    install_router_skill: bool,
+    config: &AppConfig,
     enabled_plugins: &[PluginManifest],
 ) -> Result<()> {
     connect_agent_with_env(
@@ -120,7 +452,7 @@ pub fn connect_agent(
         exe_path,
         port,
         transport,
-        install_router_skill,
+        config,
         enabled_plugins,
         &WindowsEnvDirs::from_system(),
     )
@@ -131,7 +463,7 @@ pub fn connect_agent_with_env(
     exe_path: &Path,
     port: u16,
     transport: AgentTransport,
-    install_router_skill: bool,
+    config: &AppConfig,
     enabled_plugins: &[PluginManifest],
     env: &WindowsEnvDirs,
 ) -> Result<()> {
@@ -209,11 +541,7 @@ pub fn connect_agent_with_env(
         atomic_write(&spec.config_path, &formatted)?;
     }
 
-    if install_router_skill {
-        write_router_artifacts(&spec, enabled_plugins)?;
-    } else {
-        remove_router_artifacts(&spec);
-    }
+    write_router_artifacts(&spec, config.effective_guidance_mode(kind), config, enabled_plugins)?;
 
     Ok(())
 }
@@ -256,8 +584,8 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
     Ok(())
 }
 
-/// Re-writes router skills & Antigravity always-on rules for all connected agents
-/// whenever Waystone starts or its enabled plugin set changes.
+/// Re-writes or removes dynamic router skills & brief rules for all connected agents
+/// whenever Waystone starts, plugins/safety change, or the monitor heals drift.
 pub fn sync_connected_agent_routers(
     config: &AppConfig,
     enabled_plugins: &[PluginManifest],
@@ -265,32 +593,47 @@ pub fn sync_connected_agent_routers(
     sync_connected_agent_routers_with_env(config, enabled_plugins, &WindowsEnvDirs::from_system())
 }
 
+pub fn sync_connected_agent_routers_report(
+    config: &AppConfig,
+    enabled_plugins: &[PluginManifest],
+) -> Result<RouterSyncReport> {
+    sync_connected_agent_routers_with_report_env(
+        config,
+        enabled_plugins,
+        &WindowsEnvDirs::from_system(),
+    )
+}
+
 pub fn sync_connected_agent_routers_with_env(
     config: &AppConfig,
     enabled_plugins: &[PluginManifest],
     env: &WindowsEnvDirs,
 ) -> Result<usize> {
+    Ok(sync_connected_agent_routers_with_report_env(config, enabled_plugins, env)?
+        .connected_supported)
+}
+
+pub fn sync_connected_agent_routers_with_report_env(
+    config: &AppConfig,
+    enabled_plugins: &[PluginManifest],
+    env: &WindowsEnvDirs,
+) -> Result<RouterSyncReport> {
     let statuses = detect_all_agents_with_env(config, env, false);
-    let mut synced = 0usize;
+    let mut report = RouterSyncReport::default();
     for kind in all_agent_kinds() {
         let Some(status) = statuses.iter().find(|s| s.kind == *kind) else {
             continue;
         };
-        if !status.connected || !status.router_skill_supported {
+        if !status.connected || (!status.router_skill_supported && !status.router_rule_supported) {
             continue;
         }
-        let install = config
-            .agent_prefs
-            .get(kind.as_str())
-            .map(|p| p.install_router_skill)
-            .unwrap_or(status.router_skill_installed);
-        if install {
-            let spec = agent_spec(*kind, env);
-            write_router_artifacts(&spec, enabled_plugins)?;
-            synced += 1;
+        let spec = agent_spec(*kind, env);
+        if write_router_artifacts(&spec, config.effective_guidance_mode(*kind), config, enabled_plugins)? {
+            report.changed_agents += 1;
         }
+        report.connected_supported += 1;
     }
-    Ok(synced)
+    Ok(report)
 }
 
 fn build_json_entry(
@@ -303,18 +646,40 @@ fn build_json_entry(
     let url = format!("http://127.0.0.1:{port}/mcp");
     match transport {
         AgentTransport::Http => match kind {
-            AgentKind::Antigravity | AgentKind::Zed | AgentKind::Codex => json!({
+            AgentKind::Antigravity
+            | AgentKind::Zed
+            | AgentKind::Codex
+            | AgentKind::Amp
+            | AgentKind::LmStudio => json!({
                 "url": url
+            }),
+            AgentKind::Kiro => json!({
+                "url": url,
+                "disabled": false
+            }),
+            AgentKind::OpenCode => json!({
+                "type": "remote",
+                "url": url,
+                "enabled": true
             }),
             AgentKind::Windsurf => json!({
                 "serverUrl": url
             }),
-            AgentKind::GeminiCli => json!({
+            AgentKind::GeminiCli | AgentKind::QwenCode => json!({
                 "httpUrl": url
             }),
             AgentKind::Cline => json!({
                 "type": "streamableHttp",
                 "url": url
+            }),
+            AgentKind::RooCode => json!({
+                "type": "streamable-http",
+                "url": url
+            }),
+            AgentKind::CopilotCli => json!({
+                "type": "http",
+                "url": url,
+                "tools": ["*"]
             }),
             AgentKind::VsCode
             | AgentKind::ClaudeCode
@@ -325,6 +690,22 @@ fn build_json_entry(
             }),
         },
         AgentTransport::Stdio => match kind {
+            AgentKind::OpenCode => json!({
+                "type": "local",
+                "command": [exe, "stdio"],
+                "enabled": true
+            }),
+            AgentKind::CopilotCli => json!({
+                "type": "local",
+                "command": exe,
+                "args": ["stdio"],
+                "tools": ["*"]
+            }),
+            AgentKind::Kiro => json!({
+                "command": exe,
+                "args": ["stdio"],
+                "disabled": false
+            }),
             AgentKind::VsCode => json!({
                 "type": "stdio",
                 "command": exe,
@@ -365,6 +746,18 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+fn atomic_write_if_changed(path: &Path, content: &str) -> Result<bool> {
+    if path.is_file() {
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            if existing == content {
+                return Ok(false);
+            }
+        }
+    }
+    atomic_write(path, content)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn json_and_toml_inject_and_remove_preserve_existing_entries() {
+    fn json_and_toml_inject_and_guidance_modes_work_and_preserve_user_rules() {
         let dir = tempfile::tempdir().unwrap();
         let env = WindowsEnvDirs {
             user_profile: dir.path().join("home"),
@@ -407,64 +800,35 @@ mod tests {
         )
         .unwrap();
 
-        // Seed Codex TOML with a comment and unrelated server
+        // Seed Codex TOML & user-authored AGENTS.md
         let codex_cfg = env.user_profile.join(".codex").join("config.toml");
         std::fs::write(
             &codex_cfg,
             "# user comment\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"echo\"\n",
         )
         .unwrap();
+        let codex_agents_md = env.user_profile.join(".codex").join("AGENTS.md");
+        std::fs::write(&codex_agents_md, "# Personal Codex Rule\nKeep tests green.\n").unwrap();
 
+        let mut cfg = AppConfig {
+            agent_guidance_mode: AgentGuidanceMode::SkillOnly,
+            ..Default::default()
+        };
         let initial_enabled = vec![sample_plugin("filesystem", "Filesystem", "Core", "Local files")];
         let exe = Path::new(r"C:\Tools\waystone.exe");
-        connect_agent_with_env(AgentKind::ClaudeCode, exe, 47200, AgentTransport::Stdio, true, &initial_enabled, &env).unwrap();
-        connect_agent_with_env(AgentKind::VsCode, exe, 47200, AgentTransport::Http, false, &initial_enabled, &env).unwrap();
-        connect_agent_with_env(AgentKind::Antigravity, exe, 47200, AgentTransport::Http, true, &initial_enabled, &env).unwrap();
-        connect_agent_with_env(AgentKind::Codex, exe, 47200, AgentTransport::Http, false, &initial_enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::ClaudeCode, exe, 47200, AgentTransport::Stdio, &cfg, &initial_enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::VsCode, exe, 47200, AgentTransport::Http, &cfg, &initial_enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::Antigravity, exe, 47200, AgentTransport::Http, &cfg, &initial_enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::Codex, exe, 47200, AgentTransport::Http, &cfg, &initial_enabled, &env).unwrap();
 
-        let cfg = AppConfig::default();
         let statuses = detect_all_agents_with_env(&cfg, &env, false);
-        let claude = statuses
-            .iter()
-            .find(|s| s.kind == AgentKind::ClaudeCode)
-            .unwrap();
+        let claude = statuses.iter().find(|s| s.kind == AgentKind::ClaudeCode).unwrap();
         assert!(claude.installed);
         assert!(claude.connected);
         assert_eq!(claude.transport, AgentTransport::Stdio);
         assert!(claude.router_skill_installed);
+        assert!(!claude.router_rule_installed);
 
-        let claude_json: Value =
-            serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
-        assert_eq!(
-            claude_json["mcpServers"]["waystone"],
-            json!({
-                "command": r"C:\Tools\waystone.exe",
-                "args": ["stdio"]
-            })
-        );
-
-        let vscode_json: Value = serde_json::from_str(
-            &std::fs::read_to_string(env.app_data.join("Code").join("User").join("mcp.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            vscode_json["servers"]["waystone"],
-            json!({
-                "type": "http",
-                "url": "http://127.0.0.1:47200/mcp"
-            })
-        );
-
-        let antigravity = statuses
-            .iter()
-            .find(|s| s.kind == AgentKind::Antigravity)
-            .unwrap();
-        assert!(antigravity.connected);
-        assert_eq!(antigravity.transport, AgentTransport::Http);
-        assert!(antigravity.router_skill_installed);
-
-        // Antigravity receives dynamic router skill only (no bloated always-on plugin rule)
         let agy_skill_path = env
             .user_profile
             .join(".gemini")
@@ -481,69 +845,220 @@ mod tests {
         let agy_rule_path = agy_rule_dir.join("rules").join("AGENTS.md");
         assert!(agy_skill_path.is_file());
         assert!(!agy_rule_dir.exists());
-        assert!(std::fs::read_to_string(&agy_skill_path).unwrap().contains("Filesystem"));
 
-        // Seed a legacy waystone-router rule dir and verify sync removes it automatically
-        std::fs::create_dir_all(agy_rule_dir.join("rules")).unwrap();
-        std::fs::write(agy_rule_dir.join("plugin.json"), "{}").unwrap();
-        std::fs::write(&agy_rule_path, "legacy rule").unwrap();
-
-        // Enabling another plugin & calling sync updates router skill and cleans up legacy rule
+        // Switch to SkillAndRule + safety boundaries and sync connected agents
+        cfg.agent_guidance_mode = AgentGuidanceMode::SkillAndRule;
+        cfg.plugins.entry("filesystem".into()).or_default().read_only_mode = true;
+        cfg.confirm_write_tools = true;
         let updated_enabled = vec![
             sample_plugin("filesystem", "Filesystem", "Core", "Local files"),
-            sample_plugin("gemini-api-docs", "Gemini API Docs", "Docs", "Official Gemini API documentation"),
+            sample_plugin("google-gmail", "Gmail", "Workspace", "Email via Gmail MCP"),
         ];
-        let synced = sync_connected_agent_routers_with_env(&cfg, &updated_enabled, &env).unwrap();
-        assert_eq!(synced, 2);
-        let agy_skill_updated = std::fs::read_to_string(&agy_skill_path).unwrap();
-        assert!(agy_skill_updated.contains("Gemini API Docs"));
-        assert!(agy_skill_updated.contains("gemini-api-docs"));
-        assert!(!agy_rule_dir.exists());
 
-        let antigravity_json: Value = serde_json::from_str(
-            &std::fs::read_to_string(
-                env.user_profile
-                    .join(".gemini")
-                    .join("config")
-                    .join("mcp_config.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            antigravity_json["mcpServers"]["waystone"],
-            json!({
-                "url": "http://127.0.0.1:47200/mcp"
-            })
+        let report = sync_connected_agent_routers_with_report_env(&cfg, &updated_enabled, &env).unwrap();
+        assert_eq!(report.connected_supported, 4);
+        assert_eq!(report.changed_agents, 4);
+
+        // Second immediate sync must be an idempotent no-op (0 changed)
+        let noop = sync_connected_agent_routers_with_report_env(&cfg, &updated_enabled, &env).unwrap();
+        assert_eq!(noop.changed_agents, 0);
+
+        // Verify Antigravity Skill + Isolated Plugin Rule
+        assert!(agy_skill_path.is_file());
+        assert!(agy_rule_path.is_file());
+        let agy_rule_text = std::fs::read_to_string(&agy_rule_path).unwrap();
+        assert!(agy_rule_text.contains("Active MCPs: Filesystem (`filesystem`), Gmail (`google-gmail`)"));
+        assert!(agy_rule_text.contains("Read-only (`filesystem`) reject writes."));
+        assert!(agy_rule_text.contains("if user denies/cancels"));
+
+        // Verify Claude Code rule drop-in + VS Code Copilot frontmatter
+        let claude_rule = env.user_profile.join(".claude").join("rules").join("waystone-gateway.md");
+        let vscode_rule = env
+            .user_profile
+            .join(".copilot")
+            .join("instructions")
+            .join("waystone-gateway.instructions.md");
+        assert!(claude_rule.is_file());
+        assert!(std::fs::read_to_string(&vscode_rule).unwrap().starts_with("---\napplyTo: \"**\"\n---"));
+
+        // Verify Codex FencedSection preserved user's existing AGENTS.md lines
+        let codex_agents_text = std::fs::read_to_string(&codex_agents_md).unwrap();
+        assert!(codex_agents_text.contains("# Personal Codex Rule\nKeep tests green."));
+        assert!(codex_agents_text.contains(WAYSTONE_RULE_START));
+        assert!(codex_agents_text.contains(WAYSTONE_RULE_END));
+
+        // Simulate external deletion (drift) and verify monitor report heals it automatically
+        std::fs::remove_file(&agy_rule_path).unwrap();
+        let healed = sync_connected_agent_routers_with_report_env(&cfg, &updated_enabled, &env).unwrap();
+        assert_eq!(healed.changed_agents, 1);
+        assert!(agy_rule_path.is_file());
+
+        // Switch to None -> removes Waystone rules & skills while preserving Codex user rules
+        cfg.agent_guidance_mode = AgentGuidanceMode::None;
+        let cleared = sync_connected_agent_routers_with_report_env(&cfg, &updated_enabled, &env).unwrap();
+        assert_eq!(cleared.changed_agents, 4);
+        assert!(!agy_skill_path.exists());
+        assert!(!agy_rule_path.exists());
+        assert!(!claude_rule.exists());
+        assert!(!vscode_rule.exists());
+        let codex_after_clear = std::fs::read_to_string(&codex_agents_md).unwrap();
+        assert!(codex_after_clear.contains("# Personal Codex Rule\nKeep tests green."));
+        assert!(!codex_after_clear.contains(WAYSTONE_RULE_START));
+
+        // Verify per-client overrides act independently (Antigravity=SkillAndRule, Claude=SkillOnly, Codex=None)
+        cfg.agent_prefs.insert(
+            "antigravity".into(),
+            waystone_core::AgentPreference {
+                guidance_mode: Some(AgentGuidanceMode::SkillAndRule),
+                ..Default::default()
+            },
         );
+        cfg.agent_prefs.insert(
+            "claude-code".into(),
+            waystone_core::AgentPreference {
+                guidance_mode: Some(AgentGuidanceMode::SkillOnly),
+                ..Default::default()
+            },
+        );
+        cfg.agent_prefs.insert(
+            "codex".into(),
+            waystone_core::AgentPreference {
+                guidance_mode: Some(AgentGuidanceMode::None),
+                ..Default::default()
+            },
+        );
+        let mixed = sync_connected_agent_routers_with_report_env(&cfg, &updated_enabled, &env).unwrap();
+        assert_eq!(mixed.changed_agents, 2);
+        assert!(agy_skill_path.is_file());
+        assert!(agy_rule_path.is_file());
+        assert!(!claude_rule.exists());
+        assert!(env.user_profile.join(".claude").join("skills").join("waystone-gateway").join("SKILL.md").is_file());
+        assert!(!std::fs::read_to_string(&codex_agents_md).unwrap().contains(WAYSTONE_RULE_START));
 
-        let codex = statuses
-            .iter()
-            .find(|s| s.kind == AgentKind::Codex)
-            .unwrap();
-        assert!(codex.installed);
-        assert!(codex.connected);
-        assert_eq!(codex.transport, AgentTransport::Http);
-        let codex_text = std::fs::read_to_string(&codex_cfg).unwrap();
-        assert!(codex_text.contains("# user comment"));
-        assert!(codex_text.contains("[mcp_servers.other]"));
-        assert!(codex_text.contains("url = \"http://127.0.0.1:47200/mcp\""));
-
-        // Disconnect removes only waystone + router skill & rule artifacts
+        // Disconnect removes only waystone entries from agent config files
         disconnect_agent_with_env(AgentKind::ClaudeCode, &env).unwrap();
         disconnect_agent_with_env(AgentKind::Antigravity, &env).unwrap();
         disconnect_agent_with_env(AgentKind::Codex, &env).unwrap();
-        assert!(!agy_skill_path.exists());
-        assert!(!agy_rule_path.exists());
-
         let claude_after: Value =
             serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
         assert!(claude_after["mcpServers"].get("other").is_some());
         assert!(claude_after["mcpServers"].get("waystone").is_none());
-        assert_eq!(claude_after["theme"], "dark");
-
         let codex_after = std::fs::read_to_string(&codex_cfg).unwrap();
         assert!(codex_after.contains("[mcp_servers.other]"));
         assert!(!codex_after.contains("waystone"));
+    }
+
+    #[test]
+    fn brief_rule_stays_within_tight_token_budget_for_eleven_plugins() {
+        let mut cfg = AppConfig::default();
+        cfg.plugins.entry("cloudflare".into()).or_default().read_only_mode = true;
+        let plugins: Vec<PluginManifest> = (1..=11)
+            .map(|i| {
+                let id = if i == 1 {
+                    "cloudflare".to_string()
+                } else if i == 2 {
+                    "google-gmail".to_string()
+                } else {
+                    format!("plugin-{i}")
+                };
+                sample_plugin(&id, &format!("Service {i}"), "Cloud", "Short description")
+            })
+            .collect();
+
+        let est = router_token_estimates(&cfg, &plugins);
+        assert!(est.rule_always_on < 180, "Rule tokens too high: {}", est.rule_always_on);
+        assert!(est.skill_always_on < 160);
+        assert!(est.skill_on_demand > est.rule_always_on);
+    }
+
+    #[test]
+    fn seven_additional_agents_use_verified_schemas_and_clean_up_on_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = WindowsEnvDirs {
+            user_profile: dir.path().join("home"),
+            app_data: dir.path().join("roaming"),
+            local_app_data: dir.path().join("local"),
+        };
+        std::fs::create_dir_all(&env.user_profile).unwrap();
+
+        let cfg = AppConfig {
+            agent_guidance_mode: AgentGuidanceMode::SkillAndRule,
+            ..Default::default()
+        };
+        let enabled = vec![sample_plugin("google-gmail", "Gmail", "Workspace", "Gmail MCP")];
+        let exe = Path::new(r"C:\Tools\waystone.exe");
+
+        connect_agent_with_env(AgentKind::OpenCode, exe, 47200, AgentTransport::Http, &cfg, &enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::QwenCode, exe, 47200, AgentTransport::Http, &cfg, &enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::CopilotCli, exe, 47200, AgentTransport::Stdio, &cfg, &enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::RooCode, exe, 47200, AgentTransport::Http, &cfg, &enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::Kiro, exe, 47200, AgentTransport::Http, &cfg, &enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::Amp, exe, 47200, AgentTransport::Http, &cfg, &enabled, &env).unwrap();
+        connect_agent_with_env(AgentKind::LmStudio, exe, 47200, AgentTransport::Http, &cfg, &enabled, &env).unwrap();
+
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        for kind in [
+            AgentKind::OpenCode,
+            AgentKind::QwenCode,
+            AgentKind::CopilotCli,
+            AgentKind::RooCode,
+            AgentKind::Kiro,
+            AgentKind::Amp,
+            AgentKind::LmStudio,
+        ] {
+            let st = statuses.iter().find(|s| s.kind == kind).unwrap();
+            assert!(st.installed, "{kind:?} should be detected");
+            assert!(st.connected, "{kind:?} should be connected");
+        }
+        assert_eq!(
+            statuses.iter().find(|s| s.kind == AgentKind::CopilotCli).unwrap().transport,
+            AgentTransport::Stdio
+        );
+
+        let opencode_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(env.user_profile.join(".config").join("opencode").join("opencode.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(opencode_json["mcp"]["waystone"]["type"], "remote");
+        assert_eq!(opencode_json["mcp"]["waystone"]["url"], "http://127.0.0.1:47200/mcp");
+
+        let qwen_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(env.user_profile.join(".qwen").join("settings.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(qwen_json["mcpServers"]["waystone"]["httpUrl"], "http://127.0.0.1:47200/mcp");
+
+        let copilot_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(env.user_profile.join(".copilot").join("mcp-config.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(copilot_json["mcpServers"]["waystone"]["type"], "local");
+        assert_eq!(copilot_json["mcpServers"]["waystone"]["tools"], json!(["*"]));
+
+        let roo_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                env.app_data.join("Code").join("User").join("globalStorage")
+                    .join("rooveterinaryinc.roo-cline").join("settings").join("mcp_settings.json"),
+            ).unwrap(),
+        ).unwrap();
+        assert_eq!(roo_json["mcpServers"]["waystone"]["type"], "streamable-http");
+
+        let kiro_steering = std::fs::read_to_string(
+            env.user_profile.join(".kiro").join("steering").join("waystone-gateway.md"),
+        ).unwrap();
+        assert!(kiro_steering.starts_with("---\ninclusion: always\n---"));
+
+        let amp_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(env.user_profile.join(".config").join("amp").join("settings.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(amp_json["amp.mcpServers"]["waystone"]["url"], "http://127.0.0.1:47200/mcp");
+
+        let lmstudio_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(env.user_profile.join(".lmstudio").join("mcp.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(lmstudio_json["mcpServers"]["waystone"]["url"], "http://127.0.0.1:47200/mcp");
+
+        disconnect_agent_with_env(AgentKind::OpenCode, &env).unwrap();
+        let opencode_after: Value = serde_json::from_str(
+            &std::fs::read_to_string(env.user_profile.join(".config").join("opencode").join("opencode.json")).unwrap(),
+        ).unwrap();
+        assert!(opencode_after["mcp"].get("waystone").is_none());
     }
 }

@@ -580,8 +580,8 @@ pub fn default_plugins() -> Vec<PluginManifest> {
         google_workspace_plugin(
             "google-gmail",
             "Gmail",
-            "Official Google Gmail remote MCP server for searching, reading, labeling, and drafting emails.",
-            "https://gmailmcp.googleapis.com/mcp/v1self",
+            "Official Google Gmail remote MCP server for searching, reading, labeling, drafting, replying, forwarding, and sending emails.",
+            "https://gmailmcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/gmail.readonly",
                 "https://www.googleapis.com/auth/gmail.compose",
@@ -594,7 +594,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             "google-drive",
             "Google Drive",
             "Official Google Drive remote MCP server for searching files, reading metadata, and organizing folders.",
-            "https://drivemcp.googleapis.com/mcp/v1self",
+            "https://drivemcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/drive.readonly",
                 "https://www.googleapis.com/auth/drive.file",
@@ -606,7 +606,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             "google-docs",
             "Google Docs",
             "Official Google Docs remote MCP server for reading, creating, and editing documents.",
-            "https://docsmcp.googleapis.com/mcp/v1self",
+            "https://docsmcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/drive.readonly",
                 "https://www.googleapis.com/auth/drive.file",
@@ -620,7 +620,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             "google-sheets",
             "Google Sheets",
             "Official Google Sheets remote MCP server for reading ranges, updating cells, and appending spreadsheet rows.",
-            "https://sheetsmcp.googleapis.com/mcp/v1self",
+            "https://sheetsmcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/drive.readonly",
                 "https://www.googleapis.com/auth/drive.file",
@@ -634,7 +634,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             "google-slides",
             "Google Slides",
             "Official Google Slides remote MCP server for inspecting presentations, speaker notes, and slide edits.",
-            "https://slidesmcp.googleapis.com/mcp/v1self",
+            "https://slidesmcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/drive.readonly",
                 "https://www.googleapis.com/auth/drive.file",
@@ -648,7 +648,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             "google-calendar",
             "Google Calendar",
             "Official Google Calendar remote MCP server for availability checks, events, and scheduling meetings.",
-            "https://calendarmcp.googleapis.com/mcp/v1self",
+            "https://calendarmcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
                 "https://www.googleapis.com/auth/calendar.events.freebusy",
@@ -662,7 +662,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             "google-chat",
             "Google Chat",
             "Official Google Chat remote MCP server for spaces, thread search, memberships, and sending messages.",
-            "https://chatmcp.googleapis.com/mcp/v1self",
+            "https://chatmcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/chat.spaces.readonly",
                 "https://www.googleapis.com/auth/chat.memberships.readonly",
@@ -678,7 +678,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             "google-tasks",
             "Google Tasks",
             "Official Google Tasks remote MCP server for managing task lists, due dates, and action items.",
-            "https://tasksmcp.googleapis.com/mcp/v1self",
+            "https://tasksmcp.googleapis.com/mcp/v1",
             &[
                 "https://www.googleapis.com/auth/tasks.readonly",
                 "https://www.googleapis.com/auth/tasks",
@@ -941,6 +941,15 @@ mod tests {
                 "Plugin `{}` is missing an https:// source_url",
                 m.id
             );
+
+            // Google Workspace servers must target full `/mcp/v1` endpoints rather than `/mcp/v1self`.
+            if let PluginRuntime::RemoteHttp { ref url, .. } = m.runtime {
+                assert!(
+                    !url.ends_with("/mcp/v1self"),
+                    "Plugin `{}` still targets restricted `/mcp/v1self`: {url}",
+                    m.id
+                );
+            }
 
             // Any plugin requiring/accepting tokens, secrets, or OAuth must provide clear docs
             let needs_auth_docs = match &m.runtime {

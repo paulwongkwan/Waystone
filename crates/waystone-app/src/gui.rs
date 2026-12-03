@@ -5,11 +5,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 use waystone_agents::{
-    connect_agent, detect_all_agents, disconnect_agent, sync_connected_agent_routers,
+    connect_agent, detect_all_agents, disconnect_agent, router_token_estimates,
+    sync_connected_agent_routers,
 };
 use waystone_core::{
-    custom_data_dir_override, is_zh_hk, set_custom_data_dir, waystone_data_dir, AgentKind,
-    AgentTransport, AuthMode, PluginManifest, PluginRuntime, SkillDetail,
+    custom_data_dir_override, is_zh_hk, set_custom_data_dir, waystone_data_dir, AgentGuidanceMode,
+    AgentKind, AgentTransport, AuthMode, PluginManifest, PluginRuntime, SkillDetail,
 };
 use waystone_mcp::{
     detect_chrome_path, is_write_or_destructive_tool, launch_in_chrome,
@@ -17,11 +18,10 @@ use waystone_mcp::{
     PluginAuthRequirement,
 };
 use waystone_skills::{
-    add_or_sync_skill_link_with_progress, import_json_catalog, project_skill_to_target,
-    remove_watched_directory, sync_skill_directories, unproject_all_for_skill,
-    unproject_skill_from_target, update_all_linked_skills_with_progress,
-    update_single_skill_with_token, ProjectionTarget, SkillFilter, SkillListQuery,
-    SkillWatcherHandle, SortBy,
+    add_or_sync_skill_link_with_progress, import_json_catalog, project_skill_to_all_targets,
+    remove_watched_directory, sync_all_active_skill_projections, sync_skill_directories,
+    unproject_all_for_skill, update_all_linked_skills_with_progress,
+    update_single_skill_with_token, SkillFilter, SkillListQuery, SkillWatcherHandle, SortBy,
 };
 
 use crate::platform::{
@@ -77,7 +77,7 @@ pub fn run_gui(
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = w_copy.upgrade() {
                         sync_approval_modal(&w, &q_ui);
-                        let _ = w.show();
+                        restore_and_focus_window(&w_copy);
                     }
                 });
             }
@@ -194,6 +194,11 @@ pub fn run_gui(
             w.set_setting_minimize_to_tray(cfg.minimize_to_tray);
             w.set_setting_launch_on_startup(cfg.launch_on_startup);
             w.set_setting_confirm_write_tools(cfg.confirm_write_tools);
+            let enabled_manifests = gw.enabled_manifests();
+            let est = router_token_estimates(&cfg, &enabled_manifests);
+            w.set_guidance_skill_stub_tokens(est.skill_always_on as i32);
+            w.set_guidance_skill_full_tokens(est.skill_on_demand as i32);
+            w.set_guidance_rule_tokens(est.rule_always_on as i32);
             w.set_setting_auto_check_updates(cfg.auto_check_updates);
             w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
             w.set_active_data_dir(waystone_data_dir().to_string_lossy().into_owned().into());
@@ -241,6 +246,9 @@ pub fn run_gui(
                     stdio_command: a.stdio_command.into(),
                     router_skill_installed: a.router_skill_installed,
                     router_skill_supported: a.router_skill_supported,
+                    router_rule_installed: a.router_rule_installed,
+                    router_rule_supported: a.router_rule_supported,
+                    guidance_mode: a.guidance_mode.as_str().into(),
                     detection_reason: a.detection_reason.into(),
                 })
                 .collect();
@@ -424,13 +432,13 @@ pub fn run_gui(
                 if w.get_selected_skill_qname().is_empty() {
                     if let Some(qname) = first_qname {
                         if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
-                            apply_selected_skill_detail(&w, gw.db(), &detail, zh_hk);
+                            apply_selected_skill_detail(&w, &detail, zh_hk);
                         }
                     }
                 } else {
                     let selected_qname = w.get_selected_skill_qname().to_string();
                     if let Ok(Some(detail)) = gw.skills().get_skill(&selected_qname, true, false) {
-                        apply_selected_skill_detail(&w, gw.db(), &detail, zh_hk);
+                        apply_selected_skill_detail(&w, &detail, zh_hk);
                     }
                 }
             }
@@ -894,14 +902,7 @@ pub fn run_gui(
             });
             let res = if connect {
                 let enabled = gw.enabled_manifests();
-                connect_agent(
-                    kind,
-                    &exe,
-                    cfg.port,
-                    pref.transport,
-                    pref.install_router_skill,
-                    &enabled,
-                )
+                connect_agent(kind, &exe, cfg.port, pref.transport, &cfg, &enabled)
             } else {
                 disconnect_agent(kind)
             };
@@ -950,19 +951,11 @@ pub fn run_gui(
                 let cfg = gw.config_snapshot();
                 let agents = detect_all_agents(&cfg);
                 if agents.iter().any(|a| a.kind == kind && a.connected) {
-                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
                     let exe = std::env::current_exe().unwrap_or_else(|_| {
-                PathBuf::from(if cfg!(windows) { "waystone.exe" } else { "waystone" })
-            });
+                        PathBuf::from(if cfg!(windows) { "waystone.exe" } else { "waystone" })
+                    });
                     let enabled = gw.enabled_manifests();
-                    if let Err(e) = connect_agent(
-                        kind,
-                        &exe,
-                        cfg.port,
-                        transport,
-                        pref.install_router_skill,
-                        &enabled,
-                    ) {
+                    if let Err(e) = connect_agent(kind, &exe, cfg.port, transport, &cfg, &enabled) {
                         if let Some(w) = ui_weak.upgrade() {
                             w.set_banner_is_error(true);
                             w.set_status_banner(format!("Transport switch failed: {e}").into());
@@ -986,26 +979,52 @@ pub fn run_gui(
     {
         let gw = Arc::clone(&gateway);
         let ra = refresh_agents.clone();
-        ui.on_toggle_agent_router_skill(move |agent_id, install| {
+        let rd = refresh_dashboard.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_set_agent_guidance_mode(move |agent_id, mode_str| {
+            let mode = AgentGuidanceMode::from_str_lossy(mode_str.as_str());
             let _ = gw.update_config(|cfg| {
-                cfg.agent_prefs
-                    .entry(agent_id.to_string())
-                    .or_default()
-                    .install_router_skill = install;
+                let entry = cfg.agent_prefs.entry(agent_id.to_string()).or_default();
+                entry.guidance_mode = Some(mode);
+                entry.install_router_skill = mode.wants_skill();
             });
-            if let Some(kind) = parse_agent_kind(&agent_id) {
-                let cfg = gw.config_snapshot();
-                let agents = detect_all_agents(&cfg);
-                if agents.iter().any(|a| a.kind == kind && a.connected) {
-                    let pref = cfg.agent_prefs.get(agent_id.as_str()).cloned().unwrap_or_default();
-                    let exe = std::env::current_exe().unwrap_or_else(|_| {
-                PathBuf::from(if cfg!(windows) { "waystone.exe" } else { "waystone" })
-            });
-                    let enabled = gw.enabled_manifests();
-                    let _ = connect_agent(kind, &exe, cfg.port, pref.transport, install, &enabled);
+            let cfg = gw.config_snapshot();
+            let zh_hk = is_zh_hk(&cfg.language);
+            let agent_name = parse_agent_kind(agent_id.as_str())
+                .map(|k| k.display_name().to_string())
+                .unwrap_or_else(|| agent_id.to_string());
+            let sync_res = if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                sync_connected_agent_routers(&cfg, &gw.enabled_manifests())
+            } else {
+                Ok(0)
+            };
+            if let Some(w) = ui_weak.upgrade() {
+                match sync_res {
+                    Ok(_) => {
+                        w.set_banner_is_error(false);
+                        let label = match (mode, zh_hk) {
+                            (AgentGuidanceMode::None, true) => "無 (None)",
+                            (AgentGuidanceMode::None, false) => "None",
+                            (AgentGuidanceMode::SkillOnly, true) => "技能 (Skill)",
+                            (AgentGuidanceMode::SkillOnly, false) => "Skill",
+                            (AgentGuidanceMode::SkillAndRule, true) => "技能 + 規則 (Skill + Rule)",
+                            (AgentGuidanceMode::SkillAndRule, false) => "Skill + Rule",
+                        };
+                        let msg = if zh_hk {
+                            format!("已將 {agent_name} 的導引模式設為「{label}」")
+                        } else {
+                            format!("Set {agent_name} guidance mode to `{label}`")
+                        };
+                        w.set_status_banner(msg.into());
+                    }
+                    Err(e) => {
+                        w.set_banner_is_error(true);
+                        w.set_status_banner(format!("Guidance sync failed for {agent_name}: {e}").into());
+                    }
                 }
             }
             ra();
+            rd();
         });
     }
 
@@ -1436,6 +1455,7 @@ pub fn run_gui(
         let gw = Arc::clone(&gateway);
         let rt = rt_handle.clone();
         let rp = refresh_plugins.clone();
+        let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
         ui.on_toggle_plugin_read_only(move |pid, ro| {
             let pid_str = pid.to_string();
@@ -1445,6 +1465,12 @@ pub fn run_gui(
                     w.set_banner_is_error(true);
                     w.set_status_banner(format!("Safe Mode toggle failed: {e}").into());
                 } else {
+                    if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                        let _ = sync_connected_agent_routers(
+                            &gw.config_snapshot(),
+                            &gw.enabled_manifests(),
+                        );
+                    }
                     w.set_banner_is_error(false);
                     w.set_status_banner(
                         if ro {
@@ -1462,6 +1488,7 @@ pub fn run_gui(
                 }
             }
             rp();
+            rd();
         });
     }
 
@@ -1492,10 +1519,17 @@ pub fn run_gui(
     {
         let gw = Arc::clone(&gateway);
         let rt = rt_handle.clone();
+        let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
         ui.on_toggle_tool_approval(move |pid, tname, req| {
             let pid_str = pid.to_string();
             let res = gw.set_tool_require_approval(&pid_str, tname.as_str(), req);
+            if res.is_ok() && std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                let _ = sync_connected_agent_routers(
+                    &gw.config_snapshot(),
+                    &gw.enabled_manifests(),
+                );
+            }
             if let Some(w) = ui_weak.upgrade() {
                 if let Err(e) = res {
                     w.set_banner_is_error(true);
@@ -1506,6 +1540,7 @@ pub fn run_gui(
                     populate_inspector_drawer(&w, &gw, &rt, &pid_str);
                 }
             }
+            rd();
         });
     }
 
@@ -1795,10 +1830,18 @@ pub fn run_gui(
     // =========================================================================
     {
         let gw = Arc::clone(&gateway);
+        let rd = refresh_dashboard.clone();
         ui.on_set_confirm_write_tools(move |confirm| {
             let _ = gw.update_config(|c| {
                 c.confirm_write_tools = confirm;
             });
+            if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                let _ = sync_connected_agent_routers(
+                    &gw.config_snapshot(),
+                    &gw.enabled_manifests(),
+                );
+            }
+            rd();
         });
     }
 
@@ -1888,24 +1931,15 @@ pub fn run_gui(
     {
         let q_arc = Arc::clone(&approval_queue);
         let ui_weak = ui.as_weak();
-        ui.on_approve_tool_call(move || {
+        ui.on_respond_tool_approval(move |choice| {
             let item = q_arc.lock().unwrap().pop_front();
             if let Some(req) = item {
-                let _ = req.responder.send(true);
-            }
-            if let Some(w) = ui_weak.upgrade() {
-                sync_approval_modal(&w, &q_arc);
-            }
-        });
-    }
-
-    {
-        let q_arc = Arc::clone(&approval_queue);
-        let ui_weak = ui.as_weak();
-        ui.on_deny_tool_call(move || {
-            let item = q_arc.lock().unwrap().pop_front();
-            if let Some(req) = item {
-                let _ = req.responder.send(false);
+                let decision = if choice.is_empty() {
+                    None
+                } else {
+                    Some(choice.to_string())
+                };
+                let _ = req.responder.send(decision);
             }
             if let Some(w) = ui_weak.upgrade() {
                 sync_approval_modal(&w, &q_arc);
@@ -2478,7 +2512,7 @@ pub fn run_gui(
             let Some(w) = ui_weak.upgrade() else { return };
             let zh_hk = is_zh_hk(&gw.config_snapshot().language);
             if let Ok(Some(detail)) = gw.skills().get_skill(&qname, true, false) {
-                apply_selected_skill_detail(&w, gw.db(), &detail, zh_hk);
+                apply_selected_skill_detail(&w, &detail, zh_hk);
             }
         });
     }
@@ -2493,25 +2527,31 @@ pub fn run_gui(
             let zh_hk = is_zh_hk(&gw.config_snapshot().language);
             match gw.db().set_skill_available(&q, active) {
                 Ok(_) => {
-                    if !active {
+                    let mut projected_count = 0usize;
+                    if active {
+                        if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                            projected_count = project_skill_to_all_targets(gw.db(), gw.skills(), &q)
+                                .unwrap_or(0);
+                        }
+                    } else {
                         let _ = unproject_all_for_skill(gw.db(), &q);
                     }
                     let _ = gw.db().bump_catalog_revision(None);
                     if let Some(w) = ui_weak.upgrade() {
                         if let Ok(Some(detail)) = gw.skills().get_skill(&q, true, false) {
-                            apply_selected_skill_detail(&w, gw.db(), &detail, zh_hk);
+                            apply_selected_skill_detail(&w, &detail, zh_hk);
                         }
                         w.set_banner_is_error(false);
                         let msg = if zh_hk {
                             if active {
-                                format!("已啟用技能 `{q}`（Prompts / Resources 可用）")
+                                format!("已啟用技能 `{q}`並自動投影至所有 AI 代理（{projected_count} 個位置）")
                             } else {
-                                format!("已停用技能 `{q}`，並已移除 AI 用戶端投影")
+                                format!("已停用技能 `{q}`，並已從所有 AI 代理移除")
                             }
                         } else if active {
-                            format!("Enabled skill `{q}` for AI prompts and resources")
+                            format!("Enabled skill `{q}` and projected to all AI agents ({projected_count} target(s))")
                         } else {
-                            format!("Disabled skill `{q}` and cleared client projections")
+                            format!("Disabled skill `{q}` and removed from all AI agents")
                         };
                         w.set_status_banner(msg.into());
                     }
@@ -2522,59 +2562,6 @@ pub fn run_gui(
                     if let Some(w) = ui_weak.upgrade() {
                         w.set_banner_is_error(true);
                         w.set_status_banner(format!("Failed toggling `{q}`: {e}").into());
-                    }
-                }
-            }
-        });
-    }
-
-    {
-        let gw = Arc::clone(&gateway);
-        let ui_weak = ui.as_weak();
-        ui.on_toggle_skill_projection(move |qname, target_str| {
-            let q = qname.to_string();
-            let zh_hk = is_zh_hk(&gw.config_snapshot().language);
-            let Some(target) = ProjectionTarget::parse(target_str.as_str()) else {
-                return;
-            };
-            let existing = gw
-                .db()
-                .list_skill_projections(&q)
-                .unwrap_or_default()
-                .into_iter()
-                .any(|p| p.target == target.as_str());
-            let res: anyhow::Result<String> = if existing {
-                unproject_skill_from_target(gw.db(), &q, target).map(|_| {
-                    if zh_hk {
-                        format!("已從 {} 移除 `{q}`", target.display_name())
-                    } else {
-                        format!("Removed `{q}` from {}", target.display_name())
-                    }
-                })
-            } else {
-                let _ = gw.db().set_skill_available(&q, true);
-                project_skill_to_target(gw.db(), gw.skills(), &q, target).map(|rec| {
-                    if zh_hk {
-                        format!("已投影 `{q}` 至 {} ({})", target.display_name(), rec.projected_path)
-                    } else {
-                        format!("Projected `{q}` to {} ({})", target.display_name(), rec.projected_path)
-                    }
-                })
-            };
-            if let Some(w) = ui_weak.upgrade() {
-                if let Ok(Some(detail)) = gw.skills().get_skill(&q, true, false) {
-                    apply_selected_skill_detail(&w, gw.db(), &detail, zh_hk);
-                }
-                match res {
-                    Ok(msg) => {
-                        w.set_banner_is_error(false);
-                        w.set_status_banner(msg.into());
-                    }
-                    Err(e) => {
-                        w.set_banner_is_error(true);
-                        w.set_status_banner(
-                            format!("Skill projection failed for `{q}`: {e}").into(),
-                        );
                     }
                 }
             }
@@ -2628,6 +2615,9 @@ pub fn run_gui(
                         w.set_skill_sync_busy(false);
                         match res {
                             Ok(report) => {
+                                if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                                    let _ = sync_all_active_skill_projections(gw_bg.db(), gw_bg.skills());
+                                }
                                 let _ = gw_bg.update_config(|c| {
                                     if !c
                                         .linked_skill_urls
@@ -2693,6 +2683,9 @@ pub fn run_gui(
                         w.set_skill_sync_status("".into());
                         match res {
                             Ok(u) => {
+                                if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                                    let _ = sync_all_active_skill_projections(gw_bg.db(), gw_bg.skills());
+                                }
                                 w.set_banner_is_error(false);
                                 w.set_status_banner(
                                     format!("{}: {}", u.qualified_name, u.message).into(),
@@ -2701,7 +2694,7 @@ pub fn run_gui(
                                     gw_bg.skills().get_skill(&qname_str, true, false)
                                 {
                                     let zh_hk = is_zh_hk(&gw_bg.config_snapshot().language);
-                                    apply_selected_skill_detail(&w, gw_bg.db(), &detail, zh_hk);
+                                    apply_selected_skill_detail(&w, &detail, zh_hk);
                                 }
                             }
                             Err(e) => {
@@ -2777,6 +2770,9 @@ pub fn run_gui(
                         w.set_skill_sync_status("".into());
                         match res {
                             Ok(rep) => {
+                                if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                                    let _ = sync_all_active_skill_projections(gw_bg.db(), gw_bg.skills());
+                                }
                                 w.set_banner_is_error(rep.failed > 0 && rep.updated == 0);
                                 w.set_status_banner(
                                     format!(
@@ -3150,6 +3146,13 @@ fn parse_agent_kind(id: &str) -> Option<AgentKind> {
         "codex" => Some(AgentKind::Codex),
         "cline" => Some(AgentKind::Cline),
         "zed" => Some(AgentKind::Zed),
+        "opencode" => Some(AgentKind::OpenCode),
+        "qwen-code" => Some(AgentKind::QwenCode),
+        "copilot-cli" => Some(AgentKind::CopilotCli),
+        "roo-code" => Some(AgentKind::RooCode),
+        "kiro" => Some(AgentKind::Kiro),
+        "amp" => Some(AgentKind::Amp),
+        "lm-studio" => Some(AgentKind::LmStudio),
         _ => None,
     }
 }
@@ -3412,9 +3415,20 @@ fn sync_approval_modal(
 ) {
     let guard = queue.lock().unwrap();
     if let Some(front) = guard.front() {
+        let rows: Vec<ApprovalOptionRow> = front
+            .options
+            .iter()
+            .map(|o| ApprovalOptionRow {
+                value: o.value.clone().into(),
+                label: o.label.clone().into(),
+                is_deny: o.is_deny,
+            })
+            .collect();
         w.set_approval_plugin_name(front.plugin_name.clone().into());
         w.set_approval_tool_name(front.tool_name.clone().into());
+        w.set_approval_prompt_title(front.prompt_title.clone().into());
         w.set_approval_args_preview(front.arguments_preview.clone().into());
+        w.set_approval_options(ModelRc::new(VecModel::from(rows)));
         w.set_show_approval_modal(true);
     } else {
         w.set_show_approval_modal(false);
@@ -3473,7 +3487,6 @@ fn trigger_update_check(
 
 fn apply_selected_skill_detail(
     w: &WaystoneWindow,
-    db: &waystone_core::Database,
     detail: &SkillDetail,
     zh_hk: bool,
 ) {
@@ -3490,10 +3503,6 @@ fn apply_selected_skill_detail(
         .as_deref()
         .unwrap_or(if zh_hk { "未分類" } else { "Uncategorized" });
     let synced_label = format_synced_short(detail.last_synced_at.as_deref(), zh_hk);
-    let projections = db
-        .list_skill_projections(&detail.qualified_name)
-        .unwrap_or_default();
-    let has_target = |t: &str| projections.iter().any(|p| p.target == t);
 
     w.set_selected_skill_qname(detail.qualified_name.clone().into());
     w.set_selected_skill_name(detail.name.clone().into());
@@ -3502,9 +3511,6 @@ fn apply_selected_skill_detail(
     w.set_selected_skill_tags(detail.tags.join(", ").into());
     w.set_selected_skill_usage(detail.usage_count as i32);
     w.set_selected_skill_available(detail.available);
-    w.set_selected_skill_proj_claude(has_target("claude-code"));
-    w.set_selected_skill_proj_antigravity(has_target("antigravity"));
-    w.set_selected_skill_proj_agents(has_target("agents"));
     w.set_selected_skill_synced(synced_label.into());
     w.set_selected_skill_url(detail.source_url.clone().unwrap_or_default().into());
     w.set_selected_skill_meta(
@@ -3527,9 +3533,6 @@ fn clear_selected_skill_detail(w: &WaystoneWindow) {
     w.set_selected_skill_tags("".into());
     w.set_selected_skill_usage(0);
     w.set_selected_skill_available(true);
-    w.set_selected_skill_proj_claude(false);
-    w.set_selected_skill_proj_antigravity(false);
-    w.set_selected_skill_proj_agents(false);
     w.set_selected_skill_synced("".into());
     w.set_selected_skill_url("".into());
     w.set_selected_skill_meta("".into());

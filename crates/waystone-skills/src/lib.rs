@@ -18,8 +18,8 @@ pub use links::{
 };
 pub use parser::{parse_skill_dir, parse_skill_markdown};
 pub use project::{
-    project_skill_to_target, unproject_all_for_skill, unproject_skill_from_target,
-    ProjectionTarget,
+    project_skill_to_all_targets, project_skill_to_target, sync_all_active_skill_projections,
+    unproject_all_for_skill, unproject_skill_from_target, ProjectionTarget,
 };
 pub use watcher::{
     import_json_catalog, remove_watched_directory, start_skill_watcher, sync_skill_directories,
