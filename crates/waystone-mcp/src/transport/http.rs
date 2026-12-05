@@ -61,6 +61,34 @@ fn google_workspace_meta() -> Value {
     })
 }
 
+fn encode_header_value(v: &str) -> String {
+    if v.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        v.to_string()
+    } else {
+        use base64::Engine;
+        format!(
+            "=?base64?{}?=",
+            base64::engine::general_purpose::STANDARD.encode(v.as_bytes())
+        )
+    }
+}
+
+/// SEP-2243 routing headers (`Mcp-Method`, `Mcp-Name`) mirrored from the JSON-RPC body.
+fn mcp_routing_headers(method: &str, params: Option<&Value>) -> Vec<(&'static str, String)> {
+    let mut out = vec![("Mcp-Method", encode_header_value(method))];
+    let name = match method {
+        "tools/call" | "prompts/get" => params.and_then(|p| p.get("name")).and_then(|v| v.as_str()),
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => {
+            params.and_then(|p| p.get("uri")).and_then(|v| v.as_str())
+        }
+        _ => None,
+    };
+    if let Some(n) = name {
+        out.push(("Mcp-Name", encode_header_value(n)));
+    }
+    out
+}
+
 /// Parses a stateless `2026-07-28` `input_required` result containing an `elicitation/create` form prompt.
 pub fn parse_elicitation_challenge(result: &Value) -> Option<ElicitationChallenge> {
     if result.get("resultType").and_then(|v| v.as_str()) != Some("input_required") {
@@ -447,6 +475,7 @@ impl HttpMcpClient {
             self.http
                 .post(url)
                 .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Method", "initialize")
                 .json(&req),
             auth,
         );
@@ -469,6 +498,7 @@ impl HttpMcpClient {
             self.http
                 .post(url)
                 .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Method", "notifications/initialized")
                 .json(&notif),
             auth,
         );
@@ -506,6 +536,9 @@ impl HttpMcpClient {
                 .json(&req),
             auth,
         );
+        for (name, value) in mcp_routing_headers(method, req.params.as_ref()) {
+            builder = builder.header(name, value);
+        }
         if stateless_v2026 {
             builder = builder.header("MCP-Protocol-Version", MCP_PROTOCOL_V2026);
         }
@@ -736,6 +769,59 @@ mod tests {
             .unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "search_documents");
+    }
+
+    #[test]
+    fn routing_headers_mirror_method_and_name() {
+        let h = mcp_routing_headers("tools/list", Some(&json!({})));
+        assert_eq!(h, vec![("Mcp-Method", "tools/list".to_string())]);
+        let h = mcp_routing_headers("tools/call", Some(&json!({"name": "t1"})));
+        assert_eq!(h[1], ("Mcp-Name", "t1".to_string()));
+        let h = mcp_routing_headers("resources/read", Some(&json!({"uri": "file:///a"})));
+        assert_eq!(h[1], ("Mcp-Name", "file:///a".to_string()));
+    }
+
+    #[tokio::test]
+    async fn requests_send_matching_mcp_method_and_name_headers() {
+        async fn handler(headers: HeaderMap, Json(req): Json<Value>) -> impl IntoResponse {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let hm = headers.get("mcp-method").and_then(|v| v.to_str().ok());
+            let mismatch = || {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32020,"message":"Header mismatch"}})),
+                )
+                    .into_response()
+            };
+            if hm != Some(method) {
+                return mismatch();
+            }
+            if method == "tools/call" {
+                let n = req["params"]["name"].as_str();
+                if headers.get("mcp-name").and_then(|v| v.to_str().ok()) != n {
+                    return mismatch();
+                }
+            }
+            match method {
+                "initialize" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","capabilities":{}}})).into_response(),
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"a","description":"d","inputSchema":{"type":"object"}}]}})).into_response(),
+                "tools/call" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}})).into_response(),
+                _ => StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+        let app = Router::new().route("/mcp", post(handler));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = HttpMcpClient::new();
+        let url = format!("http://{addr}/mcp");
+        assert_eq!(client.list_tools(&url, None).await.unwrap().len(), 1);
+        let r = client.call_tool(&url, None, "a", json!({})).await.unwrap();
+        assert_eq!(r.content[0].text.as_deref(), Some("ok"));
     }
 
     #[test]

@@ -4,6 +4,25 @@ use std::path::Path;
 
 use crate::gui::WaystoneWindow;
 
+/// Shows a blocking native error dialog (Windows GUI builds have no console for stderr).
+pub fn show_fatal_error(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let t = wide(title);
+        let m = wide(message);
+        unsafe {
+            MessageBoxW(None, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONERROR);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{title}: {message}");
+    }
+}
+
 pub fn open_folder(dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {

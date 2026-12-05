@@ -237,6 +237,8 @@ pub enum AgentKind {
     Kiro,
     Amp,
     LmStudio,
+    FreebuffCli,
+    FreebuffDesktop,
 }
 
 impl AgentKind {
@@ -259,6 +261,8 @@ impl AgentKind {
             Self::Kiro => "kiro",
             Self::Amp => "amp",
             Self::LmStudio => "lm-studio",
+            Self::FreebuffCli => "freebuff-cli",
+            Self::FreebuffDesktop => "freebuff-desktop",
         }
     }
 
@@ -281,6 +285,8 @@ impl AgentKind {
             Self::Kiro => "Kiro (AWS)",
             Self::Amp => "Amp (Sourcegraph)",
             Self::LmStudio => "LM Studio",
+            Self::FreebuffCli => "Freebuff CLI",
+            Self::FreebuffDesktop => "Freebuff Desktop",
         }
     }
 }

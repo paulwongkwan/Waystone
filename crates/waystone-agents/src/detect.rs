@@ -363,6 +363,18 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
             router_skill_dir: None,
             router_rule_target: None,
         },
+        AgentKind::FreebuffCli | AgentKind::FreebuffDesktop => AgentSpec {
+            config_path: env.user_profile.join(".agents").join("mcp.json"),
+            root_key: "mcpServers",
+            is_toml: false,
+            router_skill_dir: Some(
+                env.user_profile
+                    .join(".agents")
+                    .join("skills")
+                    .join("waystone-gateway"),
+            ),
+            router_rule_target: None,
+        },
     }
 }
 
@@ -385,6 +397,8 @@ pub fn all_agent_kinds() -> &'static [AgentKind] {
         AgentKind::Kiro,
         AgentKind::Amp,
         AgentKind::LmStudio,
+        AgentKind::FreebuffCli,
+        AgentKind::FreebuffDesktop,
     ]
 }
 
@@ -600,6 +614,46 @@ fn detect_one(
                 (false, "Not detected".into())
             }
         }
+        AgentKind::FreebuffCli => {
+            let cli_bin = if cfg!(windows) {
+                "freebuff.exe"
+            } else {
+                "freebuff"
+            };
+            let manicode_dir = env.user_profile.join(".config").join("manicode");
+            if (check_path && which::which("freebuff").is_ok())
+                || manicode_dir.join(cli_bin).is_file()
+                || manicode_dir.join("freebuff-metadata.json").is_file()
+                || env.app_data.join("npm").join("freebuff.cmd").is_file()
+            {
+                (true, "Found Freebuff CLI (~/.config/manicode)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::FreebuffDesktop => {
+            if env
+                .local_app_data
+                .join("Programs")
+                .join("@codebufffreebuff-desktop")
+                .join("Freebuff.exe")
+                .is_file()
+                || env
+                    .user_profile
+                    .join(".config")
+                    .join("freebuff-desktop")
+                    .is_dir()
+                || env.app_data.join("Freebuff").is_dir()
+                || Path::new("/Applications/Freebuff.app").is_dir()
+            {
+                (
+                    true,
+                    "Found Freebuff Desktop (~/.config/freebuff-desktop)".into(),
+                )
+            } else {
+                (false, "Not detected".into())
+            }
+        }
     };
 
     let detected_transport =
@@ -612,7 +666,7 @@ fn detect_one(
             .map(|p| p.transport)
             .unwrap_or(AgentTransport::Http)
     });
-    let endpoint_url = format!("http://127.0.0.1:{}/mcp", config.port);
+    let endpoint_url = format!("http://127.0.0.1:{}/mcp", config.effective_port());
     let fallback_bin = if cfg!(windows) {
         "waystone.exe"
     } else {
@@ -661,7 +715,7 @@ fn detect_one(
     }
 }
 
-fn detect_connected_transport(
+pub(crate) fn detect_connected_transport(
     path: &Path,
     root_key: &str,
     is_toml: bool,
@@ -673,7 +727,7 @@ fn detect_connected_transport(
         let ws = doc
             .get(root_key)
             .and_then(|t| t.as_table_like())
-            .and_then(|t| t.get("waystone"))?;
+            .and_then(|t| t.iter().find(|(k, _)| k.eq_ignore_ascii_case("waystone")).map(|(_, v)| v))?;
         if let Some(tbl) = ws.as_table_like() {
             if tbl.contains_key("command") {
                 return Some(AgentTransport::Stdio);
@@ -688,7 +742,7 @@ fn detect_connected_transport(
     let ws = val
         .get(root_key)
         .and_then(|v| v.as_object())
-        .and_then(|m| m.get("waystone"))?;
+        .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case("waystone")).map(|(_, v)| v))?;
     if let Some(obj) = ws.as_object() {
         if obj.contains_key("command") {
             return Some(AgentTransport::Stdio);

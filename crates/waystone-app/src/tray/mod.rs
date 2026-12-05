@@ -92,7 +92,7 @@ pub(crate) fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry>
         TrayMenuEntry::Separator,
         TrayMenuEntry::Item {
             id: ID_TRAY_TAB_CATALOG,
-            label: tr(zh, "Catalog", "伺服器目錄"),
+            label: tr(zh, "Catalog", "外掛目錄"),
             checked: false,
             disabled: false,
         },
@@ -342,7 +342,7 @@ mod tests {
         }));
         assert!(items.contains(&TrayMenuEntry::Item {
             id: ID_TRAY_TAB_CATALOG,
-            label: "伺服器目錄".to_string(),
+            label: "外掛目錄".to_string(),
             checked: false,
             disabled: false,
         }));

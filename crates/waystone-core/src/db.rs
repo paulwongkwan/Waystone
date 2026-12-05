@@ -40,6 +40,7 @@ pub struct SkillProjectionRecord {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    in_memory: bool,
 }
 
 impl Database {
@@ -50,7 +51,7 @@ impl Database {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, true)
     }
 
     pub fn open_path(path: &Path) -> Result<Self> {
@@ -59,10 +60,16 @@ impl Database {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, false)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self> {
+    /// True for throw-away in-memory databases (tests); such gateways must never write the
+    /// user's real config file.
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    fn init_conn(conn: Connection, in_memory: bool) -> Result<Self> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -160,6 +167,7 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            in_memory,
         };
         db.migrate_skills_link_columns()?;
         db.ensure_catalog_meta_defaults()?;
@@ -453,7 +461,6 @@ impl Database {
                     etag = COALESCE(excluded.etag, skills.etag),
                     skill_path = excluded.skill_path,
                     inline_content = excluded.inline_content,
-                    available = excluded.available,
                     last_synced_at = COALESCE(excluded.last_synced_at, skills.last_synced_at),
                     updated_at = excluded.updated_at",
                 params![
@@ -589,6 +596,114 @@ impl Database {
         })
     }
 
+    pub fn apply_skill_overrides(
+        &self,
+        overrides: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<usize> {
+        if overrides.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            let mut updated = 0usize;
+            for (qname, enabled) in overrides {
+                updated += tx.execute(
+                    "UPDATE skills SET available=?1, updated_at=?2 WHERE qualified_name=?3",
+                    params![if *enabled { 1 } else { 0 }, now, qname],
+                )?;
+            }
+            tx.commit()?;
+            Ok(updated)
+        })
+    }
+
+    /// Like [`apply_skill_overrides`], but a `true` override only takes effect for skills that
+    /// are not owned by a plugin, or whose plugin is currently enabled.
+    pub fn apply_skill_overrides_for_enabled_plugins(
+        &self,
+        overrides: &std::collections::BTreeMap<String, bool>,
+        enabled_plugin_ids: &[String],
+    ) -> Result<usize> {
+        if overrides.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            let mut updated = 0usize;
+            for (qname, enabled) in overrides {
+                if *enabled {
+                    let plugin_id: Option<Option<String>> = tx
+                        .query_row(
+                            "SELECT plugin_id FROM skills WHERE qualified_name=?1",
+                            params![qname],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(Some(pid)) = plugin_id {
+                        if !enabled_plugin_ids.contains(&pid) {
+                            continue;
+                        }
+                    }
+                }
+                updated += tx.execute(
+                    "UPDATE skills SET available=?1, updated_at=?2 WHERE qualified_name=?3",
+                    params![if *enabled { 1 } else { 0 }, now, qname],
+                )?;
+            }
+            tx.commit()?;
+            Ok(updated)
+        })
+    }
+
+    /// One-time migration: switches off bundled-plugin and watched-folder skills that the user never
+    /// explicitly enabled. Linked/imported skills (added by the user) are left alone.
+    pub fn disable_skills_without_true_override(
+        &self,
+        overrides: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<Vec<String>> {
+        self.with_conn_mut(|c| {
+            let tx = c.transaction()?;
+            let targets: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT qualified_name FROM skills
+                     WHERE available=1 AND (source LIKE 'plugin:%' OR source LIKE 'dir:%')",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            };
+            let mut changed = Vec::new();
+            for q in targets {
+                if overrides.get(&q) == Some(&true) {
+                    continue;
+                }
+                tx.execute("UPDATE skills SET available=0 WHERE qualified_name=?1", params![q])?;
+                changed.push(q);
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
+    pub fn list_plugin_skill_qnames(&self, plugin_id: &str) -> Result<Vec<String>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT qualified_name FROM skills WHERE plugin_id=?1 ORDER BY qualified_name ASC",
+            )?;
+            let rows = stmt.query_map(params![plugin_id], |r| r.get(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn upsert_skill_projection(&self, rec: &SkillProjectionRecord) -> Result<()> {
         self.with_conn(|c| {
             c.execute(
@@ -670,6 +785,7 @@ impl Database {
                 "SELECT qualified_name, source_url, etag, plugin_id, available
                  FROM skills
                  WHERE source_url IS NOT NULL AND TRIM(source_url) != ''
+                   AND source NOT LIKE 'plugin:%'
                  ORDER BY qualified_name ASC",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -806,5 +922,153 @@ mod tests {
         let logs = db.recent_audit_logs(10).unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].target, "time__get_current_time");
+    }
+
+    #[test]
+    fn upsert_skill_preserves_available_and_apply_overrides_updates_rows() {
+        let db = Database::open_in_memory().unwrap();
+        let make_entry = |qname: &str, desc: &str, available: bool, plugin_id: Option<&str>| {
+            SkillIndexEntry {
+                qualified_name: qname.to_string(),
+                name: qname.rsplit('/').next().unwrap_or(qname).to_string(),
+                owner: qname.split('/').next().unwrap_or("owner").to_string(),
+                description: desc.to_string(),
+                category: None,
+                tags: vec![],
+                version: None,
+                license: None,
+                plugin_id: plugin_id.map(ToString::to_string),
+                source: "plugin:external".to_string(),
+                source_url: None,
+                etag: None,
+                skill_path: None,
+                inline_content: Some("# body".to_string()),
+                available,
+                files: vec![],
+            }
+        };
+
+        db.upsert_skill(&make_entry("stripe/best", "initial", true, Some("stripe")))
+            .unwrap();
+        db.upsert_skill(&make_entry("stripe/extra", "extra", false, Some("stripe")))
+            .unwrap();
+        db.upsert_skill(&make_entry("local/helper", "helper", true, None))
+            .unwrap();
+
+        // Explicitly disable `stripe/best`
+        assert!(db.set_skill_available("stripe/best", false).unwrap());
+
+        // Subsequent upsert with available=true must preserve available=false while updating metadata
+        db.upsert_skill(&make_entry("stripe/best", "updated desc", true, Some("stripe")))
+            .unwrap();
+        let (avail_best, desc_best): (i64, String) = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT available, description FROM skills WHERE qualified_name='stripe/best'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(avail_best, 0);
+        assert_eq!(desc_best, "updated desc");
+
+        // apply_skill_overrides enforces true & false across rows
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("stripe/best".to_string(), true);
+        overrides.insert("local/helper".to_string(), false);
+        let changed = db.apply_skill_overrides(&overrides).unwrap();
+        assert_eq!(changed, 2);
+
+        let avail = |qname: &str| -> bool {
+            db.with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT available FROM skills WHERE qualified_name=?1",
+                    params![qname],
+                    |r| r.get::<_, i64>(0),
+                )? != 0)
+            })
+            .unwrap()
+        };
+        assert!(avail("stripe/best"));
+        assert!(!avail("local/helper"));
+        assert!(!avail("stripe/extra"));
+
+        let stripe_qnames = db.list_plugin_skill_qnames("stripe").unwrap();
+        assert_eq!(stripe_qnames, vec!["stripe/best", "stripe/extra"]);
+    }
+
+    fn test_entry(qname: &str, source: &str, url: Option<&str>, plugin: Option<&str>, available: bool) -> SkillIndexEntry {
+        SkillIndexEntry {
+            qualified_name: qname.to_string(),
+            name: qname.rsplit('/').next().unwrap_or(qname).to_string(),
+            owner: qname.split('/').next().unwrap_or("owner").to_string(),
+            description: "d".to_string(),
+            category: None,
+            tags: vec![],
+            version: None,
+            license: None,
+            plugin_id: plugin.map(ToString::to_string),
+            source: source.to_string(),
+            source_url: url.map(ToString::to_string),
+            etag: None,
+            skill_path: None,
+            inline_content: Some("# body".to_string()),
+            available,
+            files: vec![],
+        }
+    }
+
+    #[test]
+    fn linked_skills_exclude_bundled_plugin_skills() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_skill(&test_entry("a/bundled", "plugin:external", Some("https://x/a"), Some("p1"), true)).unwrap();
+        db.upsert_skill(&test_entry("b/linked", "link", Some("https://x/b"), None, true)).unwrap();
+        let names: Vec<String> = db
+            .list_linked_skills()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.qualified_name)
+            .collect();
+        assert_eq!(names, vec!["b/linked".to_string()]);
+    }
+
+    #[test]
+    fn overrides_for_enabled_plugins_ignore_true_for_disabled_plugin_skills() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_skill(&test_entry("a/one", "plugin:external", None, Some("p1"), false)).unwrap();
+        db.upsert_skill(&test_entry("b/two", "dir:x", None, None, true)).unwrap();
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("a/one".to_string(), true);
+        overrides.insert("b/two".to_string(), false);
+        let avail = |q: &str| -> bool {
+            db.with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT available FROM skills WHERE qualified_name=?1",
+                    params![q],
+                    |r| r.get::<_, i64>(0),
+                )? != 0)
+            })
+            .unwrap()
+        };
+        db.apply_skill_overrides_for_enabled_plugins(&overrides, &[]).unwrap();
+        assert!(!avail("a/one"));
+        assert!(!avail("b/two"));
+        db.apply_skill_overrides_for_enabled_plugins(&overrides, &["p1".to_string()]).unwrap();
+        assert!(avail("a/one"));
+    }
+
+    #[test]
+    fn default_off_migration_spares_user_enabled_and_linked_skills() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_skill(&test_entry("a/bundled", "plugin:external", None, Some("p1"), true)).unwrap();
+        db.upsert_skill(&test_entry("b/kept", "dir:x", None, None, true)).unwrap();
+        db.upsert_skill(&test_entry("c/folder", "dir:x", None, None, true)).unwrap();
+        db.upsert_skill(&test_entry("d/linked", "link", Some("https://x/d"), None, true)).unwrap();
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("b/kept".to_string(), true);
+        let mut off = db.disable_skills_without_true_override(&overrides).unwrap();
+        off.sort();
+        assert_eq!(off, vec!["a/bundled".to_string(), "c/folder".to_string()]);
     }
 }

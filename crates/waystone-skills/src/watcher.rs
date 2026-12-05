@@ -89,8 +89,13 @@ pub fn sync_skill_directories(db: &Database, dirs: &[String]) -> Result<usize> {
         }
         active_sources += 1;
         let mut found_qnames = Vec::new();
-        scan_dir_recursive(&root, &root, &source_key, db, &mut found_qnames)?;
-        db.remove_skills_by_source_not_in(&source_key, &found_qnames)?;
+        let mut parse_failed = false;
+        scan_dir_recursive(&root, &root, &source_key, db, &mut found_qnames, &mut parse_failed)?;
+        // A transiently unparsable SKILL.md (e.g. mid-save) must not delete indexed rows,
+        // otherwise the user's enabled/disabled choice would be lost.
+        if !parse_failed {
+            db.remove_skills_by_source_not_in(&source_key, &found_qnames)?;
+        }
         total_indexed += found_qnames.len();
     }
 
@@ -104,6 +109,7 @@ fn scan_dir_recursive(
     source_key: &str,
     db: &Database,
     found_qnames: &mut Vec<String>,
+    parse_failed: &mut bool,
 ) -> Result<()> {
     if is_managed_router_skill_dir(current) || current.join(".waystone-managed.json").is_file() {
         return Ok(());
@@ -120,10 +126,15 @@ fn scan_dir_recursive(
             Ok(entry) => {
                 if !is_managed_router_skill_entry(&entry) {
                     found_qnames.push(entry.qualified_name.clone());
+                    // Newly discovered skills start disabled; existing rows keep the user's choice
+                    // because `upsert_skill` never overwrites `available`.
+                    let mut entry = entry;
+                    entry.available = false;
                     db.upsert_skill(&entry)?;
                 }
             }
             Err(err) => {
+                *parse_failed = true;
                 tracing::warn!("Skipping malformed SKILL.md in {}: {err}", current.display());
             }
         }
@@ -142,7 +153,7 @@ fn scan_dir_recursive(
                 && name != "target"
                 && !is_managed_router_skill_dir(&path)
             {
-                scan_dir_recursive(root, &path, source_key, db, found_qnames)?;
+                scan_dir_recursive(root, &path, source_key, db, found_qnames, parse_failed)?;
             }
         }
     }
@@ -231,6 +242,16 @@ pub fn import_json_catalog(db: &Database, path: &Path) -> Result<usize> {
 /// Starts a low-overhead filesystem watcher thread that re-syncs watched skill directories on changes
 /// and returns a live handle to add or remove watched directories without restarting.
 pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<Arc<SkillWatcherHandle>> {
+    start_skill_watcher_with_callback(db, dirs, None)
+}
+
+/// Like [`start_skill_watcher`], but runs `on_synced` after every resync so callers can re-apply
+/// persisted user choices (skill overrides) and refresh their UI.
+pub fn start_skill_watcher_with_callback(
+    db: Database,
+    dirs: Vec<String>,
+    on_synced: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Option<Arc<SkillWatcherHandle>> {
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(tx).ok()?;
 
@@ -264,6 +285,9 @@ pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<Arc<SkillW
                         let snapshot = dirs_bg.read().unwrap().clone();
                         if let Err(err) = sync_skill_directories(&db, &snapshot) {
                             tracing::warn!("Skill resync error: {err}");
+                        }
+                        if let Some(cb) = &on_synced {
+                            cb();
                         }
                     }
                     Ok(Err(err)) => {
@@ -347,5 +371,44 @@ mod tests {
             .get_skill("user/custom-helper", false, false)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn resync_watched_directory_preserves_disabled_state_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let cat = crate::catalog::SkillCatalog::new(db.clone());
+
+        let watched = dir.path().join("skills");
+        let skill_dir = watched.join("local-tool");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: local-tool\nowner: user\ndescription: v1\n---\n# V1\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            sync_skill_directories(&db, &[watched.to_string_lossy().into_owned()]).unwrap(),
+            1
+        );
+        assert!(db.set_skill_available("user/local-tool", false).unwrap());
+
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: local-tool\nowner: user\ndescription: v2 updated\n---\n# V2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sync_skill_directories(&db, &[watched.to_string_lossy().into_owned()]).unwrap(),
+            1
+        );
+
+        let updated = cat
+            .get_skill("user/local-tool", false, false)
+            .unwrap()
+            .unwrap();
+        assert!(!updated.available);
+        assert_eq!(updated.description, "v2 updated");
     }
 }

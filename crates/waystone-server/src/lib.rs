@@ -23,6 +23,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/app/show", post(show_window_handler))
+        .route("/app/shutdown", post(shutdown_headless_handler))
         .merge(mcp_routes::router())
         .merge(skill_routes::router())
         .merge(oauth_routes::router())
@@ -32,8 +33,27 @@ pub fn build_router(state: AppState) -> Router {
 async fn show_window_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> Json<serde_json::Value> {
+    // A headless daemon has no window subscriber: tell the caller so it can take over.
+    if state.show_events.receiver_count() == 0 {
+        return Json(json!({ "ok": false, "headless": true }));
+    }
     let _ = state.show_events.send(());
     Json(json!({ "ok": true }))
+}
+
+/// Lets a starting GUI replace a headless background daemon (spawned by a stdio client bridge).
+/// Refuses when a window is attached.
+async fn shutdown_headless_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Json<serde_json::Value> {
+    if state.show_events.receiver_count() > 0 {
+        return Json(json!({ "ok": false, "headless": false }));
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        std::process::exit(0);
+    });
+    Json(json!({ "ok": true, "headless": true }))
 }
 
 async fn health_handler(axum::extract::State(state): axum::extract::State<AppState>) -> Json<serde_json::Value> {
@@ -46,7 +66,7 @@ async fn health_handler(axum::extract::State(state): axum::extract::State<AppSta
         "status": "ok",
         "name": "Waystone",
         "version": env!("CARGO_PKG_VERSION"),
-        "port": cfg.port,
+        "port": cfg.effective_port(),
         "enabled_plugins": enabled.len(),
         "indexed_tools": indexed_tools,
         "indexed_skills": skill_stats.as_ref().map(|s| s.total_skills).unwrap_or(0),

@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::path::Path;
 use waystone_core::{waystone_data_dir, AppConfig, AuthMode, Database, PluginManifest, PluginRuntime};
 use waystone_skills::parse_skill_markdown;
 
@@ -821,8 +822,17 @@ pub fn default_plugins() -> Vec<PluginManifest> {
 /// Syncs verified external official `SKILL.md` playbooks into Waystone's plugins folder and SQLite.
 /// Legacy Waystone-repo placeholder skills and removed catalog skills are pruned automatically.
 pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: &[PluginManifest]) -> Result<()> {
-    let _ = db.prune_legacy_waystone_skills();
     let base_dir = waystone_data_dir().join("plugins");
+    sync_bundled_plugin_skills_in_dir(db, config, manifests, &base_dir)
+}
+
+pub fn sync_bundled_plugin_skills_in_dir(
+    db: &Database,
+    config: &AppConfig,
+    manifests: &[PluginManifest],
+    base_dir: &Path,
+) -> Result<()> {
+    let _ = db.prune_legacy_waystone_skills();
     let mut keep_qnames = Vec::with_capacity(BUNDLED_SKILLS.len());
 
     for item in BUNDLED_SKILLS {
@@ -853,11 +863,19 @@ pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: 
             plugin_enabled,
             Some(effective_md.clone()),
         )?;
+        // A `true` override never enables a skill whose plugin is disabled.
+        entry.available = plugin_enabled && config.skill_override(&entry.qualified_name) == Some(true);
         entry.source_url = Some(item.source_url.to_string());
         keep_qnames.push(entry.qualified_name.clone());
         db.upsert_skill(&entry)?;
     }
     let _ = db.remove_skills_by_source_not_in("plugin:external", &keep_qnames);
+    let enabled_ids: Vec<String> = manifests
+        .iter()
+        .filter(|m| config.is_plugin_enabled(&m.id, m.default_enabled))
+        .map(|m| m.id.clone())
+        .collect();
+    let _ = db.apply_skill_overrides_for_enabled_plugins(&config.skill_overrides, &enabled_ids);
     db.bump_catalog_revision(None)?;
     Ok(())
 }
@@ -865,7 +883,6 @@ pub fn sync_bundled_plugin_skills(db: &Database, config: &AppConfig, manifests: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn external_skills_have_no_waystone_repo_urls_and_match_manifests() {
@@ -982,5 +999,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sync_bundled_plugin_skills_preserves_disabled_override_on_resync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let manifests = default_plugins();
+        let mut cfg = AppConfig::default();
+        cfg.plugins.entry("stripe".into()).or_default().enabled = true;
+        cfg.skill_overrides
+            .insert("stripe/stripe-best-practices".into(), false);
+
+        sync_bundled_plugin_skills_in_dir(&db, &cfg, &manifests, tmp.path()).unwrap();
+
+        let cat = waystone_skills::SkillCatalog::new(db.clone());
+        let first = cat
+            .get_skill("stripe/stripe-best-practices", false, false)
+            .unwrap()
+            .unwrap();
+        assert!(!first.available);
+
+        // Even if override map is cleared later, resyncing an existing row keeps DB availability
+        let mut cfg_without_override = cfg.clone();
+        cfg_without_override.skill_overrides.clear();
+        sync_bundled_plugin_skills_in_dir(&db, &cfg_without_override, &manifests, tmp.path())
+            .unwrap();
+
+        let after = cat
+            .get_skill("stripe/stripe-best-practices", false, false)
+            .unwrap()
+            .unwrap();
+        assert!(!after.available);
     }
 }

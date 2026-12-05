@@ -22,6 +22,6 @@ pub use project::{
     unproject_all_for_skill, unproject_skill_from_target, ProjectionTarget,
 };
 pub use watcher::{
-    import_json_catalog, remove_watched_directory, start_skill_watcher, sync_skill_directories,
+    import_json_catalog, remove_watched_directory, start_skill_watcher, start_skill_watcher_with_callback, sync_skill_directories,
     SkillWatcherHandle,
 };

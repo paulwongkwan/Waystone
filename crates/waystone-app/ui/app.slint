@@ -581,8 +581,8 @@ component PluginConfigDrawer inherits Rectangle {
                     }
                     Text {
                         text: Tr.zh-hk
-                            ? "貼上 Google Cloud Console 下載的 client_secret_*.json（選填捷徑 — 自動填入 Client ID 與 Secret，所有 Google Workspace 伺服器共用）"
-                            : "Paste Google Cloud Console client_secret_*.json (optional shortcut — auto-fills Client ID & Secret, shared across all Google Workspace servers)";
+                            ? "貼上 Google Cloud Console 下載的 client_secret_*.json（選填捷徑 — 自動填入 Client ID 與 Secret，所有 Google Workspace 外掛共用）"
+                            : "Paste Google Cloud Console client_secret_*.json (optional shortcut — auto-fills Client ID & Secret, shared across all Google Workspace plugins)";
                         font-size: 11px;
                         color: root.info-fg;
                         wrap: word-wrap;
@@ -595,7 +595,7 @@ component PluginConfigDrawer inherits Rectangle {
                 Text {
                     text: root.is-google-oauth
                         ? (Tr.zh-hk ? "OAuth 2.0 Client ID（已預設 Waystone Google OAuth 中繼；如需使用自有 GCP 用戶端可覆寫）" : "OAuth 2.0 Client ID (pre-configured for Waystone Google OAuth relay; override with your own GCP client if desired)")
-                        : (Tr.zh-hk ? "OAuth 2.0 Client ID（DCR 伺服器可留空）" : "OAuth 2.0 Client ID (optional for DCR servers)");
+                        : (Tr.zh-hk ? "OAuth 2.0 Client ID（DCR 外掛可留空）" : "OAuth 2.0 Client ID (optional for DCR plugins)");
                     font-size: 11px;
                     color: root.text-muted;
                     wrap: word-wrap;
@@ -803,7 +803,7 @@ component PluginConfigDrawer inherits Rectangle {
                     text: want-oauth-launch
                         ? (Tr.zh-hk ? "儲存並使用 Chrome 登入" : "Save & Sign in with Chrome")
                         : (root.auth-required-to-add
-                            ? (Tr.zh-hk ? "儲存並啟用伺服器" : "Save & Enable Server")
+                            ? (Tr.zh-hk ? "儲存並啟用外掛" : "Save & Enable Plugin")
                             : (Tr.zh-hk ? "儲存並重新整理" : "Save & Refresh"));
                     primary: true;
                     height: 30px;
@@ -893,7 +893,7 @@ component PluginToolsDrawer inherits Rectangle {
             vertical-stretch: 0;
             spacing: 8px;
             Text {
-                text: (Tr.zh-hk ? "伺服器檢查器 — " : "Inspector — ") + root.plugin-name;
+                text: (Tr.zh-hk ? "外掛檢查器 — " : "Inspector — ") + root.plugin-name;
                 font-size: 14px;
                 font-weight: 700;
                 color: root.text-primary;
@@ -932,7 +932,7 @@ component PluginToolsDrawer inherits Rectangle {
                 vertical-stretch: 0;
                 spacing: 8px;
                 Text {
-                    text: (Tr.zh-hk ? "伺服器檢查器 — " : "Inspector — ") + root.plugin-name;
+                    text: (Tr.zh-hk ? "外掛檢查器 — " : "Inspector — ") + root.plugin-name;
                     font-size: 14px;
                     font-weight: 700;
                     color: root.text-primary;
@@ -1013,7 +1013,7 @@ component PluginToolsDrawer inherits Rectangle {
                 spacing: 6px;
 
                 if root.tools.length == 0 : Text {
-                    text: Tr.zh-hk ? "此伺服器尚未索引任何工具，請先重新整理工具或檢查記錄。" : "No tools indexed yet for this server. Click Refresh Tools or inspect Live Logs.";
+                    text: Tr.zh-hk ? "此外掛尚未索引任何工具，請重新啟動外掛或檢查記錄。" : "No tools indexed yet for this plugin. Use Restart Plugin or inspect Live Logs.";
                     font-size: 12px;
                     color: root.text-muted;
                     wrap: word-wrap;
@@ -1163,7 +1163,7 @@ component PluginToolsDrawer inherits Rectangle {
                 vertical-stretch: 0;
                 spacing: 8px;
                 Text {
-                    text: (Tr.zh-hk ? "目標工具：" : "Tool: ") + (root.playground-tool-name != "" ? root.playground-tool-name : (Tr.zh-hk ? "（請先於工具分頁選取）" : "(select from Tools & Safety tab or type name)"));
+                    text: (Tr.zh-hk ? "目標工具：" : "Tool: ") + (root.playground-tool-name != "" ? root.playground-tool-name : (Tr.zh-hk ? "（請先於工具分頁選取）" : "(select a tool from the Tools & Safety tab)"));
                     font-size: 12px;
                     font-weight: 700;
                     color: root.info-fg;
@@ -1299,7 +1299,7 @@ component PluginToolsDrawer inherits Rectangle {
                 vertical-stretch: 0;
                 spacing: 8px;
                 Text {
-                    text: Tr.zh-hk ? "伺服器生命週期與 Stdio stderr 輸出記錄" : "Server lifecycle & stdio stderr tail (last 200 lines)";
+                    text: Tr.zh-hk ? "外掛生命週期與 Stdio stderr 輸出記錄" : "Plugin lifecycle & stdio stderr tail (last 200 lines)";
                     font-size: 11.5px;
                     color: root.text-muted;
                     vertical-alignment: center;
@@ -1476,7 +1476,7 @@ component PluginToolActions inherits VerticalLayout {
         alignment: start;
         vertical-stretch: 0;
 
-        Button {
+        if p.enabled : Button {
             text: Tr.zh-hk ? "重新整理工具" : "Refresh Tools";
             height: 30px;
             y: (parent.height - self.height) / 2;
@@ -1501,7 +1501,7 @@ component PluginToolActions inherits VerticalLayout {
             clicked => { root.delete-custom-plugin(p.id); }
         }
         if !is-my-catalog && p.bundled-skills > 0 : Badge {
-            text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : " skill");
+            text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : (p.bundled-skills == 1 ? " skill" : " skills"));
             bg: card-alt-bg;
             fg: text-dim;
             y: (parent.height - self.height) / 2;
@@ -1521,7 +1521,7 @@ component PluginToolActions inherits VerticalLayout {
         alignment: start;
         vertical-stretch: 0;
 
-        Button {
+        if p.enabled : Button {
             text: Tr.zh-hk ? "重新整理工具" : "Refresh Tools";
             height: 30px;
             y: (parent.height - self.height) / 2;
@@ -1552,7 +1552,7 @@ component PluginToolActions inherits VerticalLayout {
             clicked => { root.delete-custom-plugin(p.id); }
         }
         if !is-my-catalog && p.bundled-skills > 0 : Badge {
-            text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : " skill");
+            text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : (p.bundled-skills == 1 ? " skill" : " skills"));
             bg: card-alt-bg;
             fg: text-dim;
             y: (parent.height - self.height) / 2;
@@ -1821,7 +1821,7 @@ component PluginServerCard inherits Rectangle {
                 alignment: center;
                 if !root.is-my-catalog : Switch {
                     checked: p.enabled;
-                    text: p.enabled ? (Tr.zh-hk ? "已啟用" : "Enabled") : (Tr.zh-hk ? "啟用" : "Enable");
+                    text: p.enabled ? (Tr.zh-hk ? "已加入" : "Added") : (Tr.zh-hk ? "加入" : "Add");
                     toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
                 }
                 if root.is-my-catalog : Rectangle {
@@ -1933,6 +1933,7 @@ component AgentClientCard inherits Rectangle {
     callback set-agent-transport(string, string);
     callback toggle-agent-connection(string, bool);
     callback set-agent-guidance-mode(string, string);
+    callback open-agent-config(string);
 
     property <bool> compact-card: self.width < 660px;
     property <bool> narrow-guidance: self.width < 460px;
@@ -1987,7 +1988,7 @@ component AgentClientCard inherits Rectangle {
                 alignment: center;
                 Switch {
                     checked: agent.connected;
-                    text: agent.connected ? (Tr.zh-hk ? "開啟" : "ON") : (Tr.zh-hk ? "關閉" : "OFF");
+                    text: agent.connected ? (Tr.zh-hk ? "開啟" : "ON") : (agent.installed ? (Tr.zh-hk ? "關閉" : "OFF") : (Tr.zh-hk ? "預先設定" : "Pre-configure"));
                     toggled => { root.toggle-agent-connection(agent.id, self.checked); }
                 }
             }
@@ -2026,7 +2027,7 @@ component AgentClientCard inherits Rectangle {
                     alignment: center;
                     Switch {
                         checked: agent.connected;
-                        text: agent.connected ? (Tr.zh-hk ? "開啟" : "ON") : (Tr.zh-hk ? "關閉" : "OFF");
+                        text: agent.connected ? (Tr.zh-hk ? "開啟" : "ON") : (agent.installed ? (Tr.zh-hk ? "關閉" : "OFF") : (Tr.zh-hk ? "預先設定" : "Pre-configure"));
                         toggled => { root.toggle-agent-connection(agent.id, self.checked); }
                     }
                 }
@@ -2086,6 +2087,21 @@ component AgentClientCard inherits Rectangle {
                     color: root.text-dim;
                     min-width: 0px;
                     overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: Tr.zh-hk ? "開啟設定檔資料夾" : "Open config folder";
+                        height: 26px;
+                        clicked => { root.open-agent-config(agent.config-path); }
+                    }
+                    if agent.connected && (agent.router-skill-installed || agent.router-rule-installed) : Badge {
+                        text: Tr.zh-hk ? "導引檔案 ✓" : "Guidance files ✓";
+                        bg: root.ok-bg;
+                        fg: root.ok-fg;
+                        y: (parent.height - self.height) / 2;
+                    }
                 }
             }
         }
@@ -2345,7 +2361,7 @@ export component WaystoneWindow inherits Window {
 
     background: root.canvas-bg;
 
-    in-out property <int> active-tab: 0;
+    in-out property <int> active-tab: 4;
     in-out property <string> status-banner: "";
     in-out property <bool> banner-is-error: false;
 
@@ -2360,13 +2376,14 @@ export component WaystoneWindow inherits Window {
     in-out property <int> running-children-count: 0;
     in-out property <int> indexed-tools-count: 0;
     in-out property <int> indexed-skills-count: 0;
+    in-out property <int> enabled-skills-count: 0;
     in-out property <int> skill-owners-count: 0;
 
     // Clients state
     in-out property <[AgentRow]> agents: [];
     in-out property <bool> show-undetected-agents: false;
 
-    // Catalog & My Servers state
+    // Catalog & My Plugins state
     in-out property <[PluginRow]> plugins: [];
     in-out property <[PluginRow]> active-plugins: [];
     in-out property <string> plugin-search: "";
@@ -2415,10 +2432,21 @@ export component WaystoneWindow inherits Window {
     in-out property <int> guidance-skill-full-tokens: 0;
     in-out property <int> guidance-rule-tokens: 0;
     in-out property <bool> setting-auto-check-updates: true;
-    in-out property <string> app-version: "0.1.0-beta.5";
+    in-out property <string> app-version: "0.1.0-beta.8";
     in-out property <bool> update-available: false;
     in-out property <bool> update-dismissed: false;
     in-out property <bool> update-busy: false;
+    in-out property <bool> update-downloading: false;
+    in-out property <bool> onboarding-dismissed: false;
+    in-out property <bool> skills-visited: false;
+    in-out property <bool> guidance-help-open: false;
+    in-out property <int> running-port: 18964;
+    in-out property <int> linked-skill-count: 0;
+    in-out property <bool> confirm-visible: false;
+    in-out property <string> confirm-title: "";
+    in-out property <string> confirm-message: "";
+    in-out property <string> confirm-action: "";
+    in-out property <string> confirm-payload: "";
     in-out property <string> update-latest-version: "";
     in-out property <string> update-release-url: "";
     in-out property <string> update-notes-preview: "";
@@ -2486,8 +2514,20 @@ export component WaystoneWindow inherits Window {
     in-out property <string> active-data-dir: "";
     in-out property <string> detected-chrome-status: "";
 
+    function ask-confirm(action: string, payload: string, title: string, message: string) {
+        root.confirm-action = action;
+        root.confirm-payload = payload;
+        root.confirm-title = title;
+        root.confirm-message = message;
+        root.confirm-visible = true;
+    }
+
     // Callbacks
     callback refresh-all();
+    callback settings-opened();
+    callback dismiss-onboarding();
+    callback open-agent-config(string);
+    callback plugin-config-drawer-closed();
     callback copy-text(string);
     callback rescan-agents();
     callback toggle-agent-connection(string, bool);
@@ -2516,6 +2556,7 @@ export component WaystoneWindow inherits Window {
     callback toggle-skill-tag(string);
     callback select-skill(string);
     callback toggle-skill-active(string, bool);
+    callback set-all-skills-active(bool);
     callback add-skill-link(string);
     callback update-skill(string);
     callback update-all-skills();
@@ -2614,46 +2655,66 @@ export component WaystoneWindow inherits Window {
                 Rectangle { height: 4px; }
 
                 NavItem {
-                    label: Tr.zh-hk ? "伺服器目錄" : "Catalog";
-                    count-text: root.total-plugins-count + "";
-                    active: root.active-tab == 0;
+                    label: Tr.zh-hk ? "總覽" : "Overview";
+                    active: root.active-tab == 4;
                     is-dark: root.is-dark;
-                    clicked => { root.active-tab = 0; }
-                }
-                NavItem {
-                    label: Tr.zh-hk ? "我的目錄" : "My Catalog";
-                    count-text: root.enabled-plugins-count + "";
-                    active: root.active-tab == 1;
-                    is-dark: root.is-dark;
-                    clicked => { root.active-tab = 1; }
+                    clicked => {
+                        root.show-plugin-config = false;
+                        root.show-plugin-tools = false;
+                        root.active-tab = 4;
+                        root.refresh-all();
+                    }
                 }
                 NavItem {
                     label: Tr.zh-hk ? "AI 客戶端" : "Clients";
                     count-text: root.connected-agents-count + "/" + root.installed-agents-count;
                     active: root.active-tab == 2;
                     is-dark: root.is-dark;
-                    clicked => { root.active-tab = 2; root.rescan-agents(); }
+                    clicked => {
+                        root.show-plugin-config = false;
+                        root.show-plugin-tools = false;
+                        root.active-tab = 2;
+                        root.rescan-agents();
+                    }
+                }
+                NavItem {
+                    label: Tr.zh-hk ? "瀏覽外掛" : "Browse Plugins";
+                    count-text: root.total-plugins-count + "";
+                    active: root.active-tab == 0;
+                    is-dark: root.is-dark;
+                    clicked => { root.active-tab = 0; }
+                }
+                NavItem {
+                    label: Tr.zh-hk ? "我的外掛" : "My Plugins";
+                    count-text: root.enabled-plugins-count + "";
+                    active: root.active-tab == 1;
+                    is-dark: root.is-dark;
+                    clicked => { root.active-tab = 1; }
                 }
                 NavItem {
                     label: Tr.zh-hk ? "技能庫" : "Skills";
-                    count-text: root.indexed-skills-count + "";
+                    count-text: root.enabled-skills-count + "/" + root.indexed-skills-count;
                     active: root.active-tab == 3;
                     is-dark: root.is-dark;
-                    clicked => { root.active-tab = 3; root.search-skills-changed(); }
-                }
-                NavItem {
-                    label: Tr.zh-hk ? "閘道" : "Gateway";
-                    active: root.active-tab == 4;
-                    is-dark: root.is-dark;
-                    clicked => { root.active-tab = 4; root.refresh-all(); }
+                    clicked => {
+                        root.show-plugin-config = false;
+                        root.show-plugin-tools = false;
+                        root.skills-visited = true;
+                        root.active-tab = 3;
+                        root.search-skills-changed();
+                    }
                 }
                 NavItem {
                     label: Tr.zh-hk ? "設定" : "Settings";
                     active: root.active-tab == 5;
                     is-dark: root.is-dark;
-                    clicked => { root.active-tab = 5; root.refresh-all(); }
+                    clicked => {
+                        root.show-plugin-config = false;
+                        root.show-plugin-tools = false;
+                        root.active-tab = 5;
+                        root.settings-opened();
+                    }
                 }
-
                 Rectangle { vertical-stretch: 1; }
 
                 // Sidebar Update Available Pill
@@ -2673,12 +2734,12 @@ export component WaystoneWindow inherits Window {
                             overflow: elide;
                         }
                         Button {
-                            text: root.update-busy
+                            text: root.update-downloading
                                 ? (Tr.zh-hk ? "下載中..." : "Downloading...")
-                                : (Tr.zh-hk ? "查看並更新" : "Review & Update");
+                                : (Tr.zh-hk ? "下載並更新" : "Download & Update");
                             primary: true;
-                            enabled: !root.update-busy;
-                            clicked => { root.active-tab = 5; }
+                            enabled: !root.update-busy && !root.update-downloading;
+                            clicked => { root.download-and-install-update(); }
                         }
                     }
                 }
@@ -2703,7 +2764,7 @@ export component WaystoneWindow inherits Window {
                                 background: root.accent-emerald;
                             }
                             Text {
-                                text: Tr.zh-hk ? "閘道運作中" : "Gateway Online";
+                                text: (Tr.zh-hk ? "運作中 · 127.0.0.1:" : "Running on 127.0.0.1:") + root.running-port;
                                 font-size: 11px;
                                 font-weight: 700;
                                 color: root.ok-fg;
@@ -2814,13 +2875,13 @@ export component WaystoneWindow inherits Window {
                             if root.width >= 960px : HorizontalLayout {
                                 spacing: 8px;
                                 Button {
-                                    text: root.update-busy
+                                    text: root.update-downloading
                                         ? (Tr.zh-hk ? "下載與驗證中..." : "Downloading & Verifying...")
                                         : (Tr.zh-hk ? "下載並更新" : "Download & Install");
                                     primary: true;
                                     height: 30px;
                                     y: (parent.height - self.height) / 2;
-                                    enabled: !root.update-busy;
+                                    enabled: !root.update-busy && !root.update-downloading;
                                     clicked => { root.download-and-install-update(); }
                                 }
                                 if root.update-release-url != "" : Button {
@@ -2841,12 +2902,12 @@ export component WaystoneWindow inherits Window {
                             alignment: start;
                             spacing: 8px;
                             Button {
-                                text: root.update-busy
+                                text: root.update-downloading
                                     ? (Tr.zh-hk ? "下載與驗證中..." : "Downloading & Verifying...")
                                     : (Tr.zh-hk ? "下載並更新" : "Download & Install");
                                 primary: true;
                                 height: 30px;
-                                enabled: !root.update-busy;
+                                enabled: !root.update-busy && !root.update-downloading;
                                 clicked => { root.download-and-install-update(); }
                             }
                             if root.update-release-url != "" : Button {
@@ -2903,7 +2964,10 @@ export component WaystoneWindow inherits Window {
                     switch-oauth-account(pid, acct) => { root.switch-plugin-oauth-account(pid, acct); }
                     remove-oauth-account(pid, acct) => { root.remove-plugin-oauth-account(pid, acct); }
                     add-oauth-account(pid, acct) => { root.start-plugin-oauth-account(pid, acct); }
-                    close-clicked => { root.show-plugin-config = false; }
+                    close-clicked => {
+                        root.show-plugin-config = false;
+                        root.plugin-config-drawer-closed();
+                    }
                 }
 
                 if (root.active-tab == 0 || root.active-tab == 1) && root.show-plugin-tools : PluginToolsDrawer {
@@ -2968,20 +3032,20 @@ export component WaystoneWindow inherits Window {
                             min-width: 0px;
                             spacing: 2px;
                             Text {
-                                text: Tr.zh-hk ? "MCP 伺服器目錄" : "MCP Server Catalog";
+                                text: Tr.zh-hk ? "MCP 外掛目錄" : "MCP Plugin Catalog";
                                 font-size: 20px;
                                 font-weight: 700;
                                 color: root.text-primary;
                             }
                             Text {
-                                text: Tr.zh-hk ? "於單一閘道內啟用按需啟動的 npx/uvx 或 OAuth 遠端 MCP 伺服器。" : "Enable lazy-spawned npx/uvx or OAuth remote MCP servers behind one clean gateway.";
+                                text: Tr.zh-hk ? "於單一閘道內啟用按需啟動的 npx/uvx 或 OAuth 遠端 MCP 外掛。" : "Enable lazy-spawned npx/uvx or OAuth remote MCP plugins behind one clean gateway.";
                                 font-size: 12px;
                                 color: root.text-muted;
                                 overflow: elide;
                             }
                         }
                         Button {
-                            text: root.show-add-custom-plugin ? (Tr.zh-hk ? "關閉表單" : "Close Form") : (Tr.zh-hk ? "+ 新增自訂伺服器" : "+ Add Custom Server");
+                            text: root.show-add-custom-plugin ? (Tr.zh-hk ? "關閉表單" : "Close Form") : (Tr.zh-hk ? "+ 新增自訂外掛" : "+ Add Custom Plugin");
                             primary: !root.show-add-custom-plugin;
                             height: 32px;
                             y: (parent.height - self.height) / 2;
@@ -2994,7 +3058,7 @@ export component WaystoneWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: 8px;
                         LineEdit {
-                            placeholder-text: Tr.zh-hk ? "搜尋伺服器（github、figma、firebase、playwright、stripe...）" : "Search servers (github, figma, firebase, playwright, stripe...)";
+                            placeholder-text: Tr.zh-hk ? "搜尋外掛（github、figma、firebase、playwright、stripe...）" : "Search plugins (github, figma, firebase, playwright, stripe...)";
                             text <=> root.plugin-search;
                             horizontal-stretch: 1;
                             min-width: 0px;
@@ -3044,7 +3108,7 @@ export component WaystoneWindow inherits Window {
                         }
                     }
 
-                    // Collapsible Add Custom Server Drawer
+                    // Collapsible Add Custom Plugin Drawer
                     if root.show-add-custom-plugin : Rectangle {
                         vertical-stretch: 0;
                         border-radius: 10px;
@@ -3056,8 +3120,8 @@ export component WaystoneWindow inherits Window {
                             spacing: 8px;
                             Text {
                                 text: Tr.is-macos
-                                    ? (Tr.zh-hk ? "註冊自訂 macOS MCP 伺服器" : "Register Custom macOS MCP Server")
-                                    : (Tr.zh-hk ? "註冊自訂 Windows MCP 伺服器" : "Register Custom Windows MCP Server");
+                                    ? (Tr.zh-hk ? "註冊自訂 macOS MCP 外掛" : "Register Custom macOS MCP Plugin")
+                                    : (Tr.zh-hk ? "註冊自訂 Windows MCP 外掛" : "Register Custom Windows MCP Plugin");
                                 font-weight: 700;
                                 color: root.text-primary;
                             }
@@ -3065,7 +3129,7 @@ export component WaystoneWindow inherits Window {
                                 vertical-stretch: 0;
                                 spacing: 8px;
                                 LineEdit {
-                                    placeholder-text: root.custom-plugin-mode == "Paste JSON" ? (Tr.zh-hk ? "選填伺服器 ID（若 JSON 未命名）" : "Optional Server ID (if unnamed in JSON)") : (Tr.zh-hk ? "伺服器 ID（例如 my-mcp）" : "Server ID (e.g. my-mcp)");
+                                    placeholder-text: root.custom-plugin-mode == "Paste JSON" ? (Tr.zh-hk ? "選填外掛 ID（若 JSON 未命名）" : "Optional Plugin ID (if unnamed in JSON)") : (Tr.zh-hk ? "外掛 ID（例如 my-mcp）" : "Plugin ID (e.g. my-mcp)");
                                     text <=> root.custom-plugin-id;
                                     horizontal-stretch: 1;
                                     min-width: 0px;
@@ -3085,7 +3149,7 @@ export component WaystoneWindow inherits Window {
                                     vertical-stretch: 0;
                                     spacing: 8px;
                                     LineEdit {
-                                        placeholder-text: root.custom-plugin-mode == "Paste JSON" ? (Tr.zh-hk ? "選填伺服器 ID（若 JSON 未命名）" : "Optional Server ID (if unnamed in JSON)") : (Tr.zh-hk ? "伺服器 ID（例如 my-mcp）" : "Server ID (e.g. my-mcp)");
+                                        placeholder-text: root.custom-plugin-mode == "Paste JSON" ? (Tr.zh-hk ? "選填外掛 ID（若 JSON 未命名）" : "Optional Plugin ID (if unnamed in JSON)") : (Tr.zh-hk ? "外掛 ID（例如 my-mcp）" : "Plugin ID (e.g. my-mcp)");
                                         text <=> root.custom-plugin-id;
                                         horizontal-stretch: 1;
                                         min-width: 0px;
@@ -3159,7 +3223,7 @@ export component WaystoneWindow inherits Window {
                                 spacing: 8px;
                                 alignment: start;
                                 Button {
-                                    text: root.custom-plugin-mode == "Paste JSON" ? (Tr.zh-hk ? "匯入 JSON" : "Import JSON") : (Tr.zh-hk ? "儲存伺服器" : "Save Server");
+                                    text: root.custom-plugin-mode == "Paste JSON" ? (Tr.zh-hk ? "匯入 JSON" : "Import JSON") : (Tr.zh-hk ? "儲存外掛" : "Save Plugin");
                                     primary: true;
                                     height: 30px;
                                     clicked => {
@@ -3214,8 +3278,8 @@ export component WaystoneWindow inherits Window {
                                 }
                                 Text {
                                     text: Tr.zh-hk
-                                        ? "此 MCP 伺服器需要完成 OAuth 登入或存取權杖後才會啟用並索引工具。"
-                                        : "This MCP server requires OAuth sign-in or an access token before it can be enabled.";
+                                        ? "此 MCP 外掛需要完成 OAuth 登入或存取權杖後才會啟用並索引工具。"
+                                        : "This MCP plugin requires OAuth sign-in or an access token before it can be enabled.";
                                     font-size: 11.5px;
                                     color: root.text-primary;
                                     wrap: word-wrap;
@@ -3312,7 +3376,7 @@ export component WaystoneWindow inherits Window {
                                 refresh-plugin-tools(id) => { root.refresh-plugin-tools(id); }
                                 inspect-plugin-tools(id) => { root.inspect-plugin-tools(id); }
                                 open-skill-link(u) => { root.open-skill-link(u); }
-                                delete-custom-plugin(id) => { root.delete-custom-plugin(id); }
+                                delete-custom-plugin(id) => { root.ask-confirm("delete-server", id, Tr.zh-hk ? "刪除自訂外掛？" : "Delete custom plugin?", Tr.zh-hk ? "此自訂外掛將被永久移除。" : "This custom plugin will be removed permanently."); }
                                 toggle-plugin-keep-warm(id, kw) => { root.toggle-plugin-keep-warm(id, kw); }
                             }
                         }
@@ -3335,15 +3399,15 @@ export component WaystoneWindow inherits Window {
                             min-width: 0px;
                             spacing: 2px;
                             Text {
-                                text: Tr.zh-hk ? "我的目錄" : "My Catalog";
+                                text: Tr.zh-hk ? "我的外掛" : "My Plugins";
                                 font-size: 20px;
                                 font-weight: 700;
                                 color: root.text-primary;
                             }
                             Text {
                                 text: Tr.zh-hk
-                                    ? (root.enabled-plugins-count + " 個已啟用伺服器 · " + root.running-children-count + " 個常駐行程 · " + root.indexed-tools-count + " 個已索引工具")
-                                    : (root.enabled-plugins-count + " enabled servers · " + root.running-children-count + " warm processes · " + root.indexed-tools-count + " indexed tools");
+                                    ? (root.enabled-plugins-count + " 個已加入外掛 · " + root.running-children-count + " 個常駐行程 · " + root.indexed-tools-count + " 個已索引工具")
+                                    : (root.enabled-plugins-count + " plugins added · " + root.running-children-count + " warm processes · " + root.indexed-tools-count + " indexed tools");
                                 font-size: 12px;
                                 color: root.text-muted;
                                 overflow: elide;
@@ -3362,18 +3426,27 @@ export component WaystoneWindow inherits Window {
                             spacing: 8px;
                             alignment: center;
                             Text {
-                                text: Tr.zh-hk ? "尚未啟用任何伺服器" : "No servers enabled yet";
+                                text: Tr.zh-hk ? "尚未加入任何外掛" : "No plugins added yet";
                                 font-size: 16px;
                                 font-weight: 700;
                                 color: root.text-primary;
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: Tr.zh-hk ? "請於「伺服器目錄」啟用伺服器，即可透過 Waystone 存取其工具與技能。" : "Enable servers from the Catalog tab to expose their tools and skills through Waystone.";
+                                text: Tr.zh-hk ? "請於「瀏覽外掛」加入外掛，即可透過 Waystone 存取其工具與技能。" : "Add plugins from Browse Plugins to expose their tools and skills through Waystone.";
                                 font-size: 12px;
                                 color: root.text-muted;
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                Button {
+                                    text: Tr.zh-hk ? "瀏覽外掛" : "Browse Plugins";
+                                    primary: true;
+                                    height: 32px;
+                                    clicked => { root.active-tab = 0; }
+                                }
                             }
                         }
                     }
@@ -3418,7 +3491,7 @@ export component WaystoneWindow inherits Window {
                                 refresh-plugin-tools(id) => { root.refresh-plugin-tools(id); }
                                 inspect-plugin-tools(id) => { root.inspect-plugin-tools(id); }
                                 open-skill-link(u) => { root.open-skill-link(u); }
-                                delete-custom-plugin(id) => { root.delete-custom-plugin(id); }
+                                delete-custom-plugin(id) => { root.ask-confirm("delete-server", id, Tr.zh-hk ? "刪除自訂外掛？" : "Delete custom plugin?", Tr.zh-hk ? "此自訂外掛將被永久移除。" : "This custom plugin will be removed permanently."); }
                                 toggle-plugin-keep-warm(id, kw) => { root.toggle-plugin-keep-warm(id, kw); }
                             }
                         }
@@ -3519,16 +3592,26 @@ export component WaystoneWindow inherits Window {
                                 VerticalLayout {
                                     padding: 11px;
                                     spacing: 4px;
-                                    Text {
-                                        text: Tr.zh-hk
-                                            ? "代理導引模式說明（由 Waystone 動態生成並持續監控；不會顯示於技能列表）"
-                                            : "Guidance Modes (dynamically generated & monitored by Waystone; hidden from Skills list)";
-                                        font-size: 11.5px;
-                                        font-weight: 700;
-                                        color: root.text-primary;
-                                        wrap: word-wrap;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: Tr.zh-hk
+                                                ? "代理導引模式說明（由 Waystone 動態生成並持續監控；不會顯示於技能列表）"
+                                                : "Guidance Modes (dynamically generated & monitored by Waystone; hidden from Skills list)";
+                                            font-size: 11.5px;
+                                            font-weight: 700;
+                                            color: root.text-primary;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+                                        Button {
+                                            text: root.guidance-help-open ? (Tr.zh-hk ? "收起" : "Hide") : (Tr.zh-hk ? "詳情" : "Details");
+                                            height: 26px;
+                                            clicked => { root.guidance-help-open = !root.guidance-help-open; }
+                                        }
                                     }
-                                    Text {
+                                    if root.guidance-help-open : Text {
                                         text: Tr.zh-hk
                                             ? "• 無 (0 tok)：零額外上下文與檔案。缺點：僅靠 MCP 指示，代理較易遺漏工具。"
                                             : "• None (0 tok): Zero extra context or files. Con: Relies on MCP instructions alone; agents may overlook tools.";
@@ -3536,7 +3619,7 @@ export component WaystoneWindow inherits Window {
                                         color: root.text-muted;
                                         wrap: word-wrap;
                                     }
-                                    Text {
+                                    if root.guidance-help-open : Text {
                                         text: Tr.zh-hk
                                             ? ("• 技能 (~" + root.guidance-skill-stub-tokens + " tok 常駐 / ~" + root.guidance-skill-full-tokens + " tok 按需)：常駐負擔極低，完整操作教學按需載入。缺點：代理需主動開啟技能後才見守則。")
                                             : ("• Skill (~" + root.guidance-skill-stub-tokens + " tok always-on / ~" + root.guidance-skill-full-tokens + " tok on demand): Tiny always-on cost; full playbook loads on demand. Con: Agent must open the skill first.");
@@ -3544,13 +3627,54 @@ export component WaystoneWindow inherits Window {
                                         color: root.text-muted;
                                         wrap: word-wrap;
                                     }
-                                    Text {
+                                    if root.guidance-help-open : Text {
                                         text: Tr.zh-hk
                                             ? ("• 技能 + 規則 (~" + (root.guidance-skill-stub-tokens + root.guidance-rule-tokens) + " tok 常駐，+" + root.guidance-rule-tokens + " tok · 推薦)：首輪即強制路由優先與安全邊界並配合動態技能。缺點：每回合多耗約 " + root.guidance-rule-tokens + " tok。")
                                             : ("• Skill + Rule (~" + (root.guidance-skill-stub-tokens + root.guidance-rule-tokens) + " tok always-on, +" + root.guidance-rule-tokens + " tok · Recommended): Turn-1 routing & safety guardrails plus full dynamic skill. Con: Adds ~" + root.guidance-rule-tokens + " tok/turn.");
                                         font-size: 11px;
                                         color: root.text-muted;
                                         wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            if root.agents.length == 0 : Rectangle {
+                                vertical-stretch: 0;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: root.card-border;
+                                background: root.card-bg;
+                                VerticalLayout {
+                                    padding: 24px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: Tr.zh-hk ? "未偵測到 AI 客戶端" : "No AI clients detected";
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        color: root.text-primary;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: Tr.zh-hk ? "請安裝受支援的客戶端後重新掃描，或顯示所有受支援的客戶端並預先設定。" : "Install a supported client and rescan, or show every supported client to pre-configure one.";
+                                        font-size: 12px;
+                                        color: root.text-muted;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: center;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 8px;
+                                        Button {
+                                            text: Tr.zh-hk ? "顯示所有受支援客戶端" : "Show all supported clients";
+                                            primary: true;
+                                            height: 32px;
+                                            clicked => { root.set-show-undetected-agents(true); }
+                                        }
+                                        Button {
+                                            text: Tr.zh-hk ? "重新掃描" : "Rescan";
+                                            height: 32px;
+                                            clicked => { root.rescan-agents(); }
+                                        }
                                     }
                                 }
                             }
@@ -3576,6 +3700,7 @@ export component WaystoneWindow inherits Window {
                                 set-agent-transport(id, mode) => { root.set-agent-transport(id, mode); }
                                 toggle-agent-connection(id, en) => { root.toggle-agent-connection(id, en); }
                                 set-agent-guidance-mode(id, mode) => { root.set-agent-guidance-mode(id, mode); }
+                                open-agent-config(path) => { root.open-agent-config(path); }
                             }
                         }
                     }
@@ -3606,7 +3731,7 @@ export component WaystoneWindow inherits Window {
                                 overflow: elide;
                             }
                             Badge {
-                                text: root.skill-total-matching + (Tr.zh-hk ? " 項技能" : " skills");
+                                text: root.enabled-skills-count + "/" + root.indexed-skills-count + (Tr.zh-hk ? " 已啟用" : " enabled") + (root.skill-has-active-filters ? (" · " + root.skill-total-matching + (Tr.zh-hk ? " 項符合" : " matching")) : "") + (root.skill-total-matching > root.skills.length ? (Tr.zh-hk ? "（顯示前 " : " (showing ") + root.skills.length + (Tr.zh-hk ? " 項，請縮小搜尋）" : ", refine search)") : "");
                                 bg: root.neutral-bg;
                                 fg: root.neutral-fg;
                                 y: (parent.height - self.height) / 2;
@@ -3621,11 +3746,11 @@ export component WaystoneWindow inherits Window {
                                 clicked => { root.show-skill-sources = !root.show-skill-sources; }
                             }
                             if root.width >= 840px : Button {
-                                text: Tr.zh-hk ? "全部更新" : "Update All";
+                                text: (Tr.zh-hk ? "更新連結技能 (" : "Update linked (") + root.linked-skill-count + ")";
                                 primary: true;
                                 height: 32px;
                                 y: (parent.height - self.height) / 2;
-                                enabled: !root.skill-sync-busy;
+                                enabled: !root.skill-sync-busy && root.linked-skill-count > 0;
                                 clicked => { root.update-all-skills(); }
                             }
                         }
@@ -3641,10 +3766,10 @@ export component WaystoneWindow inherits Window {
                                 clicked => { root.show-skill-sources = !root.show-skill-sources; }
                             }
                             Button {
-                                text: Tr.zh-hk ? "全部更新" : "Update All";
+                                text: (Tr.zh-hk ? "更新連結技能 (" : "Update linked (") + root.linked-skill-count + ")";
                                 primary: true;
                                 height: 30px;
-                                enabled: !root.skill-sync-busy;
+                                enabled: !root.skill-sync-busy && root.linked-skill-count > 0;
                                 clicked => { root.update-all-skills(); }
                             }
                         }
@@ -3855,9 +3980,32 @@ export component WaystoneWindow inherits Window {
                         min-height: 0px;
                         min-width: 0px;
 
+                        VerticalLayout {
+                        width: clamp(root.width * 0.25, 195px, 320px);
+                        horizontal-stretch: 0;
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        spacing: 7px;
+                        HorizontalLayout {
+                            vertical-stretch: 0;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            Button {
+                                text: (Tr.zh-hk ? "啟用符合的 " : "Enable ") + root.skill-total-matching + (Tr.zh-hk ? " 項" : " matching");
+                                height: 28px;
+                                horizontal-stretch: 1;
+                                enabled: !root.skill-sync-busy && root.skills.length > 0;
+                                clicked => { root.ask-confirm("enable-all", "", Tr.zh-hk ? "啟用符合的技能？" : "Enable matching skills?", Tr.zh-hk ? "將啟用目前篩選條件下的所有技能，並投影至所有已連接的 AI 客戶端。" : "This enables every skill matching the current filters and projects them to all connected AI clients."); }
+                            }
+                            Button {
+                                text: (Tr.zh-hk ? "停用符合的 " : "Disable ") + root.skill-total-matching + (Tr.zh-hk ? " 項" : " matching");
+                                height: 28px;
+                                horizontal-stretch: 1;
+                                enabled: !root.skill-sync-busy && root.skills.length > 0;
+                                clicked => { root.ask-confirm("disable-all", "", Tr.zh-hk ? "停用符合的技能？" : "Disable matching skills?", Tr.zh-hk ? "將停用目前篩選條件下的所有技能，並從 AI 客戶端移除。" : "This disables every skill matching the current filters and removes them from AI clients."); }
+                            }
+                        }
                         ScrollView {
-                            width: clamp(root.width * 0.25, 195px, 320px);
-                            horizontal-stretch: 0;
                             vertical-stretch: 1;
                             min-height: 0px;
                             content-width: self.visible-width;
@@ -3955,6 +4103,7 @@ export component WaystoneWindow inherits Window {
                                 }
                             }
                         }
+                        }
 
                         // Right Skill Inspector
                         skill-inspector := Rectangle {
@@ -4002,7 +4151,7 @@ export component WaystoneWindow inherits Window {
                                         y: (parent.height - self.height) / 2;
                                         clicked => { root.copy-text(root.selected-skill-qname); }
                                     }
-                                    if root.selected-skill-qname != "" : Button {
+                                    if root.selected-skill-url != "" : Button {
                                         text: Tr.zh-hk ? "更新" : "Update";
                                         primary: true;
                                         enabled: !root.skill-sync-busy;
@@ -4020,7 +4169,7 @@ export component WaystoneWindow inherits Window {
                                         text: Tr.zh-hk ? "刪除" : "Delete";
                                         height: 32px;
                                         y: (parent.height - self.height) / 2;
-                                        clicked => { root.delete-skill(root.selected-skill-qname); }
+                                        clicked => { root.ask-confirm("delete-skill", root.selected-skill-qname, Tr.zh-hk ? "刪除技能？" : "Delete skill?", (Tr.zh-hk ? "將從 Waystone 移除：" : "This removes it from Waystone: ") + root.selected-skill-qname); }
                                     }
                                 }
 
@@ -4054,7 +4203,7 @@ export component WaystoneWindow inherits Window {
                                             height: 30px;
                                             clicked => { root.copy-text(root.selected-skill-qname); }
                                         }
-                                        Button {
+                                        if root.selected-skill-url != "" : Button {
                                             text: Tr.zh-hk ? "更新" : "Update";
                                             primary: true;
                                             enabled: !root.skill-sync-busy;
@@ -4069,7 +4218,7 @@ export component WaystoneWindow inherits Window {
                                         if root.selected-skill-deletable : Button {
                                             text: Tr.zh-hk ? "刪除" : "Delete";
                                             height: 30px;
-                                            clicked => { root.delete-skill(root.selected-skill-qname); }
+                                            clicked => { root.ask-confirm("delete-skill", root.selected-skill-qname, Tr.zh-hk ? "刪除技能？" : "Delete skill?", (Tr.zh-hk ? "將從 Waystone 移除：" : "This removes it from Waystone: ") + root.selected-skill-qname); }
                                         }
                                     }
                                 }
@@ -4286,7 +4435,7 @@ export component WaystoneWindow inherits Window {
                         vertical-stretch: 0;
                         spacing: 8px;
                         Text {
-                            text: Tr.zh-hk ? "閘道與活動記錄" : "Gateway & Activity";
+                            text: Tr.zh-hk ? "總覽" : "Overview";
                             font-size: 20px;
                             font-weight: 700;
                             color: root.text-primary;
@@ -4316,6 +4465,129 @@ export component WaystoneWindow inherits Window {
                             padding-right: 14px;
                             spacing: 12px;
 
+                            // Getting Started checklist (first-run onboarding)
+                            if !root.onboarding-dismissed && !(root.connected-agents-count > 0 && root.enabled-plugins-count > 0 && root.audit-logs.length > 0) : Rectangle {
+                                vertical-stretch: 0;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: root.accent-blue;
+                                background: root.info-bg;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 9px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: Tr.zh-hk ? "開始使用 Waystone" : "Getting started with Waystone";
+                                            font-size: 15px;
+                                            font-weight: 700;
+                                            color: root.info-fg;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: Tr.zh-hk ? "不再顯示" : "Dismiss";
+                                            height: 28px;
+                                            clicked => { root.dismiss-onboarding(); }
+                                        }
+                                    }
+                                    Text {
+                                        text: Tr.zh-hk ? "三個步驟，讓你的 AI 透過同一個閘道使用工具與技能。" : "Three steps to give your AI tools and skills through one gateway.";
+                                        font-size: 12px;
+                                        color: root.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: root.connected-agents-count > 0 ? "✓" : "1";
+                                            width: 20px;
+                                            font-weight: 700;
+                                            color: root.connected-agents-count > 0 ? root.ok-fg : root.info-fg;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: Tr.zh-hk ? "連接 AI 客戶端（Claude、Codex、Freebuff…）" : "Connect an AI client (Claude, Codex, Freebuff…)";
+                                            color: root.text-primary;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: Tr.zh-hk ? "前往客戶端" : "Open Clients";
+                                            height: 28px;
+                                            clicked => { root.active-tab = 2; root.rescan-agents(); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: root.enabled-plugins-count > 0 ? "✓" : "2";
+                                            width: 20px;
+                                            font-weight: 700;
+                                            color: root.enabled-plugins-count > 0 ? root.ok-fg : root.info-fg;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: Tr.zh-hk ? "從目錄加入至少一個 MCP 外掛" : "Add at least one MCP plugin from the catalog";
+                                            color: root.text-primary;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: Tr.zh-hk ? "瀏覽外掛" : "Browse Plugins";
+                                            height: 28px;
+                                            clicked => { root.active-tab = 0; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: root.skills-visited ? "✓" : "3";
+                                            width: 20px;
+                                            font-weight: 700;
+                                            color: root.skills-visited ? root.ok-fg : root.info-fg;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: Tr.zh-hk ? "（選用）檢視並啟用技能" : "(Optional) Review and enable skills";
+                                            color: root.text-primary;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: Tr.zh-hk ? "技能庫" : "Open Skills";
+                                            height: 28px;
+                                            clicked => { root.skills-visited = true; root.active-tab = 3; root.search-skills-changed(); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: root.audit-logs.length > 0 ? "✓" : "4";
+                                            width: 20px;
+                                            font-weight: 700;
+                                            color: root.audit-logs.length > 0 ? root.ok-fg : root.info-fg;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: Tr.zh-hk ? "驗證：重新啟動 AI 客戶端，請它執行 search_tools" : "Verify: restart your AI client and ask it to run search_tools";
+                                            color: root.text-primary;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
                             // Adaptive KPI Strip (4x1 wide, 2x2 compact)
                             if root.width >= 960px : HorizontalLayout {
                                 vertical-stretch: 0;
@@ -4323,9 +4595,9 @@ export component WaystoneWindow inherits Window {
                                 GatewayStatPair {
                                     title1: Tr.zh-hk ? "AI 客戶端" : "AI CLIENTS";
                                     value1: root.connected-agents-count + " / " + root.installed-agents-count;
-                                    sub1: Tr.zh-hk ? "本機已連接" : "Connected on PC";
+                                    sub1: Tr.zh-hk ? "本機已連接" : "Connected";
                                     accent1: root.accent-blue;
-                                    title2: Tr.zh-hk ? "已啟用伺服器" : "ACTIVE SERVERS";
+                                    title2: Tr.zh-hk ? "已啟用外掛" : "ACTIVE PLUGINS";
                                     value2: root.enabled-plugins-count + " / " + root.total-plugins-count;
                                     sub2: root.running-children-count + (Tr.zh-hk ? " 個常駐子行程" : " warm children");
                                     accent2: root.accent-emerald;
@@ -4341,7 +4613,7 @@ export component WaystoneWindow inherits Window {
                                     sub1: Tr.zh-hk ? "按需探索・零負擔" : "Zero-bloat discovery";
                                     accent1: #8b5cf6;
                                     title2: Tr.zh-hk ? "技能庫" : "SKILLS CATALOG";
-                                    value2: root.indexed-skills-count + "";
+                                    value2: root.enabled-skills-count + " / " + root.indexed-skills-count;
                                     sub2: root.skill-owners-count + (Tr.zh-hk ? " 位作者 · " : " owners · ") + root.ram-usage-mb;
                                     accent2: #f59e0b;
                                     card-bg: root.card-bg;
@@ -4357,9 +4629,9 @@ export component WaystoneWindow inherits Window {
                                 GatewayStatPair {
                                     title1: Tr.zh-hk ? "AI 客戶端" : "AI CLIENTS";
                                     value1: root.connected-agents-count + " / " + root.installed-agents-count;
-                                    sub1: Tr.zh-hk ? "本機已連接" : "Connected on PC";
+                                    sub1: Tr.zh-hk ? "本機已連接" : "Connected";
                                     accent1: root.accent-blue;
-                                    title2: Tr.zh-hk ? "已啟用伺服器" : "ACTIVE SERVERS";
+                                    title2: Tr.zh-hk ? "已啟用外掛" : "ACTIVE PLUGINS";
                                     value2: root.enabled-plugins-count + " / " + root.total-plugins-count;
                                     sub2: root.running-children-count + (Tr.zh-hk ? " 個常駐子行程" : " warm children");
                                     accent2: root.accent-emerald;
@@ -4375,7 +4647,7 @@ export component WaystoneWindow inherits Window {
                                     sub1: Tr.zh-hk ? "按需探索・零負擔" : "Zero-bloat discovery";
                                     accent1: #8b5cf6;
                                     title2: Tr.zh-hk ? "技能庫" : "SKILLS CATALOG";
-                                    value2: root.indexed-skills-count + "";
+                                    value2: root.enabled-skills-count + " / " + root.indexed-skills-count;
                                     sub2: root.skill-owners-count + (Tr.zh-hk ? " 位作者 · " : " owners · ") + root.ram-usage-mb;
                                     accent2: #f59e0b;
                                     card-bg: root.card-bg;
@@ -4486,7 +4758,7 @@ export component WaystoneWindow inherits Window {
                                         color: root.text-primary;
                                     }
                                     if root.audit-logs.length == 0 : Text {
-                                        text: Tr.zh-hk ? "暫無工具或技能呼叫記錄。" : "No tool or skill calls recorded yet.";
+                                        text: Tr.zh-hk ? "暫無記錄。連接 AI 客戶端後，請它執行 search_tools 即可在此看到活動。" : "No activity yet. Connect a client and ask it to run search_tools to see calls here.";
                                         font-size: 12px;
                                         color: root.text-dim;
                                     }
@@ -4499,13 +4771,20 @@ export component WaystoneWindow inherits Window {
                                             padding: 8px;
                                             spacing: 10px;
                                             min-width: 0px;
+                                            Text {
+                                                text: log.ts;
+                                                width: 108px;
+                                                color: root.text-dim;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
                                             Badge {
                                                 text: log.kind;
                                                 bg: log.ok ? root.info-bg : root.err-bg;
                                                 fg: log.ok ? root.info-fg : root.err-fg;
                                             }
                                             Text {
-                                                text: log.target;
+                                                text: log.plugin != "" ? (log.plugin + " · " + log.target) : log.target;
                                                 color: root.text-primary;
                                                 horizontal-stretch: 1;
                                                 min-width: 0px;
@@ -4896,22 +5175,6 @@ export component WaystoneWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             clicked => { root.test-chrome-launch(); }
                                         }
-                                        Button {
-                                            text: Tr.zh-hk ? "儲存設定" : "Save Settings";
-                                            primary: true;
-                                            height: 30px;
-                                            y: (parent.height - self.height) / 2;
-                                            clicked => {
-                                                root.save-settings(
-                                                    root.setting-port,
-                                                    root.setting-idle-secs,
-                                                    root.setting-minimize-to-tray,
-                                                    root.setting-launch-on-startup,
-                                                    root.setting-chrome-path,
-                                                    root.setting-data-dir
-                                                );
-                                            }
-                                        }
                                     }
                                     if root.width < 920px : VerticalLayout {
                                         spacing: 8px;
@@ -4932,21 +5195,6 @@ export component WaystoneWindow inherits Window {
                                                 text: Tr.zh-hk ? "測試 Chrome" : "Test Chrome";
                                                 height: 30px;
                                                 clicked => { root.test-chrome-launch(); }
-                                            }
-                                            Button {
-                                                text: Tr.zh-hk ? "儲存設定" : "Save Settings";
-                                                primary: true;
-                                                height: 30px;
-                                                clicked => {
-                                                    root.save-settings(
-                                                        root.setting-port,
-                                                        root.setting-idle-secs,
-                                                        root.setting-minimize-to-tray,
-                                                        root.setting-launch-on-startup,
-                                                        root.setting-chrome-path,
-                                                        root.setting-data-dir
-                                                    );
-                                                }
                                             }
                                         }
                                     }
@@ -4977,8 +5225,8 @@ export component WaystoneWindow inherits Window {
                                     }
                                     Text {
                                         text: Tr.zh-hk
-                                            ? "你亦可於個別伺服器的「檢查與測試」抽屜開啟「唯讀安全模式」或逐一停用／鎖定特定工具。"
-                                            : "You can also enable Read-Only Safe Mode per server or toggle/lock individual tools in Inspect & Test.";
+                                            ? "你亦可於個別外掛的「檢查與測試」抽屜開啟「唯讀安全模式」或逐一停用／鎖定特定工具。"
+                                            : "You can also enable Read-Only Safe Mode per plugin or toggle/lock individual tools in Inspect & Test.";
                                         font-size: 11.5px;
                                         color: root.text-muted;
                                         wrap: word-wrap;
@@ -5027,11 +5275,13 @@ export component WaystoneWindow inherits Window {
                                             clicked => { root.check-for-updates(); }
                                         }
                                         if root.width >= 940px && root.update-available : Button {
-                                            text: Tr.zh-hk ? "下載並安裝" : "Download & Install";
+                                            text: root.update-downloading
+                                                ? (Tr.zh-hk ? "下載中..." : "Downloading...")
+                                                : (Tr.zh-hk ? "下載並安裝" : "Download & Install");
                                             primary: true;
                                             height: 32px;
                                             y: (parent.height - self.height) / 2;
-                                            enabled: !root.update-busy;
+                                            enabled: !root.update-busy && !root.update-downloading;
                                             clicked => { root.download-and-install-update(); }
                                         }
                                     }
@@ -5048,10 +5298,12 @@ export component WaystoneWindow inherits Window {
                                             clicked => { root.check-for-updates(); }
                                         }
                                         if root.update-available : Button {
-                                            text: Tr.zh-hk ? "下載並安裝" : "Download & Install";
+                                            text: root.update-downloading
+                                                ? (Tr.zh-hk ? "下載中..." : "Downloading...")
+                                                : (Tr.zh-hk ? "下載並安裝" : "Download & Install");
                                             primary: true;
                                             height: 32px;
-                                            enabled: !root.update-busy;
+                                            enabled: !root.update-busy && !root.update-downloading;
                                             clicked => { root.download-and-install-update(); }
                                         }
                                     }
@@ -5062,6 +5314,69 @@ export component WaystoneWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // GENERIC CONFIRMATION MODAL (destructive / bulk actions)
+    // =========================================================================
+    if root.confirm-visible : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #00000099;
+
+        TouchArea {}
+
+        Rectangle {
+            width: min(440px, parent.width - 48px);
+            height: confirm-col.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: root.warn-fg;
+            background: root.card-bg;
+
+            confirm-col := VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+                Text {
+                    text: root.confirm-title;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: root.text-primary;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.confirm-message;
+                    font-size: 12px;
+                    color: root.text-muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button {
+                        text: Tr.zh-hk ? "取消" : "Cancel";
+                        height: 32px;
+                        clicked => { root.confirm-visible = false; }
+                    }
+                    Button {
+                        text: Tr.zh-hk ? "確認" : "Confirm";
+                        primary: true;
+                        height: 32px;
+                        clicked => {
+                            root.confirm-visible = false;
+                            if (root.confirm-action == "delete-server") { root.delete-custom-plugin(root.confirm-payload); }
+                            if (root.confirm-action == "delete-skill") { root.delete-skill(root.confirm-payload); }
+                            if (root.confirm-action == "enable-all") { root.set-all-skills-active(true); }
+                            if (root.confirm-action == "disable-all") { root.set-all-skills-active(false); }
                         }
                     }
                 }

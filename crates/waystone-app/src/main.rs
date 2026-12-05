@@ -6,7 +6,7 @@ mod stdio_bridge;
 mod tray;
 mod updater;
 
-pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.5";
+pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.8";
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use std::time::Duration;
 use waystone_core::{AppConfig, Database, SecretVault};
 use waystone_mcp::McpGateway;
 use waystone_skills::{
-    start_skill_watcher, sync_skill_directories, update_all_linked_skills_with_token,
+    start_skill_watcher_with_callback, sync_skill_directories, update_all_linked_skills_with_token,
 };
 
 fn main() -> Result<()> {
@@ -45,9 +45,11 @@ fn main() -> Result<()> {
 
     let mut config = AppConfig::load_or_default();
     if let Some(p) = port_override {
-        config.port = p;
+        config.runtime_port_override = Some(p);
     }
-    let port = config.port;
+    // Pin the port actually bound for this run; Settings edits only change the saved port.
+    config.runtime_port_override = Some(config.effective_port());
+    let port = config.effective_port();
 
     // Single-instance check for GUI mode: if Waystone is already running on this port,
     // ask it to restore & focus its window in the Taskbar and exit cleanly.
@@ -66,11 +68,72 @@ fn main() -> Result<()> {
     let db = Database::open_default()?;
     let vault = SecretVault::open_default()?;
     let _ = sync_skill_directories(&db, &config.watched_skill_dirs);
-    let skill_watcher = start_skill_watcher(db.clone(), config.watched_skill_dirs.clone());
+    let _ = db.apply_skill_overrides(&config.skill_overrides);
     let startup_links = config.linked_skill_urls.clone();
 
+    let watched_dirs = config.watched_skill_dirs.clone();
     let gateway = McpGateway::new(db, config, vault)?;
+
+    // One-time migration: nothing is enabled unless the user enabled it.
+    {
+        let cfg = gateway.config_snapshot();
+        if !cfg.skills_default_off_applied {
+            if let Ok(off) = gateway
+                .db()
+                .disable_skills_without_true_override(&cfg.skill_overrides)
+            {
+                if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+                    for q in &off {
+                        let _ = waystone_skills::unproject_all_for_skill(gateway.db(), q);
+                    }
+                }
+            }
+            let _ = gateway.update_config(|c| c.skills_default_off_applied = true);
+        }
+    }
+
+    // Keep the user's skill enable/disable choices when the file watcher re-indexes folders.
+    let skill_watcher = {
+        let gw_w = Arc::clone(&gateway);
+        start_skill_watcher_with_callback(
+            gateway.db().clone(),
+            watched_dirs,
+            Some(Arc::new(move || {
+                let cfg = gw_w.config_snapshot();
+                let enabled_ids = gw_w.enabled_plugin_ids();
+                let _ = gw_w
+                    .db()
+                    .apply_skill_overrides_for_enabled_plugins(&cfg.skill_overrides, &enabled_ids);
+                gw_w.notify_ui_refresh();
+            })),
+        )
+    };
+
     if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+        // Restore/repair the Waystone entry of every client the user connected
+        // (changed port, moved exe, entry removed) before syncing guidance files.
+        if let Ok(exe) = std::env::current_exe() {
+            let cfg = gateway.config_snapshot();
+            let actions =
+                waystone_agents::heal_connected_agents(&cfg, &gateway.enabled_manifests(), &exe);
+            let mark: Vec<String> = actions
+                .iter()
+                .filter(|(_, a)| *a == waystone_agents::HealAction::MarkConnected)
+                .map(|(k, _)| k.as_str().to_string())
+                .collect();
+            for (kind, action) in &actions {
+                if let waystone_agents::HealAction::Rewritten(why) = action {
+                    tracing::info!("Healed client {}: {why}", kind.as_str());
+                }
+            }
+            if !mark.is_empty() {
+                let _ = gateway.update_config(|c| {
+                    for k in &mark {
+                        c.agent_prefs.entry(k.clone()).or_default().connected = Some(true);
+                    }
+                });
+            }
+        }
         let gw_sync = Arc::clone(&gateway);
         gateway.set_on_plugins_changed(move || {
             let _ = waystone_agents::sync_connected_agent_routers(
@@ -97,6 +160,10 @@ fn main() -> Result<()> {
     let gw_srv = Arc::clone(&gateway);
     let handles = rt.block_on(async move {
         gw_srv.spawn_idle_reaper();
+        {
+            let gw_warm = Arc::clone(&gw_srv);
+            tokio::spawn(async move { gw_warm.warm_keep_warm_plugins().await });
+        }
         if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
             let gw_proj = Arc::clone(&gw_srv);
             tokio::task::spawn_blocking(move || {
@@ -131,14 +198,32 @@ fn main() -> Result<()> {
         }
         if !startup_links.is_empty() {
             let db_bg = gw_srv.db().clone();
+            let gw_links = Arc::clone(&gw_srv);
             let gh_tok = gw_srv.github_token();
             tokio::spawn(async move {
                 let _ = update_all_linked_skills_with_token(&db_bg, &startup_links, gh_tok.as_deref())
                     .await;
+                let _ = db_bg.apply_skill_overrides_for_enabled_plugins(
+                    &gw_links.config_snapshot().skill_overrides,
+                    &gw_links.enabled_plugin_ids(),
+                );
+                gw_links.notify_ui_refresh();
             });
         }
         waystone_server::serve_localhost(gw_srv, port).await
-    })?;
+    });
+    let handles = match handles {
+        Ok(h) => h,
+        Err(err) => {
+            platform::show_fatal_error(
+                "Waystone could not start",
+                &format!(
+                    "Waystone could not listen on 127.0.0.1:{port}.\n\n{err}\n\nAnother program is probably using this port. Close it, or start Waystone with --port <number> / change the port in config.toml."
+                ),
+            );
+            return Err(err);
+        }
+    };
 
     if mode == "daemon" {
         let _keep_watcher_alive = skill_watcher;
@@ -187,7 +272,28 @@ fn try_activate_existing_instance(port: u16) -> bool {
             return false;
         }
         let show_url = format!("http://127.0.0.1:{port}/app/show");
-        let _ = client.post(&show_url).send().await;
-        true
+        match client.post(&show_url).send().await {
+            Ok(resp) => {
+                let headless = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("headless").and_then(|h| h.as_bool()))
+                    .unwrap_or(false);
+                if headless {
+                    // A windowless daemon owns the port: stop it and start the real app.
+                    let down = format!("http://127.0.0.1:{port}/app/shutdown");
+                    let _ = client.post(&down).send().await;
+                    for _ in 0..25 {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if client.get(&health_url).send().await.is_err() {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Err(_) => true,
+        }
     })
 }

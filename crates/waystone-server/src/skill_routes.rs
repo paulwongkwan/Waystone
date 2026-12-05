@@ -217,6 +217,10 @@ async fn add_skill_link_handler(
                     cfg.linked_skill_urls.push(url.clone());
                 }
             });
+            let _ = state
+                .gateway
+                .db()
+                .apply_skill_overrides(&state.gateway.config_snapshot().skill_overrides);
             (StatusCode::OK, Json(report)).into_response()
         }
         Err(err) => (
@@ -245,7 +249,13 @@ async fn update_skills_handler(
     let gh_tok = state.gateway.github_token();
     if let Some(name) = qname {
         match update_single_skill_with_token(state.gateway.db(), &name, gh_tok.as_deref()).await {
-            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Ok(res) => {
+                let _ = state
+                    .gateway
+                    .db()
+                    .apply_skill_overrides(&state.gateway.config_snapshot().skill_overrides);
+                (StatusCode::OK, Json(res)).into_response()
+            }
             Err(err) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": err.to_string() })),
@@ -261,7 +271,13 @@ async fn update_skills_handler(
         )
         .await
         {
-            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Ok(res) => {
+                let _ = state
+                    .gateway
+                    .db()
+                    .apply_skill_overrides(&state.gateway.config_snapshot().skill_overrides);
+                (StatusCode::OK, Json(res)).into_response()
+            }
             Err(err) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": err.to_string() })),
@@ -329,7 +345,7 @@ async fn delete_skill_handler(
             .into_response();
     }
 
-    if let Some(ref src_url) = detail.source_url {
+    let remove_url = detail.source_url.as_ref().and_then(|src_url| {
         let still_used = state
             .gateway
             .db()
@@ -340,13 +356,19 @@ async fn delete_skill_handler(
                     .any(|item| item.source_url.eq_ignore_ascii_case(src_url))
             })
             .unwrap_or(false);
-        if !still_used {
-            let _ = state.gateway.update_config(|cfg| {
-                cfg.linked_skill_urls
-                    .retain(|u| !u.eq_ignore_ascii_case(src_url));
-            });
+        if still_used {
+            None
+        } else {
+            Some(src_url.clone())
         }
-    }
+    });
+    let _ = state.gateway.update_config(|cfg| {
+        cfg.skill_overrides.remove(&detail.qualified_name);
+        if let Some(ref src_url) = remove_url {
+            cfg.linked_skill_urls
+                .retain(|u| !u.eq_ignore_ascii_case(src_url));
+        }
+    });
 
     let freshness = state.gateway.db().bump_catalog_revision(None).ok();
     (

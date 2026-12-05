@@ -986,6 +986,8 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // =========================================================================
     // 5. Skill MCP Meta-Tools & Resources Edge Cases
     // =========================================================================
+    // Folder skills start disabled by default; the user enables this one explicitly.
+    gw.db().set_skill_available("mock-owner/sidecar-skill", true).unwrap();
     let s_uncat = agent
         .meta_call(
             "search_skills",

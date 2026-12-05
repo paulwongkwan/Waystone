@@ -146,6 +146,7 @@ pub struct McpGateway {
     approval_tx: RwLock<Option<mpsc::UnboundedSender<PendingToolApproval>>>,
     on_plugins_changed: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     plugins_changed_tx: broadcast::Sender<()>,
+    persist_config: bool,
 }
 
 impl McpGateway {
@@ -154,6 +155,7 @@ impl McpGateway {
         let oauth = OAuthManager::new(vault.clone());
         let job = WindowsJobObject::new().ok();
         let (plugins_changed_tx, _) = broadcast::channel(64);
+        let persist_config = !db.is_in_memory() || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
 
         let gw = Arc::new(Self {
             db,
@@ -169,6 +171,7 @@ impl McpGateway {
             approval_tx: RwLock::new(None),
             on_plugins_changed: RwLock::new(None),
             plugins_changed_tx,
+            persist_config,
         });
 
         {
@@ -177,6 +180,14 @@ impl McpGateway {
             let active_ids: Vec<String> = manifests.iter().map(|m| m.id.clone()).collect();
             let _ = gw.db.prune_removed_plugin_tools(&active_ids);
             let _ = sync_bundled_plugin_skills(&gw.db, &cfg, &manifests);
+            let enabled_ids: Vec<String> = manifests
+                .iter()
+                .filter(|m| cfg.is_plugin_enabled(&m.id, m.default_enabled))
+                .map(|m| m.id.clone())
+                .collect();
+            let _ = gw
+                .db
+                .apply_skill_overrides_for_enabled_plugins(&cfg.skill_overrides, &enabled_ids);
         }
 
         Ok(gw)
@@ -380,6 +391,11 @@ impl McpGateway {
         self.plugins_changed_tx.subscribe()
     }
 
+    /// Wakes UI subscribers (lists refresh) without re-syncing agent files or projections.
+    pub fn notify_ui_refresh(&self) {
+        let _ = self.plugins_changed_tx.send(());
+    }
+
     pub fn notify_plugins_changed(&self) {
         let _ = self.plugins_changed_tx.send(());
         let cb = self.on_plugins_changed.read().unwrap().clone();
@@ -408,6 +424,11 @@ impl McpGateway {
         self.vault.get("secret:github:GITHUB_PAT")
     }
 
+    /// False for gateways on a throw-away in-memory DB (tests): they never touch the real config file.
+    pub fn persists_config(&self) -> bool {
+        self.persist_config
+    }
+
     pub fn config_snapshot(&self) -> AppConfig {
         self.config.read().unwrap().clone()
     }
@@ -416,10 +437,16 @@ impl McpGateway {
     where
         F: FnOnce(&mut AppConfig),
     {
-        let mut cfg = self.config.write().unwrap();
-        f(&mut cfg);
-        cfg.save()?;
-        Ok(cfg.clone())
+        // Transactional: mutate a copy, persist it, and only then publish it in memory,
+        // so a failed save never leaves the UI showing state that is not on disk.
+        let mut guard = self.config.write().unwrap();
+        let mut next = guard.clone();
+        f(&mut next);
+        if self.persist_config {
+            next.save()?;
+        }
+        *guard = next.clone();
+        Ok(next)
     }
 
     pub fn all_manifests(&self) -> Vec<PluginManifest> {
@@ -1025,7 +1052,17 @@ impl McpGateway {
             let entry = cfg.plugins.entry(plugin_id.to_string()).or_default();
             entry.enabled = enabled;
         })?;
-        self.db.set_plugin_skills_availability(plugin_id, enabled)?;
+        // Skills are never enabled implicitly: disabling a plugin switches its skills off
+        // (explicit `true` choices stay recorded); enabling it only restores those explicit choices.
+        self.db.set_plugin_skills_availability(plugin_id, false)?;
+        if enabled {
+            let overrides = self.config.read().unwrap().skill_overrides.clone();
+            for q in self.db.list_plugin_skill_qnames(plugin_id).unwrap_or_default() {
+                if overrides.get(&q) == Some(&true) {
+                    let _ = self.db.set_skill_available(&q, true);
+                }
+            }
+        }
         self.db.bump_catalog_revision(None)?;
 
         if !enabled {
@@ -1075,17 +1112,21 @@ impl McpGateway {
                 let cfg = gw.config_snapshot();
                 let ttl = Duration::from_secs(cfg.idle_timeout_secs.max(30));
                 let mut to_stop = Vec::new();
+                let mut to_respawn = Vec::new();
                 {
                     let mut pool = gw.stdio_pool.lock().await;
                     let ids: Vec<String> = pool.keys().cloned().collect();
                     for id in ids {
                         let keep_warm = cfg.plugins.get(&id).map(|c| c.keep_warm).unwrap_or(false);
-                        if keep_warm {
-                            continue;
-                        }
+                        let enabled = cfg.plugins.get(&id).map(|c| c.enabled).unwrap_or(false);
                         if let Some(entry) = pool.get(&id) {
-                            if entry.last_used.elapsed() >= ttl || !entry.client.is_alive().await {
+                            let alive = entry.client.is_alive().await;
+                            let expired = !keep_warm && entry.last_used.elapsed() >= ttl;
+                            if !alive || expired {
                                 if let Some(removed) = pool.remove(&id) {
+                                    if !alive && keep_warm && enabled {
+                                        to_respawn.push(id.clone());
+                                    }
                                     to_stop.push((id, removed));
                                 }
                             }
@@ -1093,11 +1134,38 @@ impl McpGateway {
                     }
                 }
                 for (id, entry) in to_stop {
-                    tracing::info!("Idle-reaping stdio MCP plugin `{id}` to free RAM");
+                    tracing::info!("Stopping stdio MCP plugin `{id}` (idle or exited)");
                     entry.client.shutdown().await;
+                }
+                for id in to_respawn {
+                    tracing::info!("Respawning keep-warm stdio MCP plugin `{id}`");
+                    let _ = gw.refresh_plugin_tools(&id).await;
                 }
             }
         });
+    }
+
+    /// Starts every enabled stdio server flagged `keep_warm` (used at startup and by the UI).
+    pub async fn warm_keep_warm_plugins(&self) {
+        let cfg = self.config_snapshot();
+        let ids: Vec<String> = self
+            .all_manifests()
+            .into_iter()
+            .filter(|m| matches!(m.runtime, PluginRuntime::Stdio { .. }))
+            .filter(|m| {
+                cfg.plugins
+                    .get(&m.id)
+                    .map(|c| c.enabled && c.keep_warm)
+                    .unwrap_or(false)
+            })
+            .map(|m| m.id)
+            .collect();
+        for id in ids {
+            if let Err(err) = self.refresh_plugin_tools(&id).await {
+                tracing::warn!("Keep-warm start of `{id}` failed: {err}");
+                self.plugin_errors.write().unwrap().insert(id, err.to_string());
+            }
+        }
     }
 
     pub async fn running_stdio_count(&self) -> usize {
@@ -3901,5 +3969,84 @@ for line in sys.stdin:
             gw.active_plugin_oauth_account("google-gmail").as_deref(),
             Some("personal")
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn disabled_skill_override_survives_restart_and_plugin_toggle() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let db = Database::open_path(&dir.path().join("waystone.db")).unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.plugins.entry("stripe".into()).or_default().enabled = true;
+        cfg.skill_overrides
+            .insert("stripe/stripe-best-practices".into(), false);
+
+        let gw1 = McpGateway::new(db.clone(), cfg.clone(), vault.clone()).unwrap();
+        let skill = gw1
+            .skills()
+            .get_skill("stripe/stripe-best-practices", false, false)
+            .unwrap()
+            .unwrap();
+        assert!(!skill.available);
+
+        // Simulate toggling plugin off and back on — disabled override must persist
+        gw1.set_plugin_enabled("stripe", false).await.unwrap();
+        gw1.set_plugin_enabled("stripe", true).await.unwrap();
+        let after_toggle = gw1
+            .skills()
+            .get_skill("stripe/stripe-best-practices", false, false)
+            .unwrap()
+            .unwrap();
+        assert!(!after_toggle.available);
+
+        // Simulate restart / reinstall with same config & db
+        let reloaded_cfg = gw1.config_snapshot();
+        let gw2 = McpGateway::new(db, reloaded_cfg, vault).unwrap();
+        let after_restart = gw2
+            .skills()
+            .get_skill("stripe/stripe-best-practices", false, false)
+            .unwrap()
+            .unwrap();
+        assert!(!after_restart.available);
+    }
+
+    #[tokio::test]
+    async fn in_memory_gateway_never_persists_config_to_disk() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        std::env::remove_var("WAYSTONE_DATA_DIR");
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+        assert!(!gw.persists_config());
+        gw.update_config(|c| c.dark_mode = false).unwrap();
+        assert!(!gw.config_snapshot().dark_mode);
     }
 }

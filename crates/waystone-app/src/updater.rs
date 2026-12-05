@@ -254,7 +254,27 @@ pub fn launch_installer(path: &Path) -> Result<()> {
             .spawn()
             .with_context(|| format!("Failed opening installer image {}", path.display()))?;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        // Delegate to explorer.exe so the installer starts outside Waystone's process tree,
+        // falling back to a detached process group if Explorer cannot be spawned.
+        if std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .is_err()
+        {
+            std::process::Command::new(path)
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+                .spawn()
+                .with_context(|| format!("Failed launching installer {}", path.display()))?;
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         std::process::Command::new(path)
             .spawn()

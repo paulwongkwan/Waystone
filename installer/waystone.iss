@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0-beta.5"
+  #define MyAppVersion "0.1.0-beta.8"
 #endif
 
 [Setup]
@@ -57,7 +57,7 @@ procedure StopRunningWaystone();
 var
   ResultCode: Integer;
 begin
-  Exec('taskkill.exe', '/F /T /IM waystone.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM waystone.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
 end;
 

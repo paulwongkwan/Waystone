@@ -40,6 +40,9 @@ pub struct AgentPreference {
     pub install_router_skill: bool,
     #[serde(default)]
     pub guidance_mode: Option<AgentGuidanceMode>,
+    /// Whether the user connected this client through Waystone (None = unknown/legacy).
+    #[serde(default)]
+    pub connected: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,16 +67,26 @@ pub struct AppConfig {
     pub confirm_write_tools: bool,
     #[serde(default)]
     pub agent_guidance_mode: AgentGuidanceMode,
-    #[serde(default)]
+    #[serde(default = "default_skill_dirs")]
     pub watched_skill_dirs: Vec<String>,
     #[serde(default)]
     pub linked_skill_urls: Vec<String>,
+    #[serde(default)]
+    pub skill_overrides: BTreeMap<String, bool>,
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginUserConfig>,
     #[serde(default)]
     pub custom_plugins: Vec<PluginManifest>,
     #[serde(default)]
     pub agent_prefs: BTreeMap<String, AgentPreference>,
+    #[serde(default)]
+    pub onboarding_dismissed: bool,
+    /// One-time migration marker: skills are off unless the user enabled them.
+    #[serde(default)]
+    pub skills_default_off_applied: bool,
+    /// Runtime-only port override (--port); never persisted.
+    #[serde(skip)]
+    pub runtime_port_override: Option<u16>,
 }
 
 fn default_port() -> u16 {
@@ -112,9 +125,13 @@ impl Default for AppConfig {
             agent_guidance_mode: AgentGuidanceMode::SkillOnly,
             watched_skill_dirs: default_skill_dirs(),
             linked_skill_urls: Vec::new(),
+            skill_overrides: BTreeMap::new(),
             plugins: BTreeMap::new(),
             custom_plugins: Vec::new(),
             agent_prefs: BTreeMap::new(),
+            onboarding_dismissed: false,
+            skills_default_off_applied: false,
+            runtime_port_override: None,
         }
     }
 }
@@ -201,6 +218,19 @@ pub fn waystone_data_dir() -> PathBuf {
     dir
 }
 
+static LAST_LOAD_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_last_load_error(msg: String) {
+    if let Ok(mut g) = LAST_LOAD_ERROR.lock() {
+        *g = Some(msg);
+    }
+}
+
+/// Takes (and clears) the message describing a config load failure, if any.
+pub fn take_last_load_error() -> Option<String> {
+    LAST_LOAD_ERROR.lock().ok().and_then(|mut g| g.take())
+}
+
 pub fn default_skill_dirs() -> Vec<String> {
     let mut dirs = vec![waystone_data_dir().join("skills").to_string_lossy().into_owned()];
     if let Some(home) = home_dir() {
@@ -223,25 +253,61 @@ impl AppConfig {
     }
 
     pub fn load_or_default() -> Self {
-        let path = Self::config_path();
-        Self::load_from_path(&path).unwrap_or_else(|_| {
-            let cfg = Self::default();
-            let _ = cfg.save_to_path(&path);
-            cfg
-        })
+        Self::load_or_default_at(&Self::config_path())
     }
 
+    /// Loads the config at `path`. A missing file restores from `config.toml.bak` when present;
+    /// an unreadable file is preserved as `.corrupt-<ts>` and recovered from the backup if possible.
+    /// Existing user data is never overwritten with defaults.
+    pub fn load_or_default_at(path: &Path) -> Self {
+        let bak = path.with_extension("toml.bak");
+        if !path.exists() {
+            if let Ok(cfg) = Self::load_from_path(&bak) {
+                let _ = cfg.save_to_path(path);
+                return cfg;
+            }
+            let cfg = Self::default();
+            let _ = cfg.save_to_path(path);
+            return cfg;
+        }
+        match Self::load_from_path(path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_extension(format!("toml.corrupt-{stamp}"));
+                let _ = std::fs::copy(path, &backup);
+                tracing::error!("config.toml unreadable ({err:#}); copy at {}", backup.display());
+                if let Ok(cfg) = Self::load_from_path(&bak) {
+                    set_last_load_error(format!(
+                        "Settings file could not be read ({err}). Restored your last good settings from the automatic backup; the damaged file was kept at {}.",
+                        backup.display()
+                    ));
+                    // Do not overwrite the unreadable file until the user changes something.
+                    return cfg;
+                }
+                set_last_load_error(format!(
+                    "Settings file could not be read ({err}). A copy was saved to {}. Using defaults for this session.",
+                    backup.display()
+                ));
+                Self::default()
+            }
+        }
+    }
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config at {}", path.display()))?;
-        let mut cfg: Self = toml::from_str(&text)
+        let cfg: Self = toml::from_str(&text)
             .with_context(|| format!("Failed to parse config TOML at {}", path.display()))?;
-        if cfg.watched_skill_dirs.is_empty() {
-            cfg.watched_skill_dirs = default_skill_dirs();
-        }
         Ok(cfg)
     }
 
+    /// Port the gateway actually listens on (honours the runtime-only `--port` override).
+    pub fn effective_port(&self) -> u16 {
+        self.runtime_port_override.unwrap_or(self.port)
+    }
     pub fn save(&self) -> Result<()> {
         self.save_to_path(&Self::config_path())
     }
@@ -252,9 +318,15 @@ impl AppConfig {
         }
         let content = toml::to_string_pretty(self)?;
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, content)?;
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        if path.is_file() {
+            // Keep the previous good config so it can be restored after a bad write.
+            let _ = std::fs::copy(path, path.with_extension("toml.bak"));
+        }
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
         }
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -277,6 +349,10 @@ impl AppConfig {
             }
         }
         self.agent_guidance_mode
+    }
+
+    pub fn skill_override(&self, qualified_name: &str) -> Option<bool> {
+        self.skill_overrides.get(qualified_name).copied()
     }
 }
 
@@ -400,6 +476,7 @@ install_router_skill = false
                 transport: AgentTransport::Http,
                 install_router_skill: true,
                 guidance_mode: Some(AgentGuidanceMode::SkillAndRule),
+                connected: None,
             },
         );
         per_client.agent_prefs.insert(
@@ -408,6 +485,7 @@ install_router_skill = false
                 transport: AgentTransport::Http,
                 install_router_skill: false,
                 guidance_mode: Some(AgentGuidanceMode::None),
+                connected: None,
             },
         );
         assert_eq!(
@@ -428,5 +506,79 @@ install_router_skill = false
             reloaded.effective_guidance_mode(AgentKind::Codex),
             AgentGuidanceMode::None
         );
+    }
+
+    #[test]
+    fn skill_overrides_default_empty_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Legacy TOML without `skill_overrides`
+        std::fs::write(&cfg_path, "port = 47200\n").unwrap();
+        let legacy = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert!(legacy.skill_overrides.is_empty());
+        assert_eq!(legacy.skill_override("stripe/stripe-best-practices"), None);
+
+        let mut cfg = AppConfig::default();
+        cfg.skill_overrides
+            .insert("stripe/stripe-best-practices".into(), false);
+        cfg.skill_overrides
+            .insert("github/gh-cli".into(), true);
+        cfg.save_to_path(&cfg_path).unwrap();
+
+        let loaded = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(
+            loaded.skill_override("stripe/stripe-best-practices"),
+            Some(false)
+        );
+        assert_eq!(loaded.skill_override("github/gh-cli"), Some(true));
+        assert_eq!(loaded.skill_override("other/missing"), None);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_not_overwritten_and_empty_watch_dirs_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "port = [not valid").unwrap();
+        assert!(AppConfig::load_from_path(&cfg_path).is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.watched_skill_dirs.clear();
+        cfg.save_to_path(&cfg_path).unwrap();
+        let loaded = AppConfig::load_from_path(&cfg_path).unwrap();
+        assert!(loaded.watched_skill_dirs.is_empty());
+        assert!(!loaded.onboarding_dismissed);
+
+        let cfg2 = AppConfig {
+            runtime_port_override: Some(1234),
+            ..Default::default()
+        };
+        assert_eq!(cfg2.effective_port(), 1234);
+        cfg2.save_to_path(&cfg_path).unwrap();
+        assert_eq!(AppConfig::load_from_path(&cfg_path).unwrap().port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn missing_or_corrupt_config_is_restored_from_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.plugins.entry("github".into()).or_default().enabled = true;
+        cfg.save_to_path(&path).unwrap();
+        // Second save creates the .bak of the first good file.
+        cfg.save_to_path(&path).unwrap();
+        assert!(path.with_extension("toml.bak").is_file());
+
+        // Corrupt file -> restored from backup, damaged file untouched.
+        std::fs::write(&path, "not [valid").unwrap();
+        let loaded = AppConfig::load_or_default_at(&path);
+        assert!(loaded.plugins["github"].enabled);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not [valid");
+
+        // Missing file -> restored from backup and written back.
+        std::fs::remove_file(&path).unwrap();
+        let loaded = AppConfig::load_or_default_at(&path);
+        assert!(loaded.plugins["github"].enabled);
+        assert!(path.is_file());
     }
 }

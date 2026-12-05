@@ -6,7 +6,7 @@ pub mod secrets;
 
 pub use config::{
     custom_data_dir_override, default_appdata_dir, home_dir, is_zh_hk, set_custom_data_dir,
-    waystone_data_dir, AgentPreference, AppConfig, PluginUserConfig,
+    take_last_load_error, waystone_data_dir, AgentPreference, AppConfig, PluginUserConfig,
 };
 pub use db::{Database, SkillProjectionRecord};
 pub use models::*;

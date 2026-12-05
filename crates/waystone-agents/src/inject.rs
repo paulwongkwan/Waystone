@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 use waystone_core::{AgentGuidanceMode, AgentKind, AgentTransport, AppConfig, PluginManifest};
 
 use crate::detect::{
-    agent_spec, all_agent_kinds, detect_all_agents_with_env, AgentSpec, RouterRuleTarget,
-    WindowsEnvDirs,
+    agent_spec, all_agent_kinds, detect_all_agents_with_env, detect_connected_transport,
+    AgentSpec, RouterRuleTarget, WindowsEnvDirs,
 };
 
 pub const WAYSTONE_RULE_START: &str = "<!-- waystone:rule:start -->";
@@ -392,11 +393,23 @@ fn remove_router_skill(spec: &AgentSpec) -> bool {
     false
 }
 
-fn write_router_artifacts(
+fn router_rule_key(target: &RouterRuleTarget) -> &Path {
+    match target {
+        RouterRuleTarget::AntigravityPlugin { plugin_dir } => plugin_dir.as_path(),
+        RouterRuleTarget::StandaloneFile { path }
+        | RouterRuleTarget::CopilotInstructions { path }
+        | RouterRuleTarget::KiroSteering { path }
+        | RouterRuleTarget::FencedSection { path } => path.as_path(),
+    }
+}
+
+fn write_router_artifacts_with_guards(
     spec: &AgentSpec,
     mode: AgentGuidanceMode,
     config: &AppConfig,
     enabled_plugins: &[PluginManifest],
+    protected_skill_dirs: &HashSet<PathBuf>,
+    protected_rule_keys: &HashSet<PathBuf>,
 ) -> Result<bool> {
     let mut changed = false;
 
@@ -408,7 +421,12 @@ fn write_router_artifacts(
                 changed = true;
             }
         }
-    } else if remove_router_skill(spec) {
+    } else if spec
+        .router_skill_dir
+        .as_ref()
+        .is_some_and(|dir| !protected_skill_dirs.contains(dir))
+        && remove_router_skill(spec)
+    {
         changed = true;
     }
 
@@ -421,7 +439,7 @@ fn write_router_artifacts(
             }
         }
     } else if let Some(target) = &spec.router_rule_target {
-        if remove_router_rule(target) {
+        if !protected_rule_keys.contains(router_rule_key(target)) && remove_router_rule(target) {
             changed = true;
         }
     }
@@ -429,11 +447,24 @@ fn write_router_artifacts(
     Ok(changed)
 }
 
-fn remove_router_artifacts(spec: &AgentSpec) -> bool {
-    let c1 = remove_router_skill(spec);
+fn remove_router_artifacts(
+    spec: &AgentSpec,
+    protected_skill_dirs: &HashSet<PathBuf>,
+    protected_rule_keys: &HashSet<PathBuf>,
+) -> bool {
+    let c1 = if spec
+        .router_skill_dir
+        .as_ref()
+        .is_some_and(|dir| !protected_skill_dirs.contains(dir))
+    {
+        remove_router_skill(spec)
+    } else {
+        false
+    };
     let c2 = spec
         .router_rule_target
         .as_ref()
+        .filter(|target| !protected_rule_keys.contains(router_rule_key(target)))
         .map(remove_router_rule)
         .unwrap_or(false);
     c1 || c2
@@ -508,6 +539,16 @@ pub fn connect_agent_with_env(
                 ws_tbl["args"] = Item::Value(TomlValue::Array(arr));
             }
         }
+        if let Some(tbl) = doc[spec.root_key].as_table_like_mut() {
+            let stale: Vec<String> = tbl
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                .map(|(k, _)| k.to_string())
+                .collect();
+            for k in stale {
+                tbl.remove(&k);
+            }
+        }
         doc[spec.root_key]["waystone"] = Item::Table(ws_tbl);
         atomic_write(&spec.config_path, &doc.to_string())?;
     } else {
@@ -536,12 +577,14 @@ pub fn connect_agent_with_env(
             .with_context(|| format!("`{}` must be a JSON object", spec.root_key))?;
 
         let entry = build_json_entry(kind, exe_path, port, transport);
+        remove_waystone_keys(servers_obj);
         servers_obj.insert("waystone".into(), entry);
         let formatted = serde_json::to_string_pretty(&root_val)?;
         atomic_write(&spec.config_path, &formatted)?;
     }
 
-    write_router_artifacts(&spec, config.effective_guidance_mode(kind), config, enabled_plugins)?;
+    // Guarded sync: never delete shared router files still used by other connected clients.
+    sync_connected_agent_routers_with_report_env(config, enabled_plugins, env)?;
 
     Ok(())
 }
@@ -559,8 +602,17 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
             let raw = raw_file.trim_start_matches('\u{feff}');
             if let Ok(mut doc) = raw.parse::<DocumentMut>() {
                 if let Some(tbl) = doc.get_mut(spec.root_key).and_then(|i| i.as_table_mut()) {
-                    tbl.remove("waystone");
-                    atomic_write(&spec.config_path, &doc.to_string())?;
+                    let stale: Vec<String> = tbl
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                        .map(|(k, _)| k.to_string())
+                        .collect();
+                    if !stale.is_empty() {
+                        for k in stale {
+                            tbl.remove(&k);
+                        }
+                        atomic_write(&spec.config_path, &doc.to_string())?;
+                    }
                 }
             }
         } else {
@@ -571,7 +623,7 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
                     .get_mut(spec.root_key)
                     .and_then(|v| v.as_object_mut())
                 {
-                    if servers.remove("waystone").is_some() {
+                    if remove_waystone_keys(servers) {
                         let formatted = serde_json::to_string_pretty(&val)?;
                         atomic_write(&spec.config_path, &formatted)?;
                     }
@@ -580,7 +632,26 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
         }
     }
 
-    remove_router_artifacts(&spec);
+    let mut protected_skill_dirs = HashSet::new();
+    let mut protected_rule_keys = HashSet::new();
+    for &other in all_agent_kinds() {
+        if other == kind {
+            continue;
+        }
+        let other_spec = agent_spec(other, env);
+        if detect_connected_transport(&other_spec.config_path, other_spec.root_key, other_spec.is_toml)
+            .is_some()
+        {
+            if let Some(dir) = other_spec.router_skill_dir {
+                protected_skill_dirs.insert(dir);
+            }
+            if let Some(target) = other_spec.router_rule_target {
+                protected_rule_keys.insert(router_rule_key(&target).to_path_buf());
+            }
+        }
+    }
+
+    remove_router_artifacts(&spec, &protected_skill_dirs, &protected_rule_keys);
     Ok(())
 }
 
@@ -619,6 +690,29 @@ pub fn sync_connected_agent_routers_with_report_env(
     env: &WindowsEnvDirs,
 ) -> Result<RouterSyncReport> {
     let statuses = detect_all_agents_with_env(config, env, false);
+    let mut wanted_skill_dirs = HashSet::new();
+    let mut wanted_rule_keys = HashSet::new();
+    for kind in all_agent_kinds() {
+        let Some(status) = statuses.iter().find(|s| s.kind == *kind) else {
+            continue;
+        };
+        if !status.connected {
+            continue;
+        }
+        let spec = agent_spec(*kind, env);
+        let mode = config.effective_guidance_mode(*kind);
+        if mode.wants_skill() {
+            if let Some(dir) = spec.router_skill_dir {
+                wanted_skill_dirs.insert(dir);
+            }
+        }
+        if mode.wants_rule() {
+            if let Some(target) = spec.router_rule_target {
+                wanted_rule_keys.insert(router_rule_key(&target).to_path_buf());
+            }
+        }
+    }
+
     let mut report = RouterSyncReport::default();
     for kind in all_agent_kinds() {
         let Some(status) = statuses.iter().find(|s| s.kind == *kind) else {
@@ -628,7 +722,14 @@ pub fn sync_connected_agent_routers_with_report_env(
             continue;
         }
         let spec = agent_spec(*kind, env);
-        if write_router_artifacts(&spec, config.effective_guidance_mode(*kind), config, enabled_plugins)? {
+        if write_router_artifacts_with_guards(
+            &spec,
+            config.effective_guidance_mode(*kind),
+            config,
+            enabled_plugins,
+            &wanted_skill_dirs,
+            &wanted_rule_keys,
+        )? {
             report.changed_agents += 1;
         }
         report.connected_supported += 1;
@@ -684,7 +785,9 @@ fn build_json_entry(
             AgentKind::VsCode
             | AgentKind::ClaudeCode
             | AgentKind::Cursor
-            | AgentKind::ClaudeDesktop => json!({
+            | AgentKind::ClaudeDesktop
+            | AgentKind::FreebuffCli
+            | AgentKind::FreebuffDesktop => json!({
                 "type": "http",
                 "url": url
             }),
@@ -738,12 +841,156 @@ fn backup_if_needed(path: &Path) -> Result<()> {
 
 fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let tmp = Path::new(&format!("{}.waystone.tmp", path.display())).to_path_buf();
-    std::fs::write(&tmp, content)?;
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Removes every case variant of the `waystone` key; returns true when something was removed.
+fn remove_waystone_keys(servers: &mut Map<String, Value>) -> bool {
+    let stale: Vec<String> = servers
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case("waystone"))
+        .cloned()
+        .collect();
+    let any = !stale.is_empty();
+    for k in stale {
+        servers.remove(&k);
+    }
+    any
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealAction {
+    /// Legacy config: client is connected on disk but `connected` was never recorded.
+    MarkConnected,
+    /// The client entry was missing or stale and has been rewritten.
+    Rewritten(String),
+}
+
+fn waystone_entry_matches(
+    spec: &AgentSpec,
+    kind: AgentKind,
+    exe_path: &Path,
+    port: u16,
+    transport: AgentTransport,
+) -> bool {
+    let Ok(raw_file) = std::fs::read_to_string(&spec.config_path) else {
+        return false;
+    };
+    let raw = raw_file.trim_start_matches('\u{feff}');
+    if spec.is_toml {
+        let Ok(doc) = raw.parse::<DocumentMut>() else {
+            return false;
+        };
+        let Some(entry) = doc
+            .get(spec.root_key)
+            .and_then(|t| t.as_table_like())
+            .and_then(|t| {
+                t.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                    .map(|(_, v)| v)
+            })
+            .and_then(|v| v.as_table_like())
+        else {
+            return false;
+        };
+        return match transport {
+            AgentTransport::Http => {
+                entry.get("url").and_then(|v| v.as_str())
+                    == Some(format!("http://127.0.0.1:{port}/mcp").as_str())
+            }
+            AgentTransport::Stdio => {
+                entry.get("command").and_then(|v| v.as_str())
+                    == Some(exe_path.to_string_lossy().as_ref())
+            }
+        };
+    }
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(entry) = val
+        .get(spec.root_key)
+        .and_then(|v| v.as_object())
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                .map(|(_, v)| v)
+        })
+    else {
+        return false;
+    };
+    *entry == build_json_entry(kind, exe_path, port, transport)
+}
+
+/// Startup self-heal: restores or updates the Waystone entry of every client the user
+/// connected (`AgentPreference::connected == Some(true)`) when it is missing or stale
+/// (changed port, moved executable). Clients with `connected == Some(false)` are never touched.
+pub fn heal_connected_agents_with_env(
+    config: &AppConfig,
+    enabled_plugins: &[PluginManifest],
+    exe_path: &Path,
+    env: &WindowsEnvDirs,
+) -> Vec<(AgentKind, HealAction)> {
+    let mut out = Vec::new();
+    let port = config.effective_port();
+    for &kind in all_agent_kinds() {
+        let spec = agent_spec(kind, env);
+        let pref = config.agent_prefs.get(kind.as_str());
+        let detected =
+            detect_connected_transport(&spec.config_path, spec.root_key, spec.is_toml);
+        match (pref.and_then(|p| p.connected), detected) {
+            (None, Some(_)) => out.push((kind, HealAction::MarkConnected)),
+            (Some(true), det) => {
+                let transport = det
+                    .or(pref.map(|p| p.transport))
+                    .unwrap_or(AgentTransport::Http);
+                let stale = det.is_none()
+                    || !waystone_entry_matches(&spec, kind, exe_path, port, transport);
+                if !stale {
+                    continue;
+                }
+                let present = spec.config_path.exists()
+                    || spec.config_path.parent().is_some_and(|p| p.exists());
+                if !present {
+                    continue;
+                }
+                let reason = if det.is_none() {
+                    "entry missing, restored"
+                } else {
+                    "entry out of date, updated"
+                };
+                if connect_agent_with_env(
+                    kind,
+                    exe_path,
+                    port,
+                    transport,
+                    config,
+                    enabled_plugins,
+                    env,
+                )
+                .is_ok()
+                {
+                    out.push((kind, HealAction::Rewritten(reason.to_string())));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn heal_connected_agents(
+    config: &AppConfig,
+    enabled_plugins: &[PluginManifest],
+    exe_path: &Path,
+) -> Vec<(AgentKind, HealAction)> {
+    heal_connected_agents_with_env(config, enabled_plugins, exe_path, &WindowsEnvDirs::from_system())
 }
 
 fn atomic_write_if_changed(path: &Path, content: &str) -> Result<bool> {
@@ -1060,5 +1307,257 @@ mod tests {
             &std::fs::read_to_string(env.user_profile.join(".config").join("opencode").join("opencode.json")).unwrap(),
         ).unwrap();
         assert!(opencode_after["mcp"].get("waystone").is_none());
+    }
+
+    #[test]
+    fn freebuff_cli_and_desktop_detect_inject_and_respect_shared_skill_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = WindowsEnvDirs {
+            user_profile: dir.path().join("home"),
+            app_data: dir.path().join("roaming"),
+            local_app_data: dir.path().join("local"),
+        };
+        std::fs::create_dir_all(&env.user_profile).unwrap();
+
+        let cfg = AppConfig {
+            agent_guidance_mode: AgentGuidanceMode::SkillOnly,
+            ..Default::default()
+        };
+
+        // 1. Only Freebuff CLI binary present -> FreebuffCli installed, FreebuffDesktop not installed
+        let manicode_dir = env.user_profile.join(".config").join("manicode");
+        std::fs::create_dir_all(&manicode_dir).unwrap();
+        let cli_bin = if cfg!(windows) { "freebuff.exe" } else { "freebuff" };
+        std::fs::write(manicode_dir.join(cli_bin), b"stub").unwrap();
+
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        assert!(statuses.iter().find(|s| s.kind == AgentKind::FreebuffCli).unwrap().installed);
+        assert!(!statuses.iter().find(|s| s.kind == AgentKind::FreebuffDesktop).unwrap().installed);
+
+        // 2. Add ~/.config/freebuff-desktop/ -> both FreebuffCli and FreebuffDesktop installed
+        std::fs::create_dir_all(env.user_profile.join(".config").join("freebuff-desktop")).unwrap();
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        assert!(statuses.iter().find(|s| s.kind == AgentKind::FreebuffCli).unwrap().installed);
+        assert!(statuses.iter().find(|s| s.kind == AgentKind::FreebuffDesktop).unwrap().installed);
+
+        // 3. Seed ~/.agents/mcp.json with unrelated server + ~/.freebuff/mcp.json approval sidecar
+        let agents_cfg = env.user_profile.join(".agents").join("mcp.json");
+        std::fs::create_dir_all(agents_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agents_cfg,
+            r#"{ "mcpServers": { "mobile-mcp": { "command": "npx", "args": ["-y", "@mobilenext/mobile-mcp@latest"] } } }"#,
+        )
+        .unwrap();
+        let sidecar_cfg = env.user_profile.join(".freebuff").join("mcp.json");
+        std::fs::create_dir_all(sidecar_cfg.parent().unwrap()).unwrap();
+        let sidecar_original = r#"{"servers":{"abc":{"enabled":true}}}"#;
+        std::fs::write(&sidecar_cfg, sidecar_original).unwrap();
+
+        // 4. Connect FreebuffCli via Streamable HTTP
+        let enabled = vec![sample_plugin("google-gmail", "Gmail", "Workspace", "Gmail MCP")];
+        let exe = Path::new(r"C:\Tools\waystone.exe");
+        connect_agent_with_env(
+            AgentKind::FreebuffCli,
+            exe,
+            47200,
+            AgentTransport::Http,
+            &cfg,
+            &enabled,
+            &env,
+        )
+        .unwrap();
+
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&agents_cfg).unwrap()).unwrap();
+        assert!(parsed["mcpServers"].get("mobile-mcp").is_some());
+        assert_eq!(parsed["mcpServers"]["waystone"]["type"], "http");
+        assert_eq!(parsed["mcpServers"]["waystone"]["url"], "http://127.0.0.1:47200/mcp");
+        assert_eq!(std::fs::read_to_string(&sidecar_cfg).unwrap(), sidecar_original);
+
+        let shared_skill = env
+            .user_profile
+            .join(".agents")
+            .join("skills")
+            .join("waystone-gateway")
+            .join("SKILL.md");
+        assert!(shared_skill.is_file());
+
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        for kind in [AgentKind::FreebuffCli, AgentKind::FreebuffDesktop] {
+            let st = statuses.iter().find(|s| s.kind == kind).unwrap();
+            assert!(st.connected, "{kind:?} should report connected");
+            assert_eq!(st.transport, AgentTransport::Http);
+            assert!(st.router_skill_supported);
+            assert!(!st.router_rule_supported);
+            assert!(st.router_skill_installed);
+        }
+
+        // 5. Switch to Stdio via FreebuffDesktop -> strict schema (only command + args)
+        connect_agent_with_env(
+            AgentKind::FreebuffDesktop,
+            exe,
+            47200,
+            AgentTransport::Stdio,
+            &cfg,
+            &enabled,
+            &env,
+        )
+        .unwrap();
+        let parsed_stdio: Value = serde_json::from_str(&std::fs::read_to_string(&agents_cfg).unwrap()).unwrap();
+        let ws_obj = parsed_stdio["mcpServers"]["waystone"].as_object().unwrap();
+        assert_eq!(ws_obj.len(), 2);
+        assert_eq!(ws_obj["command"], r"C:\Tools\waystone.exe");
+        assert_eq!(ws_obj["args"], json!(["stdio"]));
+
+        // 6. Connect Codex (shares ~/.agents/skills/waystone-gateway) with SkillOnly,
+        // while FreebuffCli and FreebuffDesktop use None -> shared skill must stay & sync is idempotent
+        let mut mixed_cfg = cfg.clone();
+        mixed_cfg.agent_prefs.insert(
+            "freebuff-cli".into(),
+            waystone_core::AgentPreference {
+                guidance_mode: Some(AgentGuidanceMode::None),
+                ..Default::default()
+            },
+        );
+        mixed_cfg.agent_prefs.insert(
+            "freebuff-desktop".into(),
+            waystone_core::AgentPreference {
+                guidance_mode: Some(AgentGuidanceMode::None),
+                ..Default::default()
+            },
+        );
+        mixed_cfg.agent_prefs.insert(
+            "codex".into(),
+            waystone_core::AgentPreference {
+                guidance_mode: Some(AgentGuidanceMode::SkillOnly),
+                ..Default::default()
+            },
+        );
+        connect_agent_with_env(
+            AgentKind::Codex,
+            exe,
+            47200,
+            AgentTransport::Http,
+            &mixed_cfg,
+            &enabled,
+            &env,
+        )
+        .unwrap();
+
+        let _ = sync_connected_agent_routers_with_report_env(&mixed_cfg, &enabled, &env).unwrap();
+        assert!(shared_skill.is_file());
+        let second_sync =
+            sync_connected_agent_routers_with_report_env(&mixed_cfg, &enabled, &env).unwrap();
+        assert_eq!(second_sync.changed_agents, 0);
+
+        // Disconnect FreebuffCli -> removes waystone from ~/.agents/mcp.json (keeps mobile-mcp),
+        // marks both Freebuff agents disconnected, but keeps shared skill because Codex is connected
+        disconnect_agent_with_env(AgentKind::FreebuffCli, &env).unwrap();
+        let after_fb_disc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&agents_cfg).unwrap()).unwrap();
+        assert!(after_fb_disc["mcpServers"].get("mobile-mcp").is_some());
+        assert!(after_fb_disc["mcpServers"].get("waystone").is_none());
+        let statuses_after = detect_all_agents_with_env(&mixed_cfg, &env, false);
+        assert!(!statuses_after.iter().find(|s| s.kind == AgentKind::FreebuffCli).unwrap().connected);
+        assert!(!statuses_after.iter().find(|s| s.kind == AgentKind::FreebuffDesktop).unwrap().connected);
+        assert!(shared_skill.is_file());
+
+        // Disconnect Codex -> shared skill is now removed cleanly
+        disconnect_agent_with_env(AgentKind::Codex, &env).unwrap();
+        assert!(!shared_skill.exists());
+    }
+
+    fn test_env(root: &Path) -> WindowsEnvDirs {
+        let env = WindowsEnvDirs {
+            user_profile: root.join("home"),
+            app_data: root.join("roaming"),
+            local_app_data: root.join("local"),
+        };
+        std::fs::create_dir_all(&env.user_profile).unwrap();
+        env
+    }
+
+    #[test]
+    fn capitalised_waystone_key_is_detected_and_replaced_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        let cfg_path = env.user_profile.join(".agents").join("mcp.json");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            r#"{"mcpServers":{"mobile-mcp":{"command":"npx"},"Waystone":{"type":"http","url":"http://127.0.0.1:18964/mcp"}}}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::default();
+        let statuses = detect_all_agents_with_env(&cfg, &env, true);
+        assert!(statuses.iter().find(|s| s.kind == AgentKind::FreebuffCli).unwrap().connected);
+
+        connect_agent_with_env(
+            AgentKind::FreebuffCli,
+            Path::new("waystone.exe"),
+            47200,
+            AgentTransport::Http,
+            &cfg,
+            &[],
+            &env,
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let servers = v["mcpServers"].as_object().unwrap();
+        assert!(servers.contains_key("mobile-mcp"));
+        assert_eq!(
+            servers.keys().filter(|k| k.eq_ignore_ascii_case("waystone")).count(),
+            1
+        );
+        assert_eq!(servers["waystone"]["url"], "http://127.0.0.1:47200/mcp");
+
+        disconnect_agent_with_env(AgentKind::FreebuffCli, &env).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(v["mcpServers"].as_object().unwrap().keys().all(|k| !k.eq_ignore_ascii_case("waystone")));
+        assert!(v["mcpServers"].get("mobile-mcp").is_some());
+    }
+
+    #[test]
+    fn heal_marks_legacy_restores_stale_and_respects_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        let exe = Path::new("waystone.exe");
+        let cfg_path = env.user_profile.join(".agents").join("mcp.json");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            r#"{"mcpServers":{"waystone":{"type":"http","url":"http://127.0.0.1:1111/mcp"}}}"#,
+        )
+        .unwrap();
+
+        // Legacy: nothing recorded -> only marked, file untouched.
+        let mut cfg = AppConfig {
+            port: 47200,
+            ..Default::default()
+        };
+        let actions = heal_connected_agents_with_env(&cfg, &[], exe, &env);
+        assert!(actions.iter().any(|(k, a)| *k == AgentKind::FreebuffCli && *a == HealAction::MarkConnected));
+        assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("1111"));
+
+        // Recorded as connected with a stale port -> rewritten.
+        cfg.agent_prefs.entry("freebuff-cli".into()).or_default().connected = Some(true);
+        let actions = heal_connected_agents_with_env(&cfg, &[], exe, &env);
+        assert!(actions.iter().any(|(k, a)| *k == AgentKind::FreebuffCli && matches!(a, HealAction::Rewritten(_))));
+        assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("47200"));
+        // Second run is a no-op for that client.
+        let actions = heal_connected_agents_with_env(&cfg, &[], exe, &env);
+        assert!(!actions.iter().any(|(k, _)| *k == AgentKind::FreebuffCli));
+
+        // Entry removed behind our back -> restored while connected=true.
+        std::fs::write(&cfg_path, r#"{"mcpServers":{}}"#).unwrap();
+        let actions = heal_connected_agents_with_env(&cfg, &[], exe, &env);
+        assert!(actions.iter().any(|(k, a)| *k == AgentKind::FreebuffCli && matches!(a, HealAction::Rewritten(_))));
+        assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("waystone"));
+
+        // connected=false -> never restored.
+        std::fs::write(&cfg_path, r#"{"mcpServers":{}}"#).unwrap();
+        cfg.agent_prefs.get_mut("freebuff-cli").unwrap().connected = Some(false);
+        let actions = heal_connected_agents_with_env(&cfg, &[], exe, &env);
+        assert!(actions.is_empty());
+        assert!(!std::fs::read_to_string(&cfg_path).unwrap().contains("waystone"));
     }
 }
