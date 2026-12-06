@@ -21,5 +21,9 @@ aes-gcm.workspace = true
 rand.workspace = true
 security-framework.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+aes-gcm.workspace = true
+rand.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

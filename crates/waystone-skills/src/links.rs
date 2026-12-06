@@ -187,7 +187,7 @@ pub fn normalize_github_url(raw: &str) -> Result<SkillLinkTarget> {
 fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
-        .user_agent("Waystone/0.1 (Windows Skill Gateway)")
+        .user_agent("Waystone/0.1 (Cross-Platform Skill Gateway)")
         .build()?)
 }
 

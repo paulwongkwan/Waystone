@@ -472,7 +472,8 @@ fn detect_one(
             }
         }
         AgentKind::Windsurf => {
-            if env.user_profile.join(".codeium").join("windsurf").is_dir()
+            if (check_path && which::which("windsurf").is_ok())
+                || env.user_profile.join(".codeium").join("windsurf").is_dir()
                 || env.app_data.join("Windsurf").is_dir()
                 || Path::new("/Applications/Windsurf.app").is_dir()
             {
@@ -527,6 +528,8 @@ fn detect_one(
         }
         AgentKind::Zed => {
             if config_exists
+                || (check_path
+                    && (which::which("zed").is_ok() || which::which("zeditor").is_ok()))
                 || env.app_data.join("Zed").is_dir()
                 || env.user_profile.join(".config").join("zed").is_dir()
                 || Path::new("/Applications/Zed.app").is_dir()

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0-beta.5)"
+        description: "Release tag (e.g. v0.1.0-beta.9)"
         required: true
 
 permissions:
@@ -105,10 +105,52 @@ jobs:
             dist/Waystone-*-macos-arm64.dmg
             dist/SHA256SUMS.macos.txt
 
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev file
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify Clippy & Tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build Linux AppImage, Deb & Tarball
+        run: bash scripts/build-linux.sh "${{ steps.meta.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/Waystone-*-linux-x86_64.AppImage
+            dist/Waystone-*-linux-amd64.deb
+            dist/Waystone-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS.linux.txt
+
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-linux]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -122,8 +164,8 @@ jobs:
           VER: ${{ needs.build-windows.outputs.version }}
         run: |
           cd release-files
-          cat SHA256SUMS.windows.txt SHA256SUMS.macos.txt | tr -d '\r' > SHA256SUMS.txt
-          rm -f SHA256SUMS.windows.txt SHA256SUMS.macos.txt
+          cat SHA256SUMS.windows.txt SHA256SUMS.macos.txt SHA256SUMS.linux.txt | tr -d '\r' > SHA256SUMS.txt
+          rm -f SHA256SUMS.windows.txt SHA256SUMS.macos.txt SHA256SUMS.linux.txt
           ls -la
           cat SHA256SUMS.txt
 
@@ -134,6 +176,13 @@ jobs:
           - **Windows (x64 Installer):** \`Waystone-${VER}-x64-setup.exe\`
           - **Windows (x64 Portable):** \`Waystone-${VER}-x64-portable.zip\`
           - **macOS (Apple Silicon arm64):** \`Waystone-${VER}-macos-arm64.dmg\`
+          - **Linux (x86_64 AppImage):** \`Waystone-${VER}-linux-x86_64.AppImage\`
+          - **Linux (Debian/Ubuntu amd64):** \`Waystone-${VER}-linux-amd64.deb\`
+          - **Linux (x86_64 Portable):** \`Waystone-${VER}-linux-x86_64.tar.gz\`
+
+          ### Linux Quick Start
+          - **AppImage:** \`chmod +x Waystone-${VER}-linux-x86_64.AppImage && ./Waystone-${VER}-linux-x86_64.AppImage\`
+          - **Debian/Ubuntu:** \`sudo apt install ./Waystone-${VER}-linux-amd64.deb\`
 
           ### macOS First-Launch Note (Ad-Hoc Signed)
           This release is ad-hoc signed (no paid Apple Developer ID certificate). After dragging **Waystone.app** into **Applications**, if macOS Gatekeeper blocks launch:

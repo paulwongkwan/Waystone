@@ -51,9 +51,18 @@ async fn oauth_callback_handler(
                 Ok(count) => format!(
                     "Indexed {count} tool(s) from <code>{plugin_id}</code> automatically. Waystone has updated in the background; you may close this Chrome tab."
                 ),
-                Err(ref err) => format!(
-                    "OAuth token saved (Windows DPAPI), but automatic tool refresh reported an error: <code>{err}</code>"
-                ),
+                Err(ref err) => {
+                    let vault_name = if cfg!(windows) {
+                        "Windows DPAPI"
+                    } else if cfg!(target_os = "macos") {
+                        "macOS Keychain"
+                    } else {
+                        "Linux encrypted vault"
+                    };
+                    format!(
+                        "OAuth token saved ({vault_name}), but automatic tool refresh reported an error: <code>{err}</code>"
+                    )
+                }
             };
             (
                 StatusCode::OK,

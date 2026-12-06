@@ -161,7 +161,20 @@ pub fn current_working_set_mb() -> f64 {
             .map(|kb| kb / 1024.0)
             .unwrap_or(0.0)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    let rest = line.strip_prefix("VmRSS:")?;
+                    let kb_str = rest.split_whitespace().next()?;
+                    kb_str.parse::<f64>().ok().map(|kb| kb / 1024.0)
+                })
+            })
+            .unwrap_or(0.0)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         0.0
     }
@@ -206,7 +219,39 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
         let _ = child.wait();
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-copy", &[]));
+        }
+        candidates.push(("xclip", &["-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--input"]));
+
+        for (cmd, args) in candidates {
+            if let Ok(mut child) = std::process::Command::new(cmd)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if let Ok(status) = child.wait() {
+                    if status.success() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        anyhow::bail!("Clipboard copy requires wl-copy, xclip, or xsel on Linux")
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = text;
         Ok(())
@@ -324,7 +369,39 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        let config_root = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| waystone_core::home_dir().map(|h| h.join(".config")))
+            .ok_or_else(|| anyhow::anyhow!("Cannot resolve XDG_CONFIG_HOME or HOME for autostart"))?;
+        let autostart_dir = config_root.join("autostart");
+        let desktop_path = autostart_dir.join("waystone.desktop");
+        if enabled {
+            let exe = std::env::var_os("APPIMAGE")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or(std::env::current_exe()?);
+            let exe_escaped = exe.to_string_lossy().replace('"', "\\\"");
+            let desktop = format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=Waystone\n\
+                 Comment=Skill & MCP Gateway\n\
+                 Exec=\"{exe_escaped}\" --minimized\n\
+                 Icon=waystone\n\
+                 Terminal=false\n\
+                 Categories=Development;Utility;\n\
+                 X-GNOME-Autostart-enabled=true\n"
+            );
+            std::fs::create_dir_all(&autostart_dir)?;
+            std::fs::write(&desktop_path, desktop)?;
+        } else if desktop_path.exists() {
+            std::fs::remove_file(&desktop_path)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = enabled;
         Ok(())

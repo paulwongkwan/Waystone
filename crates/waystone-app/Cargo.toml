@@ -33,6 +33,10 @@ tray-icon.workspace = true
 muda.workspace = true
 png.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni.workspace = true
+png.workspace = true
+
 [build-dependencies]
 slint-build = "1.14"
 

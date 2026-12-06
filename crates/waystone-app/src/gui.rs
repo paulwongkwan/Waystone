@@ -48,7 +48,7 @@ pub fn run_gui(
     let ui = WaystoneWindow::new()?;
     let initial_cfg = gateway.config_snapshot();
     let initial_zh_hk = is_zh_hk(&initial_cfg.language);
-    ui.invoke_apply_platform(cfg!(target_os = "macos"));
+    ui.invoke_apply_platform(cfg!(target_os = "macos"), cfg!(target_os = "linux"));
     ui.invoke_apply_theme(initial_cfg.dark_mode);
     ui.invoke_apply_language(initial_zh_hk);
     ui.set_app_version(CURRENT_RELEASE_VERSION.into());
@@ -573,6 +573,13 @@ pub fn run_gui(
                                                     (true, false) => "Start at Login enabled.",
                                                     (false, true) => "已停用登入時自動啟動。",
                                                     (false, false) => "Start at Login disabled.",
+                                                }
+                                            } else if cfg!(target_os = "linux") {
+                                                match (next, zh_hk) {
+                                                    (true, true) => "已啟用登入 Linux 時自動啟動。",
+                                                    (true, false) => "Start on Linux Login enabled.",
+                                                    (false, true) => "已停用登入 Linux 時自動啟動。",
+                                                    (false, false) => "Start on Linux Login disabled.",
                                                 }
                                             } else {
                                                 match (next, zh_hk) {

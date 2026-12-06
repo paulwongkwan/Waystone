@@ -122,10 +122,12 @@ fn fallback_bin_dirs() -> Vec<PathBuf> {
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/opt/homebrew/sbin"),
         PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/snap/bin"),
     ];
     if let Some(home) = waystone_core::home_dir() {
         dirs.push(home.join(".local").join("bin"));
         dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".npm-global").join("bin"));
         dirs.push(home.join(".volta").join("bin"));
         dirs.push(home.join(".asdf").join("shims"));
         dirs.push(home.join(".local").join("share").join("mise").join("shims"));

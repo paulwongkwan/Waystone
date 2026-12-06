@@ -9,9 +9,10 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.5-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.5)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.9-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
+[![Linux](https://img.shields.io/badge/Linux-x86__64%20AppImage%20%7C%20.deb-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-26%20個伺服器-10B981?style=for-the-badge)](#-26-個官方-mcp-伺服器目錄官方圖示總覽)
 [![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2019%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
@@ -20,7 +21,7 @@
 
 </div>
 
-Waystone 為 **Windows** 與 **macOS（Apple Silicon）** 的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具** 及 **Agent Skills (`SKILL.md`)** 統一閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。
+Waystone 為 **Windows**、**macOS（Apple Silicon）** 與 **Linux（`x86_64`）** 的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具** 及 **Agent Skills (`SKILL.md`)** 統一閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。
 
 ---
 
@@ -33,7 +34,7 @@ Waystone 為 **Windows** 與 **macOS（Apple Silicon）** 的 AI 編程助手提
 | **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **按需探索（`search_tools` / `search_skills`）** — 用戶端只載入 6 個精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 混合搜尋即時取用真正需要的工具。 |
 | **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 26+ 個官方與自訂 MCP 伺服器，一鍵連接多達 **19 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
 | **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
-| **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI** 或 **macOS 鑰匙圈 AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
+| **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI**、**macOS 鑰匙圈 AES-256-GCM** 或 **Linux 密鑰服務 + AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
 | **缺乏執行把關與除錯視角** — AI 代理直接調用寫入／刪除工具卻無人工審查或紀錄。 | **安全審查閘道、測試場與即時日誌** — 支援 **唯讀模式（Safe Mode）**、個別工具停用、高風險工具 **互動式人工審批彈窗**、**工具測試場（Playground）** 及 `stderr` 即時日誌。 |
 
 ---
@@ -97,7 +98,7 @@ flowchart LR
 ## ✨ 核心特色
 
 - 🖥️ **自適應原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
-  - 同一套 Rust 程式碼編譯原生支援 **Windows（x64）** 及 **macOS（Apple Silicon arm64）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
+  - 同一套 Rust 程式碼編譯原生支援 **Windows（x64）**、**macOS（Apple Silicon arm64）** 及 **Linux（`x86_64`）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
   - 全面適配精簡（`800×600`）、預設與寬螢幕視窗（檢查器抽屜自動貼合內容高度、卡片／標籤自動換行、「我的目錄」一鍵 `×` 移除）、**繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**及 **開機自動啟動**。
 - 🧩 **26 個精選官方 MCP 伺服器目錄（免 Docker）**：
   - **5 個延遲啟動 `npx` / `uvx` stdio 伺服器**（Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄，並於 Windows 直接透過 `node.exe` 執行內置 `npx-cli.js` 及清理 `PATH` 引號，徹底解決 Firebase MCP 及舊版全域 npm shim 問題）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，並透過 Streamable HTTP SSE 與 stdio 即時推送 MCP `list_changed` 通知。
@@ -105,9 +106,9 @@ flowchart LR
   - 可為任何伺服器開啟 **唯讀模式（Safe Mode）** 封鎖寫入操作、逐一開關工具、支援 **MCP 無狀態 HTTP 表單授權（`2026-07-28`）** 及高風險工具 **人工審批彈窗確認**（附參數 JSON 預覽），並透過 **工具測試場（Playground）** 測試工具與檢視 `stderr` 即時日誌。
 - 🔐 **啟用前驗證把關、多帳戶 OAuth 與加密保險庫**：
   - 必須先完成登入／設定才會正式啟用需認證的伺服器，支援多帳戶標籤切換與一鍵重新連線。
-  - 所有 Token 與金鑰均以 **Windows DPAPI**（`CryptProtectData`）或 **macOS 鑰匙圈（AES-256-GCM）** 加密儲存於 `secrets.bin`。
+  - 所有 Token 與金鑰均以 **Windows DPAPI**（`CryptProtectData`）、**macOS 鑰匙圈（AES-256-GCM）** 或 **Linux 密鑰服務 + AES-256-GCM** 加密儲存於 `secrets.bin`。
 - 🔄 **內建 SHA-256 驗證自動更新器**：
-  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（`-x64-setup.exe` 或 `-macos-arm64.dmg`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝（Windows 安裝程式升級時會自動強制結束背景執行中的 `waystone.exe`）。
+  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（`-x64-setup.exe`、`-macos-arm64.dmg` 或 `-linux-x86_64.AppImage` / `-linux-amd64.deb`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝（Windows 安裝程式升級時會自動強制結束背景執行中的 `waystone.exe`）。
 - 📚 **36 項已驗證外部官方技能（全代理自動投影）**：
   - 內建來自官方上游儲存庫的 **36 項 `SKILL.md`**（完整收錄全部 **15 項官方 Firebase Agent Skills**），並支援 `owner/repo`、GitHub / GitLab、Raw `SKILL.md` 或 JSON 目錄連結匯入（附即時進度條）。
   - 透過 MCP `prompts/*`、`resources/*`、`io.modelcontextprotocol/skills` 與 REST API（`/api/skills/...`）暴露技能，切換 **已啟用／已停用** 時會自動投影或移除至電腦上所有支援的 AI 代理技能目錄。
@@ -172,12 +173,12 @@ flowchart LR
 
 ### Windows 10 / 11（x64）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.5) 下載 **`Waystone-0.1.0-beta.5-x64-setup.exe`**。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.5-x64-portable.zip`**，解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9) 下載 **`Waystone-0.1.0-beta.9-x64-setup.exe`**。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.9-x64-portable.zip`**，解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
 ### macOS（Apple Silicon `arm64`，macOS 13+）
 
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.5) 下載 **`Waystone-0.1.0-beta.5-macos-arm64.dmg`**。
+1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9) 下載 **`Waystone-0.1.0-beta.9-macos-arm64.dmg`**。
 2. 開啟 `.dmg` 並將 **`Waystone.app`** 拖曳至 **應用程式（Applications）** 資料夾。
 3. **首次啟動 Gatekeeper 說明 *（Ad-hoc 簽章版本）***：由於此開源版本採用 Ad-hoc 簽章（無付費 Apple Developer ID 憑證），首次開啟若遭 macOS 攔截，請於終端機執行一次：
    ```bash
@@ -185,10 +186,23 @@ flowchart LR
    ```
    *（或在 `Waystone.app` 上按 **右鍵 → 打開（Open）**。）*
 
-### 從原始碼建置（Windows 與 macOS）
+### Linux（`x86_64`，支援 X11 與 Wayland）
+
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9) 下載 **`Waystone-0.1.0-beta.9-linux-x86_64.AppImage`**，然後執行：
+   ```bash
+   chmod +x Waystone-0.1.0-beta.9-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.9-linux-x86_64.AppImage
+   ```
+2. **Debian / Ubuntu（`.deb`）**：
+   ```bash
+   sudo apt install ./Waystone-0.1.0-beta.9-linux-amd64.deb
+   ```
+3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.9-linux-x86_64.tar.gz`** 解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+
+### 從原始碼建置（Windows、macOS 與 Linux）
 
 **建置需求**：
-- Rust 工具鏈（`rustup` / `cargo` 1.80+）— Windows 須安裝 MSVC 建置工具；macOS 須安裝 Xcode Command Line Tools
+- Rust 工具鏈（`rustup` / `cargo` 1.80+）— Windows 須安裝 MSVC 建置工具；macOS 須安裝 Xcode Command Line Tools；Debian/Ubuntu Linux 須安裝 `pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev`
 - 選用（編譯 Windows `.exe` 安裝檔）：[Inno Setup 6](https://jrsoftware.org/isinfo.php)（`ISCC.exe`）
 
 ```powershell
@@ -196,13 +210,19 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.5"
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.9"
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.5
+./scripts/build-macos-dmg.sh 0.1.0-beta.9
+```
+
+```bash
+# Linux (x86_64)
+cargo test --workspace
+bash scripts/build-linux.sh 0.1.0-beta.9
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*

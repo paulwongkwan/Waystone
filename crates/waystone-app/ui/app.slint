@@ -12,6 +12,7 @@ import {
 global Tr {
     in-out property <bool> zh-hk: false;
     in-out property <bool> is-macos: false;
+    in-out property <bool> is-linux: false;
 }
 
 export struct AgentRow {
@@ -609,10 +610,14 @@ component PluginConfigDrawer inherits Rectangle {
                     text: root.is-google-oauth
                         ? (Tr.is-macos
                             ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 macOS 鑰匙圈加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via macOS Keychain)")
-                            : (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 Windows DPAPI 加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via Windows DPAPI)"))
+                            : Tr.is-linux
+                                ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 Linux 密鑰服務 / AES-256-GCM 加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via Linux Secret Service / AES-256-GCM)")
+                                : (Tr.zh-hk ? "OAuth 2.0 Client Secret（選填 — 僅於使用自訂 Google Client ID 時需要；以 Windows DPAPI 加密儲存）" : "OAuth 2.0 Client Secret (optional — only needed with a custom Google Client ID; encrypted via Windows DPAPI)"))
                         : (Tr.is-macos
                             ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 macOS 鑰匙圈加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via macOS Keychain; leave blank to keep)")
-                            : (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via Windows DPAPI; leave blank to keep)"));
+                            : Tr.is-linux
+                                ? (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 Linux 密鑰服務 / AES-256-GCM 加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via Linux Secret Service / AES-256-GCM; leave blank to keep)")
+                                : (Tr.zh-hk ? "OAuth 2.0 Client Secret（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : "OAuth 2.0 Client Secret (stored encrypted via Windows DPAPI; leave blank to keep)"));
                     font-size: 11px;
                     color: root.text-muted;
                     wrap: word-wrap;
@@ -766,7 +771,9 @@ component PluginConfigDrawer inherits Rectangle {
                     text: (root.secret-keys.length > 1 ? root.selected-secret-key : root.secret-label)
                         + (Tr.is-macos
                             ? (Tr.zh-hk ? "（以 macOS 鑰匙圈加密儲存；留空則保留現有設定）" : " (stored encrypted via macOS Keychain; leave blank to keep)")
-                            : (Tr.zh-hk ? "（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : " (stored encrypted via Windows DPAPI; leave blank to keep)"));
+                            : Tr.is-linux
+                                ? (Tr.zh-hk ? "（以 Linux 密鑰服務 / AES-256-GCM 加密儲存；留空則保留現有設定）" : " (stored encrypted via Linux Secret Service / AES-256-GCM; leave blank to keep)")
+                                : (Tr.zh-hk ? "（以 Windows DPAPI 加密儲存；留空則保留現有設定）" : " (stored encrypted via Windows DPAPI; leave blank to keep)"));
                     font-size: 11px;
                     color: root.text-muted;
                     wrap: word-wrap;
@@ -789,7 +796,7 @@ component PluginConfigDrawer inherits Rectangle {
                 }
                 LineEdit {
                     min-width: 0px;
-                    placeholder-text: Tr.is-macos ? (Tr.zh-hk ? "例如 ~/Projects" : "e.g. ~/Projects") : (Tr.zh-hk ? "例如 C:\\Projects;D:\\Docs" : "e.g. C:\\Projects;D:\\Docs");
+                    placeholder-text: (Tr.is-macos || Tr.is-linux) ? (Tr.zh-hk ? "例如 ~/Projects" : "e.g. ~/Projects") : (Tr.zh-hk ? "例如 C:\\Projects;D:\\Docs" : "e.g. C:\\Projects;D:\\Docs");
                     text <=> root.dirs-input;
                 }
             }
@@ -2312,10 +2319,13 @@ export component WaystoneWindow inherits Window {
     in-out property <bool> dark-mode: true;
     in-out property <bool> is-zh-hk: false;
     in-out property <bool> is-macos: false;
+    in-out property <bool> is-linux: false;
     property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
     default-font-family: root.is-macos
         ? (root.is-zh-hk ? "PingFang HK" : "Helvetica Neue")
-        : (root.is-zh-hk ? "Microsoft JhengHei UI" : "Segoe UI");
+        : root.is-linux
+            ? ""
+            : (root.is-zh-hk ? "Microsoft JhengHei UI" : "Segoe UI");
 
     public function apply-theme(dark: bool) {
         root.dark-mode = dark;
@@ -2327,9 +2337,11 @@ export component WaystoneWindow inherits Window {
         root.is-zh-hk = zh-hk;
     }
 
-    public function apply-platform(macos: bool) {
+    public function apply-platform(macos: bool, linux: bool) {
         Tr.is-macos = macos;
         root.is-macos = macos;
+        Tr.is-linux = linux;
+        root.is-linux = linux;
     }
 
     init => {
@@ -2432,7 +2444,7 @@ export component WaystoneWindow inherits Window {
     in-out property <int> guidance-skill-full-tokens: 0;
     in-out property <int> guidance-rule-tokens: 0;
     in-out property <bool> setting-auto-check-updates: true;
-    in-out property <string> app-version: "0.1.0-beta.8";
+    in-out property <string> app-version: "0.1.0-beta.9";
     in-out property <bool> update-available: false;
     in-out property <bool> update-dismissed: false;
     in-out property <bool> update-busy: false;
@@ -3121,7 +3133,9 @@ export component WaystoneWindow inherits Window {
                             Text {
                                 text: Tr.is-macos
                                     ? (Tr.zh-hk ? "註冊自訂 macOS MCP 外掛" : "Register Custom macOS MCP Plugin")
-                                    : (Tr.zh-hk ? "註冊自訂 Windows MCP 外掛" : "Register Custom Windows MCP Plugin");
+                                    : Tr.is-linux
+                                        ? (Tr.zh-hk ? "註冊自訂 Linux MCP 外掛" : "Register Custom Linux MCP Plugin")
+                                        : (Tr.zh-hk ? "註冊自訂 Windows MCP 外掛" : "Register Custom Windows MCP Plugin");
                                 font-weight: 700;
                                 color: root.text-primary;
                             }
@@ -3166,7 +3180,7 @@ export component WaystoneWindow inherits Window {
                                 vertical-stretch: 0;
                                 spacing: 8px;
                                 LineEdit {
-                                    placeholder-text: Tr.is-macos
+                                    placeholder-text: (Tr.is-macos || Tr.is-linux)
                                         ? (Tr.zh-hk ? "執行指令（npx、uvx、/usr/local/bin/server）" : "Command (npx, uvx, /usr/local/bin/server)")
                                         : (Tr.zh-hk ? "執行指令（npx、uvx、C:\\path\\server.exe）" : "Command (npx, uvx, C:\\path\\server.exe)");
                                     text <=> root.custom-plugin-command;
@@ -3179,7 +3193,7 @@ export component WaystoneWindow inherits Window {
                                 vertical-stretch: 0;
                                 spacing: 8px;
                                 LineEdit {
-                                    placeholder-text: Tr.is-macos
+                                    placeholder-text: (Tr.is-macos || Tr.is-linux)
                                         ? (Tr.zh-hk ? "執行指令（npx、uvx、/usr/local/bin/server）" : "Command (npx, uvx, /usr/local/bin/server)")
                                         : (Tr.zh-hk ? "執行指令（npx、uvx、C:\\path\\server.exe）" : "Command (npx, uvx, C:\\path\\server.exe)");
                                     text <=> root.custom-plugin-command;
@@ -3208,7 +3222,9 @@ export component WaystoneWindow inherits Window {
                                 Text {
                                     text: Tr.is-macos
                                         ? (Tr.zh-hk ? "貼上標準 MCP JSON：{\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} 或 {\"url\": \"https://...\"}。環境變數與 Bearer 權杖將以 macOS 鑰匙圈加密儲存。" : "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via macOS Keychain.")
-                                        : (Tr.zh-hk ? "貼上標準 MCP JSON：{\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} 或 {\"url\": \"https://...\"}。環境變數與 Bearer 權杖將以 Windows DPAPI 加密儲存。" : "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via Windows DPAPI.");
+                                        : Tr.is-linux
+                                            ? (Tr.zh-hk ? "貼上標準 MCP JSON：{\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} 或 {\"url\": \"https://...\"}。環境變數與 Bearer 權杖將以 Linux 密鑰服務 / AES-256-GCM 加密儲存。" : "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via Linux Secret Service / AES-256-GCM.")
+                                            : (Tr.zh-hk ? "貼上標準 MCP JSON：{\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} 或 {\"url\": \"https://...\"}。環境變數與 Bearer 權杖將以 Windows DPAPI 加密儲存。" : "Paste standard MCP JSON: {\"mcpServers\": {\"my-mcp\": {\"command\": \"npx\", \"args\": [...]}}} or {\"url\": \"https://...\"}. Env & Bearer tokens are encrypted via Windows DPAPI.");
                                     font-size: 11px;
                                     color: root.text-muted;
                                     wrap: word-wrap;
@@ -3540,7 +3556,9 @@ export component WaystoneWindow inherits Window {
                             if root.width >= 920px : Button {
                                 text: Tr.is-macos
                                     ? (Tr.zh-hk ? "重新掃描 Mac" : "Rescan Mac")
-                                    : (Tr.zh-hk ? "重新掃描電腦" : "Rescan PC");
+                                    : Tr.is-linux
+                                        ? (Tr.zh-hk ? "重新掃描 Linux" : "Rescan Linux")
+                                        : (Tr.zh-hk ? "重新掃描電腦" : "Rescan PC");
                                 height: 32px;
                                 y: (parent.height - self.height) / 2;
                                 clicked => { root.rescan-agents(); }
@@ -3561,7 +3579,9 @@ export component WaystoneWindow inherits Window {
                             Button {
                                 text: Tr.is-macos
                                     ? (Tr.zh-hk ? "重新掃描 Mac" : "Rescan Mac")
-                                    : (Tr.zh-hk ? "重新掃描電腦" : "Rescan PC");
+                                    : Tr.is-linux
+                                        ? (Tr.zh-hk ? "重新掃描 Linux" : "Rescan Linux")
+                                        : (Tr.zh-hk ? "重新掃描電腦" : "Rescan PC");
                                 height: 32px;
                                 y: (parent.height - self.height) / 2;
                                 clicked => { root.rescan-agents(); }
@@ -5032,20 +5052,26 @@ export component WaystoneWindow inherits Window {
                                         CheckBox {
                                             text: Tr.is-macos
                                                 ? (Tr.zh-hk ? "最小化至選單列（按下關閉時）" : "Minimize to Menu Bar (on Close)")
-                                                : (Tr.zh-hk ? "最小化至系統匣（按下最小化或關閉時）" : "Minimize to System Tray (on Minimize & Close)");
+                                                : Tr.is-linux
+                                                    ? (Tr.zh-hk ? "最小化至系統匣（按下關閉時）" : "Minimize to System Tray (on Close)")
+                                                    : (Tr.zh-hk ? "最小化至系統匣（按下最小化或關閉時）" : "Minimize to System Tray (on Minimize & Close)");
                                             checked <=> root.setting-minimize-to-tray;
                                         }
                                         CheckBox {
                                             text: Tr.is-macos
                                                 ? (Tr.zh-hk ? "登入 macOS 時自動啟動（最小化至選單列）" : "Start on macOS Login (minimized to menu bar)")
-                                                : (Tr.zh-hk ? "登入 Windows 時自動啟動（最小化至系統匣）" : "Start on Windows Login (minimized to tray)");
+                                                : Tr.is-linux
+                                                    ? (Tr.zh-hk ? "登入 Linux 時自動啟動（最小化至系統匣）" : "Start on Linux Login (minimized to tray)")
+                                                    : (Tr.zh-hk ? "登入 Windows 時自動啟動（最小化至系統匣）" : "Start on Windows Login (minimized to tray)");
                                             checked <=> root.setting-launch-on-startup;
                                         }
                                     }
                                     Text {
                                         text: Tr.is-macos
                                             ? (Tr.zh-hk ? "啟用後，關閉視窗時會隱藏至選單列並保持閘道運作。點擊選單列圖示並選擇「結束 Waystone」即可完全退出。" : "When enabled, closing Waystone hides it to the macOS menu bar while keeping the MCP gateway online. Click the menu bar icon and choose Quit to exit.")
-                                            : (Tr.zh-hk ? "啟用後，最小化或關閉視窗時會隱藏至 Windows 系統匣並保持閘道運作。點擊系統匣圖示並選擇「結束 Waystone」即可完全退出。" : "When enabled, minimizing or closing Waystone hides it to the Windows system tray while keeping the MCP gateway online. Click the tray icon and choose Quit to exit.");
+                                            : Tr.is-linux
+                                                ? (Tr.zh-hk ? "啟用後，關閉視窗時會隱藏至系統匣並保持閘道運作。點擊系統匣圖示並選擇「結束 Waystone」即可完全退出。" : "When enabled, closing Waystone hides it to the Linux system tray while keeping the MCP gateway online. Click the tray icon and choose Quit to exit.")
+                                                : (Tr.zh-hk ? "啟用後，最小化或關閉視窗時會隱藏至 Windows 系統匣並保持閘道運作。點擊系統匣圖示並選擇「結束 Waystone」即可完全退出。" : "When enabled, minimizing or closing Waystone hides it to the Windows system tray while keeping the MCP gateway online. Click the tray icon and choose Quit to exit.");
                                         font-size: 11.5px;
                                         color: root.text-muted;
                                         wrap: word-wrap;
@@ -5091,7 +5117,9 @@ export component WaystoneWindow inherits Window {
                                     Text {
                                         text: Tr.is-macos
                                             ? (Tr.zh-hk ? "儲存 config.toml、macOS 鑰匙圈加密金鑰 secrets.bin、waystone.db、內置外掛及連結技能。預設位於 ~/Library/Application Support/Waystone；亦可於下方自訂路徑（重新啟動後生效）。" : "Stores config.toml, macOS Keychain encrypted secrets.bin, waystone.db, bundled plugins, and linked skills. Defaults to ~/Library/Application Support/Waystone; set a custom folder below if desired (takes effect after restart).")
-                                            : (Tr.zh-hk ? "儲存 config.toml、Windows DPAPI 加密金鑰 secrets.bin、waystone.db、內置外掛及連結技能。預設位於 %APPDATA%\\Waystone；亦可於下方自訂路徑（重新啟動後生效）。" : "Stores config.toml, Windows DPAPI secrets.bin, waystone.db, bundled plugins, and linked skills. Defaults to %APPDATA%\\Waystone; set a custom folder below if desired (takes effect after restart).");
+                                            : Tr.is-linux
+                                                ? (Tr.zh-hk ? "儲存 config.toml、Linux 加密金鑰 secrets.bin、waystone.db、內置外掛及連結技能。預設位於 ~/.config/Waystone；亦可於下方自訂路徑（重新啟動後生效）。" : "Stores config.toml, Linux encrypted secrets.bin, waystone.db, bundled plugins, and linked skills. Defaults to ~/.config/Waystone; set a custom folder below if desired (takes effect after restart).")
+                                                : (Tr.zh-hk ? "儲存 config.toml、Windows DPAPI 加密金鑰 secrets.bin、waystone.db、內置外掛及連結技能。預設位於 %APPDATA%\\Waystone；亦可於下方自訂路徑（重新啟動後生效）。" : "Stores config.toml, Windows DPAPI secrets.bin, waystone.db, bundled plugins, and linked skills. Defaults to %APPDATA%\\Waystone; set a custom folder below if desired (takes effect after restart).");
                                         font-size: 11.5px;
                                         color: root.text-muted;
                                         wrap: word-wrap;
@@ -5102,7 +5130,9 @@ export component WaystoneWindow inherits Window {
                                         LineEdit {
                                             placeholder-text: Tr.is-macos
                                                 ? (Tr.zh-hk ? "預設（~/Library/Application Support/Waystone）— 留空即使用預設路徑" : "Default (~/Library/Application Support/Waystone) — leave blank to use default")
-                                                : (Tr.zh-hk ? "預設（%APPDATA%\\Waystone）— 留空即使用預設路徑" : "Default (%APPDATA%\\Waystone) — leave blank to use default");
+                                                : Tr.is-linux
+                                                    ? (Tr.zh-hk ? "預設（~/.config/Waystone）— 留空即使用預設路徑" : "Default (~/.config/Waystone) — leave blank to use default")
+                                                    : (Tr.zh-hk ? "預設（%APPDATA%\\Waystone）— 留空即使用預設路徑" : "Default (%APPDATA%\\Waystone) — leave blank to use default");
                                             text <=> root.setting-data-dir;
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -5114,7 +5144,9 @@ export component WaystoneWindow inherits Window {
                                         LineEdit {
                                             placeholder-text: Tr.is-macos
                                                 ? (Tr.zh-hk ? "預設（~/Library/Application Support/Waystone）— 留空即使用預設路徑" : "Default (~/Library/Application Support/Waystone) — leave blank to use default")
-                                                : (Tr.zh-hk ? "預設（%APPDATA%\\Waystone）— 留空即使用預設路徑" : "Default (%APPDATA%\\Waystone) — leave blank to use default");
+                                                : Tr.is-linux
+                                                    ? (Tr.zh-hk ? "預設（~/.config/Waystone）— 留空即使用預設路徑" : "Default (~/.config/Waystone) — leave blank to use default")
+                                                    : (Tr.zh-hk ? "預設（%APPDATA%\\Waystone）— 留空即使用預設路徑" : "Default (%APPDATA%\\Waystone) — leave blank to use default");
                                             text <=> root.setting-data-dir;
                                             min-width: 0px;
                                         }

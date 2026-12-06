@@ -153,7 +153,8 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 /// Returns the default Waystone application data directory
-/// (`%APPDATA%\Waystone` on Windows, `~/Library/Application Support/Waystone` on macOS).
+/// (`%APPDATA%\Waystone` on Windows, `~/Library/Application Support/Waystone` on macOS,
+/// `~/.config/Waystone` on Linux).
 pub fn default_appdata_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA")

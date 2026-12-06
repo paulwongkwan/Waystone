@@ -518,7 +518,7 @@ impl OAuthManager {
         redirect_uri: &str,
     ) -> Result<(String, Option<String>)> {
         let body = serde_json::json!({
-            "client_name": "Waystone Windows Gateway",
+            "client_name": "Waystone Gateway",
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
@@ -608,9 +608,14 @@ pub fn detect_chrome_path(override_path: Option<&str>) -> Option<PathBuf> {
 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        ["google-chrome", "chromium"]
-            .into_iter()
-            .find_map(|c| which::which(c).ok())
+        [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+        ]
+        .into_iter()
+        .find_map(|c| which::which(c).ok())
     }
 }
 

@@ -150,6 +150,8 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
     let installer_idx = select_installer_asset_name(&asset_names).with_context(|| {
         if cfg!(target_os = "macos") {
             "Latest release is missing a macOS Apple Silicon .dmg asset"
+        } else if cfg!(target_os = "linux") {
+            "Latest release is missing a Linux x86_64 AppImage/.deb asset"
         } else {
             "Latest release is missing a Windows x64 setup.exe asset"
         }
@@ -241,6 +243,12 @@ pub fn select_installer_asset_for_target(names: &[&str], target_os: &str) -> Opt
             .iter()
             .position(|n| n.ends_with("-macos-arm64.dmg"))
             .or_else(|| lower.iter().position(|n| n.ends_with("-macos-universal.dmg")))
+    } else if target_os == "linux" {
+        lower
+            .iter()
+            .position(|n| n.ends_with("-linux-x86_64.appimage"))
+            .or_else(|| lower.iter().position(|n| n.ends_with("-linux-amd64.deb")))
+            .or_else(|| lower.iter().position(|n| n.ends_with("-linux-x86_64.tar.gz")))
     } else {
         lower.iter().position(|n| n.ends_with("-x64-setup.exe"))
     }
@@ -274,7 +282,35 @@ pub fn launch_installer(path: &Path) -> Result<()> {
                 .with_context(|| format!("Failed launching installer {}", path.display()))?;
         }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let is_appimage = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+
+        if is_appimage {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            let target_dir = path.parent().unwrap_or(path);
+            std::process::Command::new("xdg-open")
+                .arg(target_dir)
+                .spawn()
+                .with_context(|| {
+                    format!(
+                        "Failed opening folder for AppImage {}",
+                        target_dir.display()
+                    )
+                })?;
+        } else {
+            std::process::Command::new("xdg-open")
+                .arg(path)
+                .spawn()
+                .with_context(|| format!("Failed opening installer {}", path.display()))?;
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         std::process::Command::new(path)
             .spawn()
@@ -294,9 +330,19 @@ mod tests {
             "Waystone-0.1.0-beta.4-x64-portable.zip",
             "Waystone-0.1.0-beta.4-x64-setup.exe",
             "Waystone-0.1.0-beta.4-macos-arm64.dmg",
+            "Waystone-0.1.0-beta.4-linux-amd64.deb",
+            "Waystone-0.1.0-beta.4-linux-x86_64.AppImage",
         ];
         assert_eq!(select_installer_asset_for_target(&assets, "windows"), Some(2));
         assert_eq!(select_installer_asset_for_target(&assets, "macos"), Some(3));
+        assert_eq!(select_installer_asset_for_target(&assets, "linux"), Some(5));
+
+        let deb_only = [
+            "Waystone-0.1.0-beta.4-x64-setup.exe",
+            "Waystone-0.1.0-beta.4-linux-amd64.deb",
+            "Waystone-0.1.0-beta.4-linux-x86_64.tar.gz",
+        ];
+        assert_eq!(select_installer_asset_for_target(&deb_only, "linux"), Some(1));
 
         let universal_only = [
             "Waystone-0.1.0-beta.4-x64-setup.exe",

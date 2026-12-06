@@ -6,6 +6,9 @@ mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 pub(crate) const ID_TRAY_STATUS: usize = 1000;
 pub(crate) const ID_TRAY_OPEN: usize = 1001;
 pub(crate) const ID_TRAY_TAB_CATALOG: usize = 1010;
@@ -63,6 +66,8 @@ pub(crate) fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry>
     let zh = state.zh_hk;
     let startup_label = if cfg!(target_os = "macos") {
         tr(zh, "Start on macOS Login", "登入 macOS 時自動啟動")
+    } else if cfg!(target_os = "linux") {
+        tr(zh, "Start on Linux Login", "登入 Linux 時自動啟動")
     } else {
         tr(zh, "Start with Windows", "隨 Windows 開機啟動")
     };
@@ -202,15 +207,26 @@ pub fn spawn_system_tray(
     macos::spawn_macos_tray(tx, state_provider)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub use linux::TrayHandle;
+
+#[cfg(target_os = "linux")]
+pub fn spawn_system_tray(
+    tx: Sender<TrayEvent>,
+    state_provider: impl Fn() -> TrayMenuState + Send + Sync + 'static,
+) -> TrayHandle {
+    linux::spawn_linux_tray(tx, state_provider)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub struct TrayHandle;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl TrayHandle {
     pub fn remove(&self) {}
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn spawn_system_tray(
     _tx: Sender<TrayEvent>,
     _state_provider: impl Fn() -> TrayMenuState + Send + Sync + 'static,

@@ -280,33 +280,13 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-#[cfg(target_os = "macos")]
-const MACOS_VAULT_MAGIC: &[u8; 4] = b"WSV1";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const UNIX_VAULT_MAGIC: &[u8; 4] = b"WSV1";
 
-#[cfg(target_os = "macos")]
-fn load_or_create_macos_key(vault_path: &Path) -> Result<[u8; 32]> {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn load_or_create_key_file(vault_path: &Path) -> Result<[u8; 32]> {
     use rand::RngCore;
     use std::os::unix::fs::PermissionsExt;
-
-    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
-    if !use_sandbox_file {
-        const SERVICE: &str = "com.waystone.gateway";
-        const ACCOUNT: &str = "vault-master-key";
-        if let Ok(existing) = security_framework::passwords::generic_password(
-            security_framework::passwords::PasswordOptions::new_generic_password(SERVICE, ACCOUNT),
-        ) {
-            if existing.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&existing);
-                return Ok(key);
-            }
-        }
-        let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
-        if security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, &key).is_ok() {
-            return Ok(key);
-        }
-    }
 
     let key_path = vault_path.with_extension("key");
     if key_path.exists() {
@@ -328,6 +308,112 @@ fn load_or_create_macos_key(vault_path: &Path) -> Result<[u8; 32]> {
 }
 
 #[cfg(target_os = "macos")]
+fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
+    use rand::RngCore;
+
+    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    if !use_sandbox_file {
+        const SERVICE: &str = "com.waystone.gateway";
+        const ACCOUNT: &str = "vault-master-key";
+        if let Ok(existing) = security_framework::passwords::generic_password(
+            security_framework::passwords::PasswordOptions::new_generic_password(SERVICE, ACCOUNT),
+        ) {
+            if existing.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&existing);
+                return Ok(key);
+            }
+        }
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        if security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, &key).is_ok() {
+            return Ok(key);
+        }
+    }
+
+    load_or_create_key_file(vault_path)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_hex_key(hex_str: &str) -> Option<[u8; 32]> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        key[i] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(key)
+}
+
+#[cfg(target_os = "linux")]
+fn encode_hex_key(key: &[u8; 32]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
+    use rand::RngCore;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    if use_sandbox_file {
+        return load_or_create_key_file(vault_path);
+    }
+
+    if vault_path.with_extension("key").exists() {
+        return load_or_create_key_file(vault_path);
+    }
+
+    const SERVICE: &str = "com.waystone.gateway";
+    const ACCOUNT: &str = "vault-master-key";
+
+    if let Ok(out) = Command::new("secret-tool")
+        .args(["lookup", "service", SERVICE, "account", ACCOUNT])
+        .output()
+    {
+        if out.status.success() {
+            if let Some(key) = decode_hex_key(&String::from_utf8_lossy(&out.stdout)) {
+                return Ok(key);
+            }
+        }
+    }
+
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    let hex = encode_hex_key(&key);
+
+    if let Ok(mut child) = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=Waystone Vault Master Key",
+            "service",
+            SERVICE,
+            "account",
+            ACCOUNT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(hex.as_bytes());
+        }
+        if let Ok(status) = child.wait() {
+            if status.success() {
+                return Ok(key);
+            }
+        }
+    }
+
+    load_or_create_key_file(vault_path)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn vault_protect(vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
     use aes_gcm::{
         aead::{Aead, KeyInit},
@@ -335,7 +421,7 @@ fn vault_protect(vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
     };
     use rand::RngCore;
 
-    let key = load_or_create_macos_key(vault_path)?;
+    let key = load_or_create_unix_key(vault_path)?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
     let mut nonce_bytes = [0u8; 12];
@@ -343,40 +429,40 @@ fn vault_protect(vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
         .encrypt(nonce, plain)
-        .map_err(|_| anyhow::anyhow!("macOS vault AES-GCM encryption failed"))?;
+        .map_err(|_| anyhow::anyhow!("Unix vault AES-GCM encryption failed"))?;
 
-    let mut out = Vec::with_capacity(MACOS_VAULT_MAGIC.len() + nonce_bytes.len() + ct.len());
-    out.extend_from_slice(MACOS_VAULT_MAGIC);
+    let mut out = Vec::with_capacity(UNIX_VAULT_MAGIC.len() + nonce_bytes.len() + ct.len());
+    out.extend_from_slice(UNIX_VAULT_MAGIC);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ct);
     Ok(out)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn vault_unprotect(vault_path: &Path, cipher_bytes: &[u8]) -> Result<Vec<u8>> {
     use aes_gcm::{
         aead::{Aead, KeyInit},
         Aes256Gcm, Nonce,
     };
 
-    if cipher_bytes.len() < 16 || &cipher_bytes[..4] != MACOS_VAULT_MAGIC {
-        anyhow::bail!("Corrupted or unrecognized macOS secret vault format");
+    if cipher_bytes.len() < 16 || &cipher_bytes[..4] != UNIX_VAULT_MAGIC {
+        anyhow::bail!("Corrupted or unrecognized Unix secret vault format");
     }
-    let key = load_or_create_macos_key(vault_path)?;
+    let key = load_or_create_unix_key(vault_path)?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
     let nonce = Nonce::from_slice(&cipher_bytes[4..16]);
     cipher
         .decrypt(nonce, &cipher_bytes[16..])
-        .map_err(|_| anyhow::anyhow!("macOS vault decryption failed (Keychain key mismatch)"))
+        .map_err(|_| anyhow::anyhow!("Unix vault decryption failed (key mismatch)"))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn vault_protect(_vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
     Ok(plain.to_vec())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn vault_unprotect(_vault_path: &Path, cipher: &[u8]) -> Result<Vec<u8>> {
     Ok(cipher.to_vec())
 }
@@ -403,6 +489,8 @@ mod tests {
             account_label: None,
         };
         vault.set_oauth_token("linear", &bundle).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(std::fs::read(&vault_path).unwrap().starts_with(b"WSV1"));
 
         let reopened = SecretVault::open_path(vault_path).unwrap();
         let loaded = reopened.get_oauth_token("linear").unwrap();
