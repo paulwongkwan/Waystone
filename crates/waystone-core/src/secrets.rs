@@ -341,7 +341,7 @@ fn decode_hex_key(hex_str: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut key = [0u8; 32];
-    for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair = std::str::from_utf8(chunk).ok()?;
         key[i] = u8::from_str_radix(pair, 16).ok()?;
     }
