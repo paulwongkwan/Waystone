@@ -4207,7 +4207,11 @@ for line in sys.stdin:
             name: "PyOnce".into(),
             description: "Test".into(),
             runtime: PluginRuntime::Stdio {
-                command: "python".into(),
+                command: if cfg!(windows) {
+                    "python".into()
+                } else {
+                    "python3".into()
+                },
                 args: vec!["-u".into(), script.to_string_lossy().into_owned()],
                 env_keys: Vec::new(),
             },

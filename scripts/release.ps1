@@ -138,10 +138,17 @@ if ($NoWatch) {
 }
 
 Write-Host "Waiting for GitHub Actions Release workflow for $Tag..."
+$originUrl = git -c safe.directory='*' remote get-url origin
+$repoSlug = $null
+if ($originUrl -match 'github\.com[:/]([^/]+/[^/.]+)(?:\.git)?$') {
+    $repoSlug = $Matches[1]
+}
+$repoArgs = if ($repoSlug) { @("--repo", $repoSlug) } else { @() }
+
 $runId = $null
 for ($i = 0; $i -lt 24; $i++) {
     Start-Sleep -Seconds 5
-    $runsJson = gh run list --workflow release.yml --limit 5 --json databaseId,headBranch,status,url
+    $runsJson = gh run list --workflow release.yml @repoArgs --limit 5 --json databaseId,headBranch,status,url
     if ($LASTEXITCODE -eq 0 -and $runsJson) {
         $runs = $runsJson | ConvertFrom-Json
         $match = $runs | Where-Object { $_.headBranch -eq $Tag } | Select-Object -First 1
@@ -158,8 +165,8 @@ if (-not $runId) {
     exit 0
 }
 
-gh run watch $runId --exit-status
+gh run watch $runId @repoArgs --exit-status
 if ($LASTEXITCODE -ne 0) { throw "Release workflow run $runId failed" }
 
-gh release view $Tag
+gh release view $Tag @repoArgs
 if ($LASTEXITCODE -ne 0) { throw "gh release view $Tag failed" }

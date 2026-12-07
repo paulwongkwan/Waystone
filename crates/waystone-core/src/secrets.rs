@@ -44,7 +44,7 @@ impl SecretVault {
         let bak = path.with_extension("bin.bak");
         let entries = if !path.exists() {
             if bak.exists() {
-                match Self::load_entries_from_path(&bak) {
+                match Self::load_entries_from_path(&bak, &path) {
                     Ok(map) => {
                         let _ = Self::persist(&path, &map);
                         map
@@ -58,7 +58,7 @@ impl SecretVault {
                 BTreeMap::new()
             }
         } else {
-            match Self::load_entries_from_path(&path) {
+            match Self::load_entries_from_path(&path, &path) {
                 Ok(map) => map,
                 Err(err) => {
                     let stamp = std::time::SystemTime::now()
@@ -72,7 +72,7 @@ impl SecretVault {
                         corrupt.display()
                     );
                     if bak.exists() {
-                        match Self::load_entries_from_path(&bak) {
+                        match Self::load_entries_from_path(&bak, &path) {
                             Ok(map) => {
                                 let _ = Self::persist(&path, &map);
                                 map
@@ -94,15 +94,19 @@ impl SecretVault {
         })
     }
 
-    fn load_entries_from_path(path: &Path) -> Result<BTreeMap<String, String>> {
-        let cipher = std::fs::read(path)
-            .with_context(|| format!("Failed to read secret vault at {}", path.display()))?;
+    fn load_entries_from_path(
+        file_path: &Path,
+        key_vault_path: &Path,
+    ) -> Result<BTreeMap<String, String>> {
+        let cipher = std::fs::read(file_path)
+            .with_context(|| format!("Failed to read secret vault at {}", file_path.display()))?;
         if cipher.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let plain = vault_unprotect(path, &cipher)?;
-        let map: BTreeMap<String, String> = serde_json::from_slice(&plain)
-            .with_context(|| format!("Failed to parse secret vault JSON at {}", path.display()))?;
+        let plain = vault_unprotect(key_vault_path, &cipher)?;
+        let map: BTreeMap<String, String> = serde_json::from_slice(&plain).with_context(|| {
+            format!("Failed to parse secret vault JSON at {}", file_path.display())
+        })?;
         Ok(map)
     }
 
