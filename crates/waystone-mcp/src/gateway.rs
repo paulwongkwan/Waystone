@@ -495,6 +495,9 @@ impl McpGateway {
     fn all_manifests_from_cfg(&self, cfg: &AppConfig) -> Vec<PluginManifest> {
         let mut list = default_plugins();
         for mut custom in cfg.custom_plugins.clone() {
+            if list.iter().any(|m| m.id == custom.id) {
+                continue;
+            }
             custom.custom = true;
             list.push(custom);
         }
@@ -4247,5 +4250,40 @@ for line in sys.stdin:
 
         let spawns = std::fs::read_to_string(&counter_file).unwrap();
         assert_eq!(spawns.lines().count(), 1);
+    }
+
+    #[test]
+    fn gflow_is_in_default_plugins_and_deduplicates_legacy_custom_entry() {
+        assert!(default_plugins().iter().any(|m| m.id == "gflow"));
+        let db = Database::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.custom_plugins.push(PluginManifest {
+            id: "gflow".into(),
+            name: "gflow".into(),
+            description: "Legacy custom".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "gflow".into(),
+                args: vec!["mcp".into(), "run".into()],
+                env_keys: Vec::new(),
+            },
+            default_enabled: true,
+            category: "Custom".into(),
+            setup_url: None,
+            setup_instructions: None,
+            source_url: None,
+            secret_required: false,
+            bundled_skill_names: Vec::new(),
+            custom: true,
+        });
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        let gflow_entries: Vec<_> = gw
+            .all_manifests()
+            .into_iter()
+            .filter(|m| m.id == "gflow")
+            .collect();
+        assert_eq!(gflow_entries.len(), 1);
+        assert!(!gflow_entries[0].custom);
     }
 }

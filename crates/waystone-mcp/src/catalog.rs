@@ -816,6 +816,26 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             source_url: Some("https://developer.squareup.com/docs/mcp".into()),
             secret_required: false,
         },
+        PluginManifest {
+            id: "gflow".into(),
+            name: "Google Flow (gflow)".into(),
+            description: "Google Flow (gflow-cli) MCP server for generating images, videos, and multi-scene movies via Veo and Imagen models.".into(),
+            category: "Media".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "gflow".into(),
+                args: vec!["mcp".into(), "run".into()],
+                env_keys: vec![],
+            },
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec![],
+            setup_instructions: Some(
+                "1. Install gflow-cli (https://github.com/ffroliva/gflow-cli) so `gflow` is available on PATH or in `~/.local/bin`.\n2. Authenticate your Google Flow session with `gflow auth login`.\n3. Enable this plugin in Waystone — it launches `gflow mcp run` over stdio.".into(),
+            ),
+            setup_url: Some("https://github.com/ffroliva/gflow-cli".into()),
+            source_url: Some("https://github.com/ffroliva/gflow-cli".into()),
+            secret_required: false,
+        },
     ]
 }
 
@@ -928,7 +948,7 @@ mod tests {
     fn catalog_plugins_have_icons_clean_names_and_token_instructions() {
         let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/plugin-icons");
         let plugins = default_plugins();
-        assert_eq!(plugins.len(), 26);
+        assert_eq!(plugins.len(), 27);
 
         for m in plugins {
             // Clean names: never embed third-party agent names in default catalog display names
