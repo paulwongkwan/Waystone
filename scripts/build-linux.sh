@@ -2,6 +2,23 @@
 set -euo pipefail
 
 VERSION="${1:-0.1.0-beta.10}"
+RAW_ARCH="${2:-$(uname -m)}"
+case "$RAW_ARCH" in
+  x86_64|amd64)
+    ARCH_NAME="x86_64"
+    DEB_ARCH="amd64"
+    APPIMAGE_ARCH="x86_64"
+    ;;
+  aarch64|arm64)
+    ARCH_NAME="aarch64"
+    DEB_ARCH="arm64"
+    APPIMAGE_ARCH="aarch64"
+    ;;
+  *)
+    echo "Unsupported Linux architecture: $RAW_ARCH" >&2
+    exit 1
+    ;;
+esac
 # Debian versions treat '-' as revision separator; use '~' for prereleases so 0.1.0~beta.9 < 0.1.0
 DEB_VERSION="${VERSION//-/\~}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,7 +27,7 @@ DIST_DIR="$REPO_ROOT/dist"
 
 cd "$REPO_ROOT"
 
-echo "Building Waystone ($VERSION) for Linux x86_64..."
+echo "Building Waystone ($VERSION) for Linux ${ARCH_NAME}..."
 cargo build --release
 
 BIN_PATH="$REPO_ROOT/target/release/waystone"
@@ -36,17 +53,17 @@ StartupWMClass=waystone
 "
 
 # 1. Portable tar.gz
-TAR_NAME="Waystone-${VERSION}-linux-x86_64.tar.gz"
-TAR_STAGE="$WORK_DIR/tar/waystone-${VERSION}-linux-x86_64"
+TAR_NAME="Waystone-${VERSION}-linux-${ARCH_NAME}.tar.gz"
+TAR_STAGE="$WORK_DIR/tar/waystone-${VERSION}-linux-${ARCH_NAME}"
 mkdir -p "$TAR_STAGE"
 cp "$BIN_PATH" "$TAR_STAGE/waystone"
 chmod +x "$TAR_STAGE/waystone"
 cp "$REPO_ROOT/assets/icon.png" "$TAR_STAGE/waystone.png"
 printf '%s' "$DESKTOP_CONTENT" > "$TAR_STAGE/waystone.desktop"
-tar -C "$WORK_DIR/tar" -czf "$DIST_DIR/$TAR_NAME" "waystone-${VERSION}-linux-x86_64"
+tar -C "$WORK_DIR/tar" -czf "$DIST_DIR/$TAR_NAME" "waystone-${VERSION}-linux-${ARCH_NAME}"
 
 # 2. Debian (.deb) package
-DEB_NAME="Waystone-${VERSION}-linux-amd64.deb"
+DEB_NAME="Waystone-${VERSION}-linux-${DEB_ARCH}.deb"
 DEB_STAGE="$WORK_DIR/deb"
 mkdir -p \
   "$DEB_STAGE/DEBIAN" \
@@ -64,7 +81,7 @@ Package: waystone
 Version: ${DEB_VERSION}
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: ${DEB_ARCH}
 Maintainer: Waystone Contributors <noreply@github.com>
 Depends: libc6, libfontconfig1, libxkbcommon0, libssl3 | libssl1.1
 Description: Slim, native cross-platform Skill & MCP Gateway
@@ -75,7 +92,7 @@ EOF
 dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DIST_DIR/$DEB_NAME"
 
 # 3. AppImage
-APPIMAGE_NAME="Waystone-${VERSION}-linux-x86_64.AppImage"
+APPIMAGE_NAME="Waystone-${VERSION}-linux-${ARCH_NAME}.AppImage"
 APPDIR="$WORK_DIR/Waystone.AppDir"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 cp "$BIN_PATH" "$APPDIR/usr/bin/waystone"
@@ -94,17 +111,18 @@ chmod 0755 "$APPDIR/AppRun"
 
 APPIMAGETOOL_BIN="$(command -v appimagetool || true)"
 if [[ -z "$APPIMAGETOOL_BIN" ]]; then
-  APPIMAGETOOL_BIN="$WORK_DIR/appimagetool-x86_64.AppImage"
-  echo "Downloading appimagetool-x86_64.AppImage..."
+  APPIMAGETOOL_BIN="$WORK_DIR/appimagetool-${APPIMAGE_ARCH}.AppImage"
+  echo "Downloading appimagetool-${APPIMAGE_ARCH}.AppImage..."
   curl -fsSL -o "$APPIMAGETOOL_BIN" \
-    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
   chmod +x "$APPIMAGETOOL_BIN"
 fi
 
-ARCH=x86_64 "$APPIMAGETOOL_BIN" --appimage-extract-and-run "$APPDIR" "$DIST_DIR/$APPIMAGE_NAME"
+ARCH="${APPIMAGE_ARCH}" "$APPIMAGETOOL_BIN" --appimage-extract-and-run "$APPDIR" "$DIST_DIR/$APPIMAGE_NAME"
 chmod +x "$DIST_DIR/$APPIMAGE_NAME"
 
-(cd "$DIST_DIR" && sha256sum "$APPIMAGE_NAME" "$DEB_NAME" "$TAR_NAME" > SHA256SUMS.linux.txt)
+SUMS_FILE="SHA256SUMS.linux-${ARCH_NAME}.txt"
+(cd "$DIST_DIR" && sha256sum "$APPIMAGE_NAME" "$DEB_NAME" "$TAR_NAME" > "$SUMS_FILE")
 echo "Linux packaging complete:"
 ls -lh "$DIST_DIR/$APPIMAGE_NAME" "$DIST_DIR/$DEB_NAME" "$DIST_DIR/$TAR_NAME"
-cat "$DIST_DIR/SHA256SUMS.linux.txt"
+cat "$DIST_DIR/$SUMS_FILE"

@@ -149,11 +149,14 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
     let asset_names: Vec<&str> = rel.assets.iter().map(|a| a.name.as_str()).collect();
     let installer_idx = select_installer_asset_name(&asset_names).with_context(|| {
         if cfg!(target_os = "macos") {
-            "Latest release is missing a macOS Apple Silicon .dmg asset"
+            "Latest release is missing a macOS Apple Silicon .dmg asset".to_string()
         } else if cfg!(target_os = "linux") {
-            "Latest release is missing a Linux x86_64 AppImage/.deb asset"
+            format!(
+                "Latest release is missing a Linux {} AppImage/.deb asset",
+                std::env::consts::ARCH
+            )
         } else {
-            "Latest release is missing a Windows x64 setup.exe asset"
+            "Latest release is missing a Windows x64 setup.exe asset".to_string()
         }
     })?;
     let installer = &rel.assets[installer_idx];
@@ -233,10 +236,19 @@ pub async fn download_and_verify_installer(info: &UpdateInfo) -> Result<PathBuf>
 }
 
 pub fn select_installer_asset_name(names: &[&str]) -> Option<usize> {
-    select_installer_asset_for_target(names, std::env::consts::OS)
+    select_installer_asset_for_target_arch(names, std::env::consts::OS, std::env::consts::ARCH)
 }
 
+#[cfg(test)]
 pub fn select_installer_asset_for_target(names: &[&str], target_os: &str) -> Option<usize> {
+    select_installer_asset_for_target_arch(names, target_os, "x86_64")
+}
+
+pub fn select_installer_asset_for_target_arch(
+    names: &[&str],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<usize> {
     let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
     if target_os == "macos" {
         lower
@@ -244,11 +256,19 @@ pub fn select_installer_asset_for_target(names: &[&str], target_os: &str) -> Opt
             .position(|n| n.ends_with("-macos-arm64.dmg"))
             .or_else(|| lower.iter().position(|n| n.ends_with("-macos-universal.dmg")))
     } else if target_os == "linux" {
-        lower
-            .iter()
-            .position(|n| n.ends_with("-linux-x86_64.appimage"))
-            .or_else(|| lower.iter().position(|n| n.ends_with("-linux-amd64.deb")))
-            .or_else(|| lower.iter().position(|n| n.ends_with("-linux-x86_64.tar.gz")))
+        if target_arch == "aarch64" {
+            lower
+                .iter()
+                .position(|n| n.ends_with("-linux-aarch64.appimage"))
+                .or_else(|| lower.iter().position(|n| n.ends_with("-linux-arm64.deb")))
+                .or_else(|| lower.iter().position(|n| n.ends_with("-linux-aarch64.tar.gz")))
+        } else {
+            lower
+                .iter()
+                .position(|n| n.ends_with("-linux-x86_64.appimage"))
+                .or_else(|| lower.iter().position(|n| n.ends_with("-linux-amd64.deb")))
+                .or_else(|| lower.iter().position(|n| n.ends_with("-linux-x86_64.tar.gz")))
+        }
     } else {
         lower.iter().position(|n| n.ends_with("-x64-setup.exe"))
     }
@@ -350,6 +370,34 @@ mod tests {
         ];
         assert_eq!(
             select_installer_asset_for_target(&universal_only, "macos"),
+            Some(1)
+        );
+
+        let linux_arm_assets = [
+            "Waystone-0.1.0-beta.11-linux-x86_64.AppImage",
+            "Waystone-0.1.0-beta.11-linux-arm64.deb",
+            "Waystone-0.1.0-beta.11-linux-aarch64.AppImage",
+            "Waystone-0.1.0-beta.11-linux-aarch64.tar.gz",
+        ];
+        assert_eq!(
+            select_installer_asset_for_target_arch(&linux_arm_assets, "linux", "aarch64"),
+            Some(2)
+        );
+        let linux_arm_deb_only = [
+            "Waystone-0.1.0-beta.11-linux-x86_64.AppImage",
+            "Waystone-0.1.0-beta.11-linux-arm64.deb",
+            "Waystone-0.1.0-beta.11-linux-aarch64.tar.gz",
+        ];
+        assert_eq!(
+            select_installer_asset_for_target_arch(&linux_arm_deb_only, "linux", "aarch64"),
+            Some(1)
+        );
+        let linux_arm_tar_only = [
+            "Waystone-0.1.0-beta.11-linux-x86_64.AppImage",
+            "Waystone-0.1.0-beta.11-linux-aarch64.tar.gz",
+        ];
+        assert_eq!(
+            select_installer_asset_for_target_arch(&linux_arm_tar_only, "linux", "aarch64"),
             Some(1)
         );
     }
