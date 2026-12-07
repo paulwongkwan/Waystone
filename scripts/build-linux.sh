@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.1.0-beta.9}"
+VERSION="${1:-0.1.0-beta.10}"
 # Debian versions treat '-' as revision separator; use '~' for prereleases so 0.1.0~beta.9 < 0.1.0
 DEB_VERSION="${VERSION//-/\~}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
