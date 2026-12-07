@@ -229,6 +229,8 @@ impl Default for HttpMcpClient {
 impl HttpMcpClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(45))
             .user_agent("Waystone/0.1")
             .build()
@@ -278,12 +280,16 @@ impl HttpMcpClient {
         }
         let sid = self.initialize(url, auth).await.ok().flatten();
         if let Some(ref s) = sid {
-            self.sessions.lock().await.insert(key, s.clone());
+            let mut guard = self.sessions.lock().await;
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, s.clone());
         }
         sid
     }
 
-    async fn invalidate_session(&self, url: &str, auth: Option<&HttpAuth>) {
+    pub(crate) async fn invalidate_session(&self, url: &str, auth: Option<&HttpAuth>) {
         let key = Self::session_key(url, auth);
         self.sessions.lock().await.remove(&key);
     }

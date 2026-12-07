@@ -19,14 +19,23 @@ use crate::oauth::OAuthManager;
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef,
 };
-use crate::transport::http::{
-    is_google_workspace_mcp_url, ElicitationDecision, HttpAuth, HttpMcpClient,
-};
+use crate::transport::http::{ElicitationDecision, HttpAuth, HttpMcpClient};
 use crate::transport::stdio::StdioClient;
 
 struct RunningStdio {
     client: Arc<StdioClient>,
     last_used: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct RespawnBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Instant,
+}
+
+fn keep_warm_backoff_secs(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(4);
+    30u64.saturating_mul(1u64 << shift).min(300)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +150,8 @@ pub struct McpGateway {
     http_client: HttpMcpClient,
     job: Option<WindowsJobObject>,
     stdio_pool: AsyncMutex<HashMap<String, RunningStdio>>,
+    stdio_spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    respawn_backoff: RwLock<HashMap<String, RespawnBackoff>>,
     plugin_errors: RwLock<HashMap<String, String>>,
     plugin_logs: RwLock<HashMap<String, VecDeque<String>>>,
     approval_tx: RwLock<Option<mpsc::UnboundedSender<PendingToolApproval>>>,
@@ -166,6 +177,8 @@ impl McpGateway {
             http_client: HttpMcpClient::new(),
             job,
             stdio_pool: AsyncMutex::new(HashMap::new()),
+            stdio_spawn_locks: AsyncMutex::new(HashMap::new()),
+            respawn_backoff: RwLock::new(HashMap::new()),
             plugin_errors: RwLock::new(HashMap::new()),
             plugin_logs: RwLock::new(HashMap::new()),
             approval_tx: RwLock::new(None),
@@ -175,7 +188,7 @@ impl McpGateway {
         });
 
         {
-            let cfg = gw.config.read().unwrap().clone();
+            let cfg = gw.read_config().clone();
             let manifests = gw.all_manifests_from_cfg(&cfg);
             let active_ids: Vec<String> = manifests.iter().map(|m| m.id.clone()).collect();
             let _ = gw.db.prune_removed_plugin_tools(&active_ids);
@@ -193,13 +206,54 @@ impl McpGateway {
         Ok(gw)
     }
 
+    fn read_config(&self) -> std::sync::RwLockReadGuard<'_, AppConfig> {
+        self.config.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_config(&self) -> std::sync::RwLockWriteGuard<'_, AppConfig> {
+        self.config.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read_plugin_errors(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, String>> {
+        self.plugin_errors.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_plugin_errors(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, String>> {
+        self.plugin_errors.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read_plugin_logs(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, VecDeque<String>>> {
+        self.plugin_logs.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_plugin_logs(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, VecDeque<String>>> {
+        self.plugin_logs.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_backoff(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, RespawnBackoff>> {
+        self.respawn_backoff.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_respawn_backoff(&self, plugin_id: &str) {
+        self.write_backoff().remove(plugin_id);
+    }
+
+    async fn spawn_lock_for(&self, plugin_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.stdio_spawn_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(plugin_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     pub fn set_approval_channel(&self, tx: mpsc::UnboundedSender<PendingToolApproval>) {
-        *self.approval_tx.write().unwrap() = Some(tx);
+        *self.approval_tx.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
     fn append_plugin_log(&self, plugin_id: &str, msg: impl AsRef<str>) {
         let stamped = format!("[{}] {}", Local::now().format("%H:%M:%S"), msg.as_ref());
-        let mut guard = self.plugin_logs.write().unwrap();
+        let mut guard = self.write_plugin_logs();
         let buf = guard
             .entry(plugin_id.to_string())
             .or_insert_with(|| VecDeque::with_capacity(150));
@@ -259,31 +313,9 @@ impl McpGateway {
         Ok(())
     }
 
-    pub fn set_tool_require_approval(
-        &self,
-        plugin_id: &str,
-        tool_name: &str,
-        require: bool,
-    ) -> Result<()> {
-        self.update_config(|cfg| {
-            let ucfg = cfg.plugins.entry(plugin_id.to_string()).or_default();
-            toggle_vec_item(&mut ucfg.require_approval_tools, tool_name, require);
-        })?;
-        self.append_plugin_log(
-            plugin_id,
-            format!(
-                "Tool `{tool_name}` approval prompt {}",
-                if require { "enabled" } else { "disabled" }
-            ),
-        );
-        Ok(())
-    }
-
     pub async fn get_plugin_logs(&self, plugin_id: &str) -> Vec<String> {
         let mut lines: Vec<String> = self
-            .plugin_logs
-            .read()
-            .unwrap()
+            .read_plugin_logs()
             .get(plugin_id)
             .map(|d| d.iter().cloned().collect())
             .unwrap_or_default();
@@ -301,12 +333,13 @@ impl McpGateway {
     }
 
     pub fn clear_plugin_logs(&self, plugin_id: &str) {
-        self.plugin_logs.write().unwrap().remove(plugin_id);
+        self.write_plugin_logs().remove(plugin_id);
     }
 
     pub async fn restart_plugin(&self, plugin_id: &str) -> Result<usize> {
         self.stop_stdio_plugin(plugin_id).await;
-        self.plugin_errors.write().unwrap().remove(plugin_id);
+        self.write_plugin_errors().remove(plugin_id);
+        self.clear_respawn_backoff(plugin_id);
         self.append_plugin_log(plugin_id, "Restart requested; re-indexing tools");
         let res = self.refresh_plugin_tools(plugin_id).await;
         self.notify_plugins_changed();
@@ -352,12 +385,10 @@ impl McpGateway {
         })?;
         self.append_plugin_log(plugin_id, format!("Switched active OAuth account to `{acct}`"));
         if let Err(err) = self.refresh_plugin_tools(plugin_id).await {
-            self.plugin_errors
-                .write()
-                .unwrap()
+            self.write_plugin_errors()
                 .insert(plugin_id.to_string(), err.to_string());
         } else {
-            self.plugin_errors.write().unwrap().remove(plugin_id);
+            self.write_plugin_errors().remove(plugin_id);
         }
         self.notify_plugins_changed();
         Ok(())
@@ -384,7 +415,10 @@ impl McpGateway {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        *self.on_plugins_changed.write().unwrap() = Some(Arc::new(cb));
+        *self
+            .on_plugins_changed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
     }
 
     pub fn subscribe_plugins_changed(&self) -> broadcast::Receiver<()> {
@@ -398,7 +432,11 @@ impl McpGateway {
 
     pub fn notify_plugins_changed(&self) {
         let _ = self.plugins_changed_tx.send(());
-        let cb = self.on_plugins_changed.read().unwrap().clone();
+        let cb = self
+            .on_plugins_changed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(f) = cb {
             f();
         }
@@ -430,7 +468,7 @@ impl McpGateway {
     }
 
     pub fn config_snapshot(&self) -> AppConfig {
-        self.config.read().unwrap().clone()
+        self.read_config().clone()
     }
 
     pub fn update_config<F>(&self, f: F) -> Result<AppConfig>
@@ -439,7 +477,7 @@ impl McpGateway {
     {
         // Transactional: mutate a copy, persist it, and only then publish it in memory,
         // so a failed save never leaves the UI showing state that is not on disk.
-        let mut guard = self.config.write().unwrap();
+        let mut guard = self.write_config();
         let mut next = guard.clone();
         f(&mut next);
         if self.persist_config {
@@ -450,7 +488,7 @@ impl McpGateway {
     }
 
     pub fn all_manifests(&self) -> Vec<PluginManifest> {
-        let cfg = self.config.read().unwrap();
+        let cfg = self.read_config();
         self.all_manifests_from_cfg(&cfg)
     }
 
@@ -464,7 +502,7 @@ impl McpGateway {
     }
 
     pub fn enabled_manifests(&self) -> Vec<PluginManifest> {
-        let cfg = self.config.read().unwrap();
+        let cfg = self.read_config();
         self.all_manifests_from_cfg(&cfg)
             .into_iter()
             .filter(|m| cfg.is_plugin_enabled(&m.id, m.default_enabled))
@@ -588,11 +626,11 @@ impl McpGateway {
             match self.refresh_plugin_tools(&id).await {
                 Ok(cnt) => {
                     indexed_tools = cnt;
-                    self.plugin_errors.write().unwrap().remove(&id);
+                    self.write_plugin_errors().remove(&id);
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    self.plugin_errors.write().unwrap().insert(id.clone(), msg.clone());
+                    self.write_plugin_errors().insert(id.clone(), msg.clone());
                     warning = Some(msg);
                 }
             }
@@ -626,7 +664,7 @@ impl McpGateway {
             .db
             .count_tools_for_plugins(std::slice::from_ref(&manifest.id))
             .unwrap_or(0);
-        let warning = self.plugin_errors.read().unwrap().get(&manifest.id).cloned();
+        let warning = self.read_plugin_errors().get(&manifest.id).cloned();
         self.notify_plugins_changed();
 
         Ok(json!({
@@ -660,7 +698,7 @@ impl McpGateway {
                 cfg.plugins.remove(&manifest.id);
             })?;
             let _ = self.db.replace_plugin_tools(&manifest.id, &[]);
-            self.plugin_errors.write().unwrap().remove(&manifest.id);
+            self.write_plugin_errors().remove(&manifest.id);
             let _ = self.vault.remove_oauth_token(&manifest.id);
             let _ = self.vault.remove(&format!("pat:{}", manifest.id));
             match &manifest.runtime {
@@ -953,7 +991,7 @@ impl McpGateway {
             let pool = self.stdio_pool.lock().await;
             pool.keys().cloned().collect()
         };
-        let errors = self.plugin_errors.read().unwrap().clone();
+        let errors = self.read_plugin_errors().clone();
 
         let mut out = Vec::with_capacity(manifests.len());
         for m in manifests {
@@ -1056,7 +1094,8 @@ impl McpGateway {
         // (explicit `true` choices stay recorded); enabling it only restores those explicit choices.
         self.db.set_plugin_skills_availability(plugin_id, false)?;
         if enabled {
-            let overrides = self.config.read().unwrap().skill_overrides.clone();
+            self.clear_respawn_backoff(plugin_id);
+            let overrides = self.read_config().skill_overrides.clone();
             for q in self.db.list_plugin_skill_qnames(plugin_id).unwrap_or_default() {
                 if overrides.get(&q) == Some(&true) {
                     let _ = self.db.set_skill_available(&q, true);
@@ -1066,17 +1105,16 @@ impl McpGateway {
         self.db.bump_catalog_revision(None)?;
 
         if !enabled {
+            self.clear_respawn_backoff(plugin_id);
             self.stop_stdio_plugin(plugin_id).await;
         } else {
             // Best-effort tool cache warm on enable; if missing runtime or OAuth, record error without failing toggle.
             if let Err(err) = self.refresh_plugin_tools(plugin_id).await {
                 tracing::warn!("Tool refresh on enable `{plugin_id}`: {err}");
-                self.plugin_errors
-                    .write()
-                    .unwrap()
+                self.write_plugin_errors()
                     .insert(plugin_id.to_string(), err.to_string());
             } else {
-                self.plugin_errors.write().unwrap().remove(plugin_id);
+                self.write_plugin_errors().remove(plugin_id);
             }
         }
         Ok(())
@@ -1138,8 +1176,37 @@ impl McpGateway {
                     entry.client.shutdown().await;
                 }
                 for id in to_respawn {
+                    let now = Instant::now();
+                    let due = {
+                        let backoff = gw.respawn_backoff.read().unwrap_or_else(|e| e.into_inner());
+                        backoff
+                            .get(&id)
+                            .map(|b| now >= b.next_retry_at)
+                            .unwrap_or(true)
+                    };
+                    if !due {
+                        continue;
+                    }
                     tracing::info!("Respawning keep-warm stdio MCP plugin `{id}`");
-                    let _ = gw.refresh_plugin_tools(&id).await;
+                    match gw.refresh_plugin_tools(&id).await {
+                        Ok(_) => {
+                            gw.clear_respawn_backoff(&id);
+                        }
+                        Err(err) => {
+                            let mut backoff = gw.write_backoff();
+                            let entry = backoff.entry(id.clone()).or_insert(RespawnBackoff {
+                                consecutive_failures: 0,
+                                next_retry_at: now,
+                            });
+                            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                            let delay = keep_warm_backoff_secs(entry.consecutive_failures);
+                            entry.next_retry_at = now + Duration::from_secs(delay);
+                            tracing::warn!(
+                                "Keep-warm respawn of `{id}` failed (attempt {}): {err}; next retry in {delay}s",
+                                entry.consecutive_failures
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -1163,7 +1230,7 @@ impl McpGateway {
         for id in ids {
             if let Err(err) = self.refresh_plugin_tools(&id).await {
                 tracing::warn!("Keep-warm start of `{id}` failed: {err}");
-                self.plugin_errors.write().unwrap().insert(id, err.to_string());
+                self.write_plugin_errors().insert(id, err.to_string());
             }
         }
     }
@@ -1194,9 +1261,45 @@ impl McpGateway {
             }
             PluginRuntime::RemoteHttp { url, auth_mode } => {
                 let auth = self.resolve_http_auth(&manifest.id, auth_mode).await?;
-                self.http_client
+                match self
+                    .http_client
                     .list_tools_with_lang(url, auth.as_ref(), Some(self.accept_language()))
-                    .await?
+                    .await
+                {
+                    Ok(tools) => tools,
+                    Err(err)
+                        if matches!(auth_mode, AuthMode::OAuth2 { .. })
+                            && err.to_string().contains("401 Unauthorized") =>
+                    {
+                        let failed_tok = match auth.as_ref() {
+                            Some(HttpAuth::Bearer(t)) => Some(t.as_str()),
+                            _ => None,
+                        };
+                        let acct = self.active_plugin_oauth_account(&manifest.id);
+                        if let Ok(Some(new_tok)) = self
+                            .oauth
+                            .force_refresh_access_token_for(
+                                &manifest.id,
+                                acct.as_deref(),
+                                failed_tok,
+                            )
+                            .await
+                        {
+                            self.http_client.invalidate_session(url, auth.as_ref()).await;
+                            let fresh_auth = HttpAuth::Bearer(new_tok);
+                            self.http_client
+                                .list_tools_with_lang(
+                                    url,
+                                    Some(&fresh_auth),
+                                    Some(self.accept_language()),
+                                )
+                                .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         };
 
@@ -1215,7 +1318,8 @@ impl McpGateway {
 
         let count = records.len();
         self.db.replace_plugin_tools(&manifest.id, &records)?;
-        self.plugin_errors.write().unwrap().remove(plugin_id);
+        self.write_plugin_errors().remove(plugin_id);
+        self.clear_respawn_backoff(plugin_id);
         self.append_plugin_log(plugin_id, format!("Indexed {count} tool(s)"));
         Ok(count)
     }
@@ -1265,15 +1369,21 @@ impl McpGateway {
         manifest: &PluginManifest,
         user_cfg: &PluginUserConfig,
     ) -> Result<Arc<StdioClient>> {
-        {
+        let spawn_lock = self.spawn_lock_for(&manifest.id).await;
+        let _spawn_guard = spawn_lock.lock().await;
+
+        let stale = {
             let mut pool = self.stdio_pool.lock().await;
             if let Some(existing) = pool.get_mut(&manifest.id) {
                 if existing.client.is_alive().await {
                     existing.last_used = Instant::now();
                     return Ok(Arc::clone(&existing.client));
                 }
-                pool.remove(&manifest.id);
             }
+            pool.remove(&manifest.id)
+        };
+        if let Some(old) = stale {
+            old.client.shutdown().await;
         }
 
         let PluginRuntime::Stdio {
@@ -1317,14 +1427,19 @@ impl McpGateway {
             }
         };
 
-        let mut pool = self.stdio_pool.lock().await;
-        pool.insert(
-            manifest.id.clone(),
-            RunningStdio {
-                client: Arc::clone(&client),
-                last_used: Instant::now(),
-            },
-        );
+        let replaced = {
+            let mut pool = self.stdio_pool.lock().await;
+            pool.insert(
+                manifest.id.clone(),
+                RunningStdio {
+                    client: Arc::clone(&client),
+                    last_used: Instant::now(),
+                },
+            )
+        };
+        if let Some(old) = replaced {
+            old.client.shutdown().await;
+        }
         Ok(client)
     }
 
@@ -1501,7 +1616,7 @@ impl McpGateway {
     }
 
     pub fn last_plugin_error(&self, plugin_id: &str) -> Option<String> {
-        self.plugin_errors.read().unwrap().get(plugin_id).cloned()
+        self.read_plugin_errors().get(plugin_id).cloned()
     }
 
     pub fn plugin_auth_requirement(&self, plugin_id: &str) -> PluginAuthRequirement {
@@ -2283,7 +2398,7 @@ impl McpGateway {
             .iter()
             .filter(|pid| !tools.iter().any(|t| t.plugin_id == **pid))
             .map(|pid| {
-                let err = self.plugin_errors.read().unwrap().get(pid).cloned();
+                let err = self.read_plugin_errors().get(pid).cloned();
                 json!({
                     "plugin_id": pid,
                     "last_error": err
@@ -2345,75 +2460,6 @@ impl McpGateway {
         }
 
         let user_cfg = cfg.plugins.get(&manifest.id).cloned().unwrap_or_default();
-        let is_google_ws_http = matches!(
-            &manifest.runtime,
-            PluginRuntime::RemoteHttp { url, .. } if is_google_workspace_mcp_url(url)
-        );
-        let explicit_approval = user_cfg.require_approval_tools.iter().any(|t| t == &tool_name);
-        let needs_approval = explicit_approval
-            || (!is_google_ws_http
-                && cfg.confirm_write_tools
-                && is_write_or_destructive_tool(&tool_name));
-        if needs_approval {
-            let preview = serde_json::to_string_pretty(&arguments).unwrap_or_else(|_| "{}".into());
-            let prompt_title = if is_zh_hk(&cfg.language) {
-                "確認執行敏感／寫入工具".to_string()
-            } else {
-                "Confirm Tool Execution".to_string()
-            };
-            let local_options = vec![
-                ApprovalOption {
-                    value: "ALLOW_ONCE".into(),
-                    label: if is_zh_hk(&cfg.language) {
-                        "僅允許此次".into()
-                    } else {
-                        "Allow Once".into()
-                    },
-                    is_deny: false,
-                },
-                ApprovalOption {
-                    value: "DENY_ONCE".into(),
-                    label: if is_zh_hk(&cfg.language) {
-                        "拒絕".into()
-                    } else {
-                        "Deny".into()
-                    },
-                    is_deny: true,
-                },
-            ];
-            if let Some(decision) = self
-                .request_gui_approval(
-                    &manifest.id,
-                    &manifest.name,
-                    &tool_name,
-                    prompt_title,
-                    preview,
-                    local_options,
-                    60,
-                )
-                .await
-            {
-                let allowed = decision
-                    .as_deref()
-                    .is_some_and(|v| !v.to_ascii_uppercase().starts_with("DENY"));
-                if !allowed {
-                    let ms = start.elapsed().as_millis() as i64;
-                    let msg = format!(
-                        "Execution of `{plugin_id}__{tool_name}` denied or timed out waiting for user approval."
-                    );
-                    self.append_plugin_log(&manifest.id, &msg);
-                    let _ = self.db.log_audit(
-                        "call_tool",
-                        &format!("{plugin_id}__{tool_name}"),
-                        Some(&plugin_id),
-                        ms,
-                        false,
-                        &msg,
-                    );
-                    return McpCallToolResult::error(msg);
-                }
-            }
-        }
 
         let res = self
             .invoke_plugin_tool(&manifest, &user_cfg, &tool_name, arguments)
@@ -2441,9 +2487,7 @@ impl McpGateway {
             }
             Err(err) => {
                 self.append_plugin_log(&plugin_id, format!("tools/call `{tool_name}` failed: {err}"));
-                self.plugin_errors
-                    .write()
-                    .unwrap()
+                self.write_plugin_errors()
                     .insert(plugin_id.clone(), err.to_string());
                 let _ = self.db.log_audit(
                     "call_tool",
@@ -2535,7 +2579,11 @@ impl McpGateway {
         options: Vec<ApprovalOption>,
         timeout_secs: u64,
     ) -> Option<Option<String>> {
-        let tx = self.approval_tx.read().unwrap().clone()?;
+        let tx = self
+            .approval_tx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
         let (resp_tx, resp_rx) = oneshot::channel();
         let approval = PendingToolApproval {
             id: uuid::Uuid::new_v4().to_string(),
@@ -2568,18 +2616,45 @@ impl McpGateway {
                 "Built-in plugin `{}` has been removed; configure a catalog or custom MCP server.",
                 manifest.id
             ))),
-            PluginRuntime::Stdio { .. } => match self.get_or_spawn_stdio(manifest, user_cfg).await {
-                Ok(client) => match client.call_tool(tool_name, arguments).await {
-                    Ok(out) => Ok(out),
+            PluginRuntime::Stdio { .. } => {
+                let client = self.get_or_spawn_stdio(manifest, user_cfg).await?;
+                match client.call_tool(tool_name, arguments.clone()).await {
+                    Ok(out) => {
+                        self.clear_respawn_backoff(&manifest.id);
+                        Ok(out)
+                    }
                     Err(e) => {
+                        let msg = e.to_string();
+                        let is_timeout = msg.contains("Timed out");
+                        let pre_response_dead = msg.contains("stdio write failed")
+                            || (!is_timeout && !client.is_alive().await);
                         if !client.is_alive().await {
                             self.stop_stdio_plugin(&manifest.id).await;
                         }
-                        Err(e)
+                        if pre_response_dead {
+                            self.append_plugin_log(
+                                &manifest.id,
+                                format!("Stdio process exited before handling `{tool_name}`; respawning once"),
+                            );
+                            let fresh = self.get_or_spawn_stdio(manifest, user_cfg).await?;
+                            match fresh.call_tool(tool_name, arguments).await {
+                                Ok(out) => {
+                                    self.clear_respawn_backoff(&manifest.id);
+                                    Ok(out)
+                                }
+                                Err(retry_err) => {
+                                    if !fresh.is_alive().await {
+                                        self.stop_stdio_plugin(&manifest.id).await;
+                                    }
+                                    Err(retry_err)
+                                }
+                            }
+                        } else {
+                            Err(e)
+                        }
                     }
-                },
-                Err(e) => Err(e),
-            },
+                }
+            }
             PluginRuntime::RemoteHttp { url, auth_mode } => {
                 let auth = match self.resolve_http_auth(&manifest.id, auth_mode).await {
                     Ok(Some(a)) => Some(a),
@@ -2593,55 +2668,113 @@ impl McpGateway {
                     Err(e) => return Err(e),
                 };
                 let accept_lang = self.accept_language();
-                self.http_client
-                    .call_tool_with_elicitation(
+                let res = self
+                    .call_http_tool_with_elicitation(
+                        manifest,
                         url,
                         auth.as_ref(),
                         tool_name,
-                        arguments,
-                        Some(accept_lang),
-                        |challenge| async move {
-                            let options: Vec<ApprovalOption> = challenge
-                                .options
-                                .into_iter()
-                                .map(|o| {
-                                    let is_deny = o.value.to_ascii_uppercase().starts_with("DENY");
-                                    ApprovalOption {
-                                        value: o.value,
-                                        label: o.label,
-                                        is_deny,
-                                    }
-                                })
-                                .collect();
-                            match self
-                                .request_gui_approval(
-                                    &manifest.id,
-                                    &manifest.name,
-                                    tool_name,
-                                    challenge.question,
-                                    challenge.message,
-                                    options,
-                                    120,
-                                )
-                                .await
-                            {
-                                None => {
-                                    self.append_plugin_log(
-                                        &manifest.id,
-                                        format!(
-                                            "`{tool_name}` requires interactive approval in Waystone GUI (form elicitation)."
-                                        ),
-                                    );
-                                    ElicitationDecision::Cancel
-                                }
-                                Some(None) => ElicitationDecision::Cancel,
-                                Some(Some(val)) => ElicitationDecision::Selected(val),
-                            }
-                        },
+                        arguments.clone(),
+                        accept_lang,
                     )
-                    .await
+                    .await;
+                match res {
+                    Ok(out) => Ok(out),
+                    Err(err)
+                        if matches!(auth_mode, AuthMode::OAuth2 { .. })
+                            && err.to_string().contains("401 Unauthorized") =>
+                    {
+                        let failed_tok = match auth.as_ref() {
+                            Some(HttpAuth::Bearer(t)) => Some(t.as_str()),
+                            _ => None,
+                        };
+                        let acct = self.active_plugin_oauth_account(&manifest.id);
+                        if let Ok(Some(new_tok)) = self
+                            .oauth
+                            .force_refresh_access_token_for(
+                                &manifest.id,
+                                acct.as_deref(),
+                                failed_tok,
+                            )
+                            .await
+                        {
+                            self.http_client.invalidate_session(url, auth.as_ref()).await;
+                            let fresh_auth = HttpAuth::Bearer(new_tok);
+                            self.call_http_tool_with_elicitation(
+                                manifest,
+                                url,
+                                Some(&fresh_auth),
+                                tool_name,
+                                arguments,
+                                accept_lang,
+                            )
+                            .await
+                        } else {
+                            Err(err)
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
             }
         }
+    }
+
+    async fn call_http_tool_with_elicitation(
+        &self,
+        manifest: &PluginManifest,
+        url: &str,
+        auth: Option<&HttpAuth>,
+        tool_name: &str,
+        arguments: Value,
+        accept_lang: &str,
+    ) -> Result<McpCallToolResult> {
+        self.http_client
+            .call_tool_with_elicitation(
+                url,
+                auth,
+                tool_name,
+                arguments,
+                Some(accept_lang),
+                |challenge| async move {
+                    let options: Vec<ApprovalOption> = challenge
+                        .options
+                        .into_iter()
+                        .map(|o| {
+                            let is_deny = o.value.to_ascii_uppercase().starts_with("DENY");
+                            ApprovalOption {
+                                value: o.value,
+                                label: o.label,
+                                is_deny,
+                            }
+                        })
+                        .collect();
+                    match self
+                        .request_gui_approval(
+                            &manifest.id,
+                            &manifest.name,
+                            tool_name,
+                            challenge.question,
+                            challenge.message,
+                            options,
+                            120,
+                        )
+                        .await
+                    {
+                        None => {
+                            self.append_plugin_log(
+                                &manifest.id,
+                                format!(
+                                    "`{tool_name}` requires interactive approval in Waystone GUI (form elicitation)."
+                                ),
+                            );
+                            ElicitationDecision::Cancel
+                        }
+                        Some(None) => ElicitationDecision::Cancel,
+                        Some(Some(val)) => ElicitationDecision::Selected(val),
+                    }
+                },
+            )
+            .await
     }
 
     fn resolve_tool_target(&self, raw_name: &str) -> Result<(String, String)> {
@@ -3903,34 +4036,6 @@ for line in sys.stdin:
         assert!(gw.is_tool_blocked("mock-time", "delete_timezone").is_some());
         gw.set_plugin_read_only("mock-time", false).unwrap();
 
-        // Human-in-the-loop approval Allow & Deny
-        gw.set_tool_require_approval("mock-time", "get_current_time", true).unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel::<PendingToolApproval>();
-        gw.set_approval_channel(tx);
-
-        let deny_task = tokio::spawn({
-            let gw = Arc::clone(&gw);
-            async move {
-                gw.call_discovered_tool("mock-time__get_current_time", json!({ "timezone": "UTC" }))
-                    .await
-            }
-        });
-        let req1 = rx.recv().await.unwrap();
-        let _ = req1.responder.send(Some("DENY_ONCE".into()));
-        assert!(deny_task.await.unwrap().is_error);
-
-        let allow_task = tokio::spawn({
-            let gw = Arc::clone(&gw);
-            async move {
-                gw.call_discovered_tool("mock-time__get_current_time", json!({ "timezone": "UTC" }))
-                    .await
-            }
-        });
-        let req2 = rx.recv().await.unwrap();
-        let _ = req2.responder.send(Some("ALLOW_ONCE".into()));
-        assert!(!allow_task.await.unwrap().is_error);
-        gw.set_tool_require_approval("mock-time", "get_current_time", false).unwrap();
-
         // Restart plugin
         let count = gw.restart_plugin("mock-time").await.unwrap();
         assert!(count > 0);
@@ -4048,5 +4153,95 @@ for line in sys.stdin:
         assert!(!gw.persists_config());
         gw.update_config(|c| c.dark_mode = false).unwrap();
         assert!(!gw.config_snapshot().dark_mode);
+    }
+
+    #[test]
+    fn keep_warm_backoff_exponentially_scales_and_caps_at_300s() {
+        assert_eq!(keep_warm_backoff_secs(1), 30);
+        assert_eq!(keep_warm_backoff_secs(2), 60);
+        assert_eq!(keep_warm_backoff_secs(3), 120);
+        assert_eq!(keep_warm_backoff_secs(4), 240);
+        assert_eq!(keep_warm_backoff_secs(5), 300);
+        assert_eq!(keep_warm_backoff_secs(10), 300);
+    }
+
+    #[tokio::test]
+    async fn concurrent_get_or_spawn_stdio_spawns_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("count_spawn.py");
+        let counter_file = dir.path().join("spawns.txt");
+        let counter_escaped = counter_file.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import sys, json
+with open("{counter_escaped}", "a") as f:
+    f.write("1\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}}
+    elif m == "tools/call":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": "ok"}}], "isError": False}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#
+            ),
+        )
+        .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.custom_plugins.push(PluginManifest {
+            id: "py-once".into(),
+            name: "PyOnce".into(),
+            description: "Test".into(),
+            runtime: PluginRuntime::Stdio {
+                command: "python".into(),
+                args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+                env_keys: Vec::new(),
+            },
+            default_enabled: true,
+            category: "Test".into(),
+            setup_url: None,
+            setup_instructions: None,
+            source_url: None,
+            secret_required: false,
+            bundled_skill_names: Vec::new(),
+            custom: true,
+        });
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        let manifest = gw
+            .all_manifests()
+            .into_iter()
+            .find(|m| m.id == "py-once")
+            .unwrap();
+        let ucfg = PluginUserConfig {
+            enabled: true,
+            ..Default::default()
+        };
+
+        let (c1, c2, c3) = tokio::join!(
+            gw.get_or_spawn_stdio(&manifest, &ucfg),
+            gw.get_or_spawn_stdio(&manifest, &ucfg),
+            gw.get_or_spawn_stdio(&manifest, &ucfg),
+        );
+        c1.unwrap();
+        c2.unwrap();
+        c3.unwrap();
+        gw.shutdown_all().await;
+
+        let spawns = std::fs::read_to_string(&counter_file).unwrap();
+        assert_eq!(spawns.lines().count(), 1);
     }
 }

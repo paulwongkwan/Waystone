@@ -156,15 +156,7 @@ pub fn render_router_rule_md(
         .map(|p| format!("`{}`", sanitize_single_line(&p.id)))
         .collect();
 
-    let has_approval = config.confirm_write_tools
-        || enabled_plugins.iter().any(|p| {
-            p.id.starts_with("google-")
-                || config
-                    .plugins
-                    .get(&p.id)
-                    .map(|c| !c.require_approval_tools.is_empty())
-                    .unwrap_or(false)
-        });
+    let has_approval = enabled_plugins.iter().any(|p| p.id.starts_with("google-"));
 
     if !read_only_ids.is_empty() || has_approval {
         let mut safety_parts = Vec::new();
@@ -1096,7 +1088,6 @@ mod tests {
         // Switch to SkillAndRule + safety boundaries and sync connected agents
         cfg.agent_guidance_mode = AgentGuidanceMode::SkillAndRule;
         cfg.plugins.entry("filesystem".into()).or_default().read_only_mode = true;
-        cfg.confirm_write_tools = true;
         let updated_enabled = vec![
             sample_plugin("filesystem", "Filesystem", "Core", "Local files"),
             sample_plugin("google-gmail", "Gmail", "Workspace", "Email via Gmail MCP"),

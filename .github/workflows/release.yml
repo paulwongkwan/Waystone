@@ -49,6 +49,18 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
+      - name: Verify Version Consistency
+        shell: pwsh
+        run: |
+          $expected = "${{ steps.meta.outputs.version }}"
+          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
+          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          }
+          if ($Matches[1] -ne $expected) {
+            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+          }
+
       - name: Verify Clippy & Tests
         shell: pwsh
         run: |
@@ -90,6 +102,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify Version Consistency
+        shell: pwsh
+        run: |
+          $expected = "${{ steps.meta.outputs.version }}"
+          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
+          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          }
+          if ($Matches[1] -ne $expected) {
+            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+          }
+
       - name: Verify Clippy & Tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
@@ -130,6 +154,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify Version Consistency
+        shell: pwsh
+        run: |
+          $expected = "${{ steps.meta.outputs.version }}"
+          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
+          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          }
+          if ($Matches[1] -ne $expected) {
+            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+          }
+
       - name: Verify Clippy & Tests
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
@@ -169,8 +205,12 @@ jobs:
           ls -la
           cat SHA256SUMS.txt
 
+          AUTO_NOTES="$(gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="$TAG" --jq .body 2>/dev/null || true)"
+
           cat > RELEASE_NOTES.md <<EOF
           ## Waystone v${VER}
+
+          ${AUTO_NOTES}
 
           ### Downloads
           - **Windows (x64 Installer):** \`Waystone-${VER}-x64-setup.exe\`

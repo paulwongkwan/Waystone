@@ -18,6 +18,7 @@ use waystone_skills::{
 };
 
 fn main() -> Result<()> {
+    install_panic_hook();
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("gui");
     let port_override = args
@@ -228,10 +229,32 @@ fn main() -> Result<()> {
     if mode == "daemon" {
         let _keep_watcher_alive = skill_watcher;
         tracing::info!("Waystone daemon listening on http://127.0.0.1:{port}");
+        let mut server_task = handles.task;
+        let shutdown_tx = handles.shutdown_tx;
         rt.block_on(async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("Waystone daemon received Ctrl+C; shutting down");
+                }
+                _ = async {
+                    #[cfg(unix)]
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                    #[cfg(not(unix))]
+                    std::future::pending::<()>().await;
+                } => {
+                    tracing::info!("Waystone daemon received SIGTERM; shutting down");
+                }
+                _ = &mut server_task => {}
             }
+            let _ = shutdown_tx.send(true);
+            gateway.shutdown_all().await;
         });
         return Ok(());
     }
@@ -239,14 +262,42 @@ fn main() -> Result<()> {
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let show_rx = handles.show_events.subscribe();
     let oauth_rx = handles.oauth_events.subscribe();
-    gui::run_gui(
+    let res = gui::run_gui(
         gateway,
         rt.handle().clone(),
         show_rx,
         oauth_rx,
         skill_watcher,
         start_minimized,
-    )
+    );
+    handles.shutdown();
+    res
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+            let log_path = waystone_core::waystone_data_dir().join("crash.log");
+            if let Ok(meta) = std::fs::metadata(&log_path) {
+                if meta.len() > 64 * 1024 {
+                    let _ = std::fs::write(&log_path, "");
+                }
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                use std::io::Write;
+                let ts = chrono::Utc::now().to_rfc3339();
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("unnamed");
+                let _ = writeln!(f, "[{ts}] thread={name} {info}");
+            }
+        }
+        default_hook(info);
+    }));
 }
 
 fn try_activate_existing_instance(port: u16) -> bool {

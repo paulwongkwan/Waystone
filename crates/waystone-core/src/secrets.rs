@@ -41,22 +41,69 @@ impl SecretVault {
     }
 
     pub fn open_path(path: PathBuf) -> Result<Self> {
-        let entries = if path.exists() {
-            let cipher = std::fs::read(&path)
-                .with_context(|| format!("Failed to read secret vault at {}", path.display()))?;
-            if cipher.is_empty() {
-                BTreeMap::new()
+        let bak = path.with_extension("bin.bak");
+        let entries = if !path.exists() {
+            if bak.exists() {
+                match Self::load_entries_from_path(&bak) {
+                    Ok(map) => {
+                        let _ = Self::persist(&path, &map);
+                        map
+                    }
+                    Err(err) => {
+                        tracing::error!("Secret vault backup unreadable at {}: {err:#}", bak.display());
+                        BTreeMap::new()
+                    }
+                }
             } else {
-                let plain = vault_unprotect(&path, &cipher)?;
-                serde_json::from_slice(&plain).unwrap_or_default()
+                BTreeMap::new()
             }
         } else {
-            BTreeMap::new()
+            match Self::load_entries_from_path(&path) {
+                Ok(map) => map,
+                Err(err) => {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let corrupt = path.with_extension(format!("bin.corrupt-{stamp}"));
+                    let _ = std::fs::copy(&path, &corrupt);
+                    tracing::error!(
+                        "Secret vault unreadable ({err:#}); saved copy to {}",
+                        corrupt.display()
+                    );
+                    if bak.exists() {
+                        match Self::load_entries_from_path(&bak) {
+                            Ok(map) => {
+                                let _ = Self::persist(&path, &map);
+                                map
+                            }
+                            Err(bak_err) => {
+                                tracing::error!("Secret vault backup also unreadable: {bak_err:#}");
+                                BTreeMap::new()
+                            }
+                        }
+                    } else {
+                        BTreeMap::new()
+                    }
+                }
+            }
         };
         Ok(Self {
             path,
             entries: Arc::new(Mutex::new(entries)),
         })
+    }
+
+    fn load_entries_from_path(path: &Path) -> Result<BTreeMap<String, String>> {
+        let cipher = std::fs::read(path)
+            .with_context(|| format!("Failed to read secret vault at {}", path.display()))?;
+        if cipher.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let plain = vault_unprotect(path, &cipher)?;
+        let map: BTreeMap<String, String> = serde_json::from_slice(&plain)
+            .with_context(|| format!("Failed to parse secret vault JSON at {}", path.display()))?;
+        Ok(map)
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -188,14 +235,26 @@ impl SecretVault {
         let plain = serde_json::to_vec(map)?;
         let cipher = vault_protect(path, &plain)?;
         let tmp = path.with_extension("bin.tmp");
-        std::fs::write(&tmp, cipher)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&cipher)?;
+            f.sync_all()?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        if path.is_file() {
+            let bak = path.with_extension("bin.bak");
+            if std::fs::copy(path, &bak).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
+                }
+            }
         }
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -531,5 +590,29 @@ mod tests {
             reopened.list_oauth_accounts("google-gmail"),
             vec!["work".to_string()]
         );
+    }
+
+    #[test]
+    fn vault_creates_bak_and_recovers_from_corrupt_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("secrets.bin");
+        let bak_path = vault_path.with_extension("bin.bak");
+        let vault = SecretVault::open_path(vault_path.clone()).unwrap();
+
+        vault.set("k1", "v1").unwrap();
+        vault.set("k2", "v2").unwrap();
+        assert!(bak_path.is_file(), "expected secrets.bin.bak after second write");
+
+        // Corrupt the primary file -> open_path should preserve .corrupt-* and recover from .bak
+        std::fs::write(&vault_path, b"corrupted-garbage-bytes").unwrap();
+        let recovered = SecretVault::open_path(vault_path.clone()).unwrap();
+        assert_eq!(recovered.get("k1").as_deref(), Some("v1"));
+
+        let corrupt_files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("bin.corrupt-"))
+            .collect();
+        assert_eq!(corrupt_files.len(), 1);
     }
 }

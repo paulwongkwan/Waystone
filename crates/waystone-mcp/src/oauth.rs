@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 use waystone_core::{OAuthTokenBundle, SecretVault};
 
@@ -62,11 +63,13 @@ pub struct OAuthManager {
     vault: SecretVault,
     http: reqwest::Client,
     pending: Arc<Mutex<HashMap<String, PendingOAuth>>>,
+    refresh_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl OAuthManager {
     pub fn new(vault: SecretVault) -> Self {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .user_agent("Waystone/0.1")
             .build()
@@ -75,7 +78,19 @@ impl OAuthManager {
             vault,
             http,
             pending: Arc::new(Mutex::new(HashMap::new())),
+            refresh_locks: Arc::new(AsyncMutex::new(HashMap::new())),
         }
+    }
+
+    async fn refresh_lock_for(&self, plugin_id: &str, account: Option<&str>) -> Arc<AsyncMutex<()>> {
+        let acct_key = account
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_ascii_lowercase();
+        let key = format!("{plugin_id}:{acct_key}");
+        let mut map = self.refresh_locks.lock().await;
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(AsyncMutex::new(()))))
     }
 
     pub fn vault(&self) -> &SecretVault {
@@ -359,7 +374,15 @@ impl OAuthManager {
         self.get_valid_access_token_for(plugin_id, None).await
     }
 
+    fn bundle_needs_refresh(bundle: &OAuthTokenBundle) -> bool {
+        bundle
+            .expires_at_unix
+            .map(|exp| Utc::now().timestamp() + 60 >= exp)
+            .unwrap_or(false)
+    }
+
     /// Returns a valid access token for a specific named account of `plugin_id`.
+    /// Concurrent callers for the same `(plugin_id, account)` coalesce onto a single refresh.
     pub async fn get_valid_access_token_for(
         &self,
         plugin_id: &str,
@@ -368,15 +391,65 @@ impl OAuthManager {
         let Some(bundle) = self.vault.get_oauth_token_for(plugin_id, account) else {
             return Ok(None);
         };
-        let needs_refresh = bundle
-            .expires_at_unix
-            .map(|exp| Utc::now().timestamp() + 60 >= exp)
-            .unwrap_or(false);
-
-        if !needs_refresh {
+        if !Self::bundle_needs_refresh(&bundle) {
             return Ok(Some(bundle.access_token));
         }
 
+        let lock = self.refresh_lock_for(plugin_id, account).await;
+        let _guard = lock.lock().await;
+
+        // Re-check vault after acquiring lock: a sibling task may have already refreshed it.
+        let Some(latest) = self.vault.get_oauth_token_for(plugin_id, account) else {
+            return Ok(None);
+        };
+        if !Self::bundle_needs_refresh(&latest) {
+            return Ok(Some(latest.access_token));
+        }
+
+        Ok(Some(
+            self.perform_token_refresh(plugin_id, account, latest).await,
+        ))
+    }
+
+    /// Forces an OAuth token refresh after a 401 Unauthorized, coalescing concurrent callers.
+    /// Returns `Some(new_access_token)` only if a refreshed token was obtained or already updated
+    /// in the vault by a concurrent task.
+    pub async fn force_refresh_access_token_for(
+        &self,
+        plugin_id: &str,
+        account: Option<&str>,
+        failed_access_token: Option<&str>,
+    ) -> Result<Option<String>> {
+        let lock = self.refresh_lock_for(plugin_id, account).await;
+        let _guard = lock.lock().await;
+
+        let Some(latest) = self.vault.get_oauth_token_for(plugin_id, account) else {
+            return Ok(None);
+        };
+        if let Some(failed) = failed_access_token {
+            if latest.access_token != failed && !Self::bundle_needs_refresh(&latest) {
+                return Ok(Some(latest.access_token));
+            }
+        }
+        if latest.refresh_token.is_none() || latest.token_endpoint.is_none() || latest.client_id.is_none() {
+            return Ok(None);
+        }
+
+        let old_token = latest.access_token.clone();
+        let refreshed = self.perform_token_refresh(plugin_id, account, latest).await;
+        if refreshed != old_token {
+            Ok(Some(refreshed))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn perform_token_refresh(
+        &self,
+        plugin_id: &str,
+        account: Option<&str>,
+        bundle: OAuthTokenBundle,
+    ) -> String {
         if let (Some(refresh_tok), Some(token_ep), Some(client_id)) = (
             bundle.refresh_token.as_deref(),
             bundle.token_endpoint.as_deref(),
@@ -390,7 +463,7 @@ impl OAuthManager {
             if let Some(ref sec) = bundle.client_secret {
                 form.push(("client_secret", sec.clone()));
             }
-            if let Ok(resp) = self
+            match self
                 .http
                 .post(token_ep)
                 .header("Accept", "application/json")
@@ -398,31 +471,53 @@ impl OAuthManager {
                 .send()
                 .await
             {
-                if resp.status().is_success() {
-                    if let Ok(tok) = resp.json::<TokenEndpointResponse>().await {
-                        let new_bundle = OAuthTokenBundle {
-                            access_token: tok.access_token.clone(),
-                            refresh_token: tok.refresh_token.or(bundle.refresh_token),
-                            token_type: tok.token_type.or(bundle.token_type),
-                            expires_at_unix: tok
-                                .expires_in
-                                .map(|secs| Utc::now().timestamp() + secs.max(0)),
-                            scope: tok.scope.or(bundle.scope),
-                            client_id: bundle.client_id,
-                            client_secret: bundle.client_secret,
-                            token_endpoint: bundle.token_endpoint,
-                            account_label: bundle.account_label,
-                        };
-                        let _ = self
-                            .vault
-                            .set_oauth_token_for(plugin_id, account, &new_bundle);
-                        return Ok(Some(tok.access_token));
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<TokenEndpointResponse>().await {
+                        Ok(tok) => {
+                            let new_bundle = OAuthTokenBundle {
+                                access_token: tok.access_token.clone(),
+                                refresh_token: tok.refresh_token.or(bundle.refresh_token),
+                                token_type: tok.token_type.or(bundle.token_type),
+                                expires_at_unix: tok
+                                    .expires_in
+                                    .map(|secs| Utc::now().timestamp() + secs.max(0)),
+                                scope: tok.scope.or(bundle.scope),
+                                client_id: bundle.client_id,
+                                client_secret: bundle.client_secret,
+                                token_endpoint: bundle.token_endpoint,
+                                account_label: bundle.account_label,
+                            };
+                            if let Err(err) =
+                                self.vault
+                                    .set_oauth_token_for(plugin_id, account, &new_bundle)
+                            {
+                                tracing::warn!(
+                                    "OAuth token refresh for `{plugin_id}` succeeded but vault persist failed: {err}"
+                                );
+                            }
+                            return tok.access_token;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "OAuth token refresh parse error for `{plugin_id}`: {err}"
+                            );
+                        }
                     }
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        "OAuth token refresh for `{plugin_id}` returned HTTP {status}: {body}"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("OAuth token refresh network error for `{plugin_id}`: {err}");
                 }
             }
         }
 
-        Ok(Some(bundle.access_token))
+        bundle.access_token
     }
 
     async fn discover_auth_server(
@@ -1077,5 +1172,67 @@ mod tests {
                 .as_deref(),
             Some("tok_personal_live")
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_token_refresh_coalesces_to_single_http_call() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Json(serde_json::json!({
+                        "access_token": "tok_refreshed",
+                        "refresh_token": "ref_rotated_2",
+                        "expires_in": 3600
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        vault
+            .set_oauth_token(
+                "google-gmail",
+                &OAuthTokenBundle {
+                    access_token: "tok_expired".into(),
+                    refresh_token: Some("ref_1".into()),
+                    token_type: Some("Bearer".into()),
+                    expires_at_unix: Some(Utc::now().timestamp() - 10),
+                    scope: None,
+                    client_id: Some("cid".into()),
+                    client_secret: None,
+                    token_endpoint: Some(format!("http://{addr}/token")),
+                    account_label: None,
+                },
+            )
+            .unwrap();
+
+        let mgr = OAuthManager::new(vault);
+        let (r1, r2, r3, r4) = tokio::join!(
+            mgr.get_valid_access_token_for("google-gmail", None),
+            mgr.get_valid_access_token_for("google-gmail", None),
+            mgr.get_valid_access_token_for("google-gmail", None),
+            mgr.get_valid_access_token_for("google-gmail", None),
+        );
+        assert_eq!(r1.unwrap().as_deref(), Some("tok_refreshed"));
+        assert_eq!(r2.unwrap().as_deref(), Some("tok_refreshed"));
+        assert_eq!(r3.unwrap().as_deref(), Some("tok_refreshed"));
+        assert_eq!(r4.unwrap().as_deref(), Some("tok_refreshed"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

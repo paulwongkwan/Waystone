@@ -23,7 +23,7 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 toml = "0.8"
 toml_edit = "0.22"
-tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "io-std", "process", "macros", "net"] }
+tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "io-std", "process", "macros", "net", "signal"] }
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

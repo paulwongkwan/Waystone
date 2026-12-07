@@ -110,6 +110,10 @@ impl StdioClient {
         Ok(parsed)
     }
 
+    pub fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
+    }
+
     pub async fn is_alive(&self) -> bool {
         if self.broken.load(Ordering::Acquire) {
             return false;
@@ -122,6 +126,7 @@ impl StdioClient {
         self.broken.store(true, Ordering::Release);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
 
     pub async fn stderr_lines(&self) -> Vec<String> {
@@ -175,11 +180,11 @@ impl StdioClient {
             let mut stdin = self.stdin.lock().await;
             if let Err(err) = stdin.write_all(line.as_bytes()).await {
                 self.broken.store(true, Ordering::Release);
-                return Err(err.into());
+                return Err(err).context("stdio write failed (process closed)");
             }
             if let Err(err) = stdin.flush().await {
                 self.broken.store(true, Ordering::Release);
-                return Err(err.into());
+                return Err(err).context("stdio write failed (process closed)");
             }
         }
 

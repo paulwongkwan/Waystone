@@ -80,7 +80,8 @@ pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
 
     rt.block_on(async move {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(180))
             .build()?;
         let sse_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -128,12 +129,15 @@ pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
                 }
             };
 
-            let mut req = client.post(&mcp_url).json(&val);
-            if let Some(sid) = session_id.read().await.as_deref() {
-                req = req.header("Mcp-Session-Id", sid);
+            let mut resp = send_mcp_post(&client, &mcp_url, &session_id, &val).await;
+            if let Err(ref err) = resp {
+                if err.is_connect() && ensure_daemon_running(&client, &base_url, port).await.is_ok() {
+                    *session_id.write().await = None;
+                    resp = send_mcp_post(&client, &mcp_url, &session_id, &val).await;
+                }
             }
 
-            match req.send().await {
+            match resp {
                 Ok(r) => {
                     if let Some(hdr) = r
                         .headers()
@@ -179,12 +183,26 @@ pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
     })
 }
 
+async fn send_mcp_post(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    session_id: &Arc<RwLock<Option<String>>>,
+    val: &serde_json::Value,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let mut req = client.post(mcp_url).json(val);
+    if let Some(sid) = session_id.read().await.as_deref() {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    req.send().await
+}
+
 async fn run_sse_forwarder(
     client: reqwest::Client,
     mcp_url: String,
     session_id: Arc<RwLock<Option<String>>>,
     stdout_tx: mpsc::UnboundedSender<String>,
 ) {
+    let mut backoff_secs = 1u64;
     loop {
         let mut req = client
             .get(&mcp_url)
@@ -195,6 +213,7 @@ async fn run_sse_forwarder(
 
         if let Ok(mut resp) = req.send().await {
             if resp.status().is_success() {
+                backoff_secs = 1;
                 let mut parser = SseEventParser::default();
                 while let Ok(Some(chunk)) = resp.chunk().await {
                     for raw_data in parser.push_bytes(&chunk) {
@@ -211,7 +230,8 @@ async fn run_sse_forwarder(
         if stdout_tx.is_closed() {
             return;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(10);
     }
 }
 

@@ -38,7 +38,6 @@ export struct ToolInspectorRow {
     description: string,
     enabled: bool,
     is-write: bool,
-    require-approval: bool,
     sample-json: string,
 }
 
@@ -870,7 +869,6 @@ component PluginToolsDrawer inherits Rectangle {
     callback toggle-read-only(string, bool);
     callback restart-server(string);
     callback toggle-tool-enabled(string, string, bool);
-    callback toggle-tool-approval(string, string, bool);
     callback select-playground-tool(string, string);
     callback run-playground-tool(string, string, string);
     callback refresh-logs(string);
@@ -1073,14 +1071,6 @@ component PluginToolsDrawer inherits Rectangle {
                             }
                             VerticalLayout {
                                 alignment: center;
-                                CheckBox {
-                                    text: Tr.zh-hk ? "需確認" : "Ask";
-                                    checked: t.require-approval;
-                                    toggled => { root.toggle-tool-approval(root.plugin-id, t.tool-name, self.checked); }
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
                                 Switch {
                                     checked: t.enabled;
                                     text: t.enabled ? (Tr.zh-hk ? "啟用" : "On") : (Tr.zh-hk ? "停用" : "Off");
@@ -1130,14 +1120,6 @@ component PluginToolsDrawer inherits Rectangle {
                                         root.playground-args-json = t.sample-json;
                                         root.select-playground-tool(t.tool-name, t.sample-json);
                                         root.active-subtab = 1;
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    CheckBox {
-                                        text: Tr.zh-hk ? "需確認" : "Ask";
-                                        checked: t.require-approval;
-                                        toggled => { root.toggle-tool-approval(root.plugin-id, t.tool-name, self.checked); }
                                     }
                                 }
                                 VerticalLayout {
@@ -2438,8 +2420,7 @@ export component WaystoneWindow inherits Window {
     in-out property <string> playground-duration: "";
     in-out property <[string]> inspected-plugin-logs: [];
 
-    // Safety, Agent Guidance Token Estimates, Updates & Interactive Approval Modal
-    in-out property <bool> setting-confirm-write-tools: true;
+    // Agent Guidance Token Estimates, Updates & Interactive Approval Modal
     in-out property <int> guidance-skill-stub-tokens: 0;
     in-out property <int> guidance-skill-full-tokens: 0;
     in-out property <int> guidance-rule-tokens: 0;
@@ -2588,14 +2569,12 @@ export component WaystoneWindow inherits Window {
     callback toggle-plugin-read-only(string, bool);
     callback restart-plugin(string);
     callback toggle-tool-enabled(string, string, bool);
-    callback toggle-tool-approval(string, string, bool);
     callback run-playground-tool(string, string, string);
     callback refresh-plugin-logs(string);
     callback clear-plugin-logs(string);
     callback start-plugin-oauth-account(string, string);
     callback switch-plugin-oauth-account(string, string);
     callback remove-plugin-oauth-account(string, string);
-    callback set-confirm-write-tools(bool);
     callback set-auto-check-updates(bool);
     callback check-for-updates();
     callback download-and-install-update();
@@ -3015,7 +2994,6 @@ export component WaystoneWindow inherits Window {
                     toggle-read-only(pid, ro) => { root.toggle-plugin-read-only(pid, ro); }
                     restart-server(pid) => { root.restart-plugin(pid); }
                     toggle-tool-enabled(pid, tname, en) => { root.toggle-tool-enabled(pid, tname, en); }
-                    toggle-tool-approval(pid, tname, req) => { root.toggle-tool-approval(pid, tname, req); }
                     select-playground-tool(tname, sample) => {
                         root.playground-tool-name = tname;
                         root.playground-args-json = sample;
@@ -5233,39 +5211,6 @@ export component WaystoneWindow inherits Window {
                                 }
                             }
 
-                            // Safety & Tool Execution Gate Card
-                            Rectangle {
-                                border-radius: 10px;
-                                border-width: 1px;
-                                border-color: root.card-border;
-                                background: root.card-bg;
-                                VerticalLayout {
-                                    padding: 14px;
-                                    spacing: 8px;
-                                    Text {
-                                        text: Tr.zh-hk ? "安全守護與寫入工具確認" : "Safety & Tool Approval Gate";
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                        color: root.text-primary;
-                                    }
-                                    CheckBox {
-                                        text: Tr.zh-hk
-                                            ? "當 AI 呼叫寫入 / 傳送 / 刪除等高風險工具前彈出互動確認視窗"
-                                            : "Ask for confirmation before AI invokes write, send, or delete tools";
-                                        checked <=> root.setting-confirm-write-tools;
-                                        toggled => { root.set-confirm-write-tools(self.checked); }
-                                    }
-                                    Text {
-                                        text: Tr.zh-hk
-                                            ? "你亦可於個別外掛的「檢查與測試」抽屜開啟「唯讀安全模式」或逐一停用／鎖定特定工具。"
-                                            : "You can also enable Read-Only Safe Mode per plugin or toggle/lock individual tools in Inspect & Test.";
-                                        font-size: 11.5px;
-                                        color: root.text-muted;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                            }
-
                             // In-App Auto-Updater Card
                             Rectangle {
                                 border-radius: 10px;
@@ -5448,7 +5393,7 @@ export component WaystoneWindow inherits Window {
                     vertical-stretch: 0;
                     spacing: 8px;
                     Badge {
-                        text: Tr.zh-hk ? "寫入保護" : "Tool Guard";
+                        text: Tr.zh-hk ? "操作確認" : "MCP Approval";
                         bg: root.warn-bg;
                         fg: root.warn-fg;
                         y: (parent.height - self.height) / 2;

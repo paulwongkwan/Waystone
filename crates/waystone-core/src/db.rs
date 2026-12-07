@@ -74,6 +74,7 @@ impl Database {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA cache_size = -2000;
             PRAGMA temp_store = FILE;
             PRAGMA mmap_size = 0;
@@ -1070,5 +1071,14 @@ mod tests {
         let mut off = db.disable_skills_without_true_override(&overrides).unwrap();
         off.sort();
         assert_eq!(off, vec!["a/bundled".to_string(), "c/folder".to_string()]);
+    }
+
+    #[test]
+    fn sqlite_configures_busy_timeout() {
+        let db = Database::open_in_memory().unwrap();
+        let timeout: i64 = db
+            .with_conn(|c| Ok(c.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(timeout, 5000);
     }
 }

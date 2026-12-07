@@ -27,8 +27,6 @@ pub struct PluginUserConfig {
     #[serde(default)]
     pub disabled_tools: Vec<String>,
     #[serde(default)]
-    pub require_approval_tools: Vec<String>,
-    #[serde(default)]
     pub active_oauth_account: Option<String>,
 }
 
@@ -63,8 +61,6 @@ pub struct AppConfig {
     pub launch_on_startup: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
-    #[serde(default)]
-    pub confirm_write_tools: bool,
     #[serde(default)]
     pub agent_guidance_mode: AgentGuidanceMode,
     #[serde(default = "default_skill_dirs")]
@@ -121,7 +117,6 @@ impl Default for AppConfig {
             language: default_language(),
             launch_on_startup: false,
             auto_check_updates: true,
-            confirm_write_tools: false,
             agent_guidance_mode: AgentGuidanceMode::SkillOnly,
             watched_skill_dirs: default_skill_dirs(),
             linked_skill_urls: Vec::new(),
@@ -414,27 +409,19 @@ install_router_skill = false
 
         let mut cfg = AppConfig::default();
         assert!(cfg.auto_check_updates);
-        assert!(!cfg.confirm_write_tools);
 
         cfg.auto_check_updates = false;
-        cfg.confirm_write_tools = true;
 
         let p = cfg.plugins.entry("google-gmail".into()).or_default();
         p.read_only_mode = true;
         p.disabled_tools = vec!["send_message".into()];
-        p.require_approval_tools = vec!["modify_labels".into()];
         p.active_oauth_account = Some("work".into());
 
         cfg.save_to_path(&cfg_path).unwrap();
         let loaded = AppConfig::load_from_path(&cfg_path).unwrap();
         assert!(!loaded.auto_check_updates);
-        assert!(loaded.confirm_write_tools);
         assert!(loaded.plugins["google-gmail"].read_only_mode);
         assert_eq!(loaded.plugins["google-gmail"].disabled_tools, vec!["send_message"]);
-        assert_eq!(
-            loaded.plugins["google-gmail"].require_approval_tools,
-            vec!["modify_labels"]
-        );
         assert_eq!(
             loaded.plugins["google-gmail"].active_oauth_account.as_deref(),
             Some("work")

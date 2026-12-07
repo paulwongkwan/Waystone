@@ -81,6 +81,9 @@ impl WindowsJobObject {
     pub fn assign(&self, child: &Child) -> Result<()> {
         if let Some(pid) = child.id() {
             if let Ok(mut guard) = self.pgids.lock() {
+                // Prune process groups that have already exited so long-running sessions
+                // do not accumulate stale PGIDs across idle reaps.
+                guard.retain(|&pgid| pgid > 0 && unsafe { libc::killpg(pgid, 0) == 0 });
                 guard.push(pid as i32);
             }
         }

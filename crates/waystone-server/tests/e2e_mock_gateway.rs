@@ -340,11 +340,7 @@ async fn spawn_gateway_server(
 ) -> (SocketAddr, broadcast::Receiver<()>) {
     let (oauth_tx, _) = broadcast::channel(16);
     let (show_tx, show_rx) = broadcast::channel(16);
-    let app = build_router(AppState {
-        gateway: gw,
-        oauth_events: oauth_tx,
-        show_events: show_tx,
-    });
+    let app = build_router(AppState::new(gw, oauth_tx, show_tx));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

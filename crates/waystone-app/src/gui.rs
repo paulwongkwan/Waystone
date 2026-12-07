@@ -231,7 +231,6 @@ pub fn run_gui(
             w.set_setting_idle_secs(cfg.idle_timeout_secs.to_string().into());
             w.set_setting_minimize_to_tray(cfg.minimize_to_tray);
             w.set_setting_launch_on_startup(cfg.launch_on_startup);
-            w.set_setting_confirm_write_tools(cfg.confirm_write_tools);
             w.set_setting_auto_check_updates(cfg.auto_check_updates);
             w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
             w.set_setting_data_dir(custom_data_dir_override().unwrap_or_default().into());
@@ -1626,34 +1625,6 @@ pub fn run_gui(
     {
         let gw = Arc::clone(&gateway);
         let rt = rt_handle.clone();
-        let rd = refresh_dashboard.clone();
-        let ui_weak = ui.as_weak();
-        ui.on_toggle_tool_approval(move |pid, tname, req| {
-            let pid_str = pid.to_string();
-            let res = gw.set_tool_require_approval(&pid_str, tname.as_str(), req);
-            if res.is_ok() && std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
-                let _ = sync_connected_agent_routers(
-                    &gw.config_snapshot(),
-                    &gw.enabled_manifests(),
-                );
-            }
-            if let Some(w) = ui_weak.upgrade() {
-                if let Err(e) = res {
-                    w.set_banner_is_error(true);
-                    w.set_status_banner(format!("Approval toggle failed: {e}").into());
-                } else if w.get_show_plugin_tools()
-                    && w.get_inspected_plugin_id().as_str() == pid_str
-                {
-                    populate_inspector_drawer(&w, &gw, &rt, &pid_str);
-                }
-            }
-            rd();
-        });
-    }
-
-    {
-        let gw = Arc::clone(&gateway);
-        let rt = rt_handle.clone();
         let rp = refresh_plugins.clone();
         let rd = refresh_dashboard.clone();
         let ui_weak = ui.as_weak();
@@ -1933,25 +1904,8 @@ pub fn run_gui(
     }
 
     // =========================================================================
-    // FEATURE 1 & 3: SAFETY GATE, IN-APP UPDATER & INTERACTIVE APPROVAL MODAL
+    // FEATURE 1 & 3: IN-APP UPDATER & INTERACTIVE APPROVAL MODAL
     // =========================================================================
-    {
-        let gw = Arc::clone(&gateway);
-        let rd = refresh_dashboard.clone();
-        ui.on_set_confirm_write_tools(move |confirm| {
-            let _ = gw.update_config(|c| {
-                c.confirm_write_tools = confirm;
-            });
-            if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
-                let _ = sync_connected_agent_routers(
-                    &gw.config_snapshot(),
-                    &gw.enabled_manifests(),
-                );
-            }
-            rd();
-        });
-    }
-
     {
         let gw = Arc::clone(&gateway);
         ui.on_set_auto_check_updates(move |auto_chk| {
@@ -3686,9 +3640,6 @@ fn populate_inspector_drawer(w: &WaystoneWindow, gw: &McpGateway, rt: &Handle, p
     let disabled: BTreeSet<&str> = pcfg
         .map(|p| p.disabled_tools.iter().map(String::as_str).collect())
         .unwrap_or_default();
-    let req_approval: BTreeSet<&str> = pcfg
-        .map(|p| p.require_approval_tools.iter().map(String::as_str).collect())
-        .unwrap_or_default();
 
     let tools = gw
         .db()
@@ -3701,7 +3652,6 @@ fn populate_inspector_drawer(w: &WaystoneWindow, gw: &McpGateway, rt: &Handle, p
             let sample_json = sample_arguments_from_schema(&t.input_schema);
             ToolInspectorRow {
                 enabled: !disabled.contains(t.tool_name.as_str()),
-                require_approval: req_approval.contains(t.tool_name.as_str()),
                 is_write,
                 sample_json: sample_json.into(),
                 qualified_name: t.qualified_name.into(),

@@ -9,7 +9,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use waystone_mcp::McpGateway;
 
 #[derive(Clone)]
@@ -17,6 +17,23 @@ pub struct AppState {
     pub gateway: Arc<McpGateway>,
     pub oauth_events: broadcast::Sender<String>,
     pub show_events: broadcast::Sender<()>,
+    pub shutdown_tx: watch::Sender<bool>,
+}
+
+impl AppState {
+    pub fn new(
+        gateway: Arc<McpGateway>,
+        oauth_events: broadcast::Sender<String>,
+        show_events: broadcast::Sender<()>,
+    ) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            gateway,
+            oauth_events,
+            show_events,
+            shutdown_tx,
+        }
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -49,8 +66,11 @@ async fn shutdown_headless_handler(
     if state.show_events.receiver_count() > 0 {
         return Json(json!({ "ok": false, "headless": false }));
     }
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        state.gateway.shutdown_all().await;
+        let _ = state.shutdown_tx.send(true);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         std::process::exit(0);
     });
     Json(json!({ "ok": true, "headless": true }))
@@ -78,16 +98,25 @@ pub struct ServerHandles {
     pub addr: SocketAddr,
     pub oauth_events: broadcast::Sender<String>,
     pub show_events: broadcast::Sender<()>,
+    pub shutdown_tx: watch::Sender<bool>,
     pub task: tokio::task::JoinHandle<()>,
+}
+
+impl ServerHandles {
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<ServerHandles> {
     let (oauth_tx, _) = broadcast::channel(32);
     let (show_tx, _) = broadcast::channel(16);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let state = AppState {
         gateway,
         oauth_events: oauth_tx.clone(),
         show_events: show_tx.clone(),
+        shutdown_tx: shutdown_tx.clone(),
     };
     let app = build_router(state);
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
@@ -95,7 +124,10 @@ pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<Serv
     let local_addr = listener.local_addr()?;
 
     let task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.wait_for(|&v| v).await;
+        });
+        if let Err(err) = server.await {
             tracing::error!("Waystone HTTP server stopped: {err}");
         }
     });
@@ -104,6 +136,27 @@ pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<Serv
         addr: local_addr,
         oauth_events: oauth_tx,
         show_events: show_tx,
+        shutdown_tx,
         task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waystone_core::{AppConfig, Database, SecretVault};
+
+    #[tokio::test]
+    async fn serve_localhost_shuts_down_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+        let handles = serve_localhost(gw, 0).await.unwrap();
+        handles.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), handles.task)
+            .await
+            .expect("server did not shut down in time")
+            .unwrap();
+    }
 }

@@ -253,11 +253,7 @@ mod tests {
         .unwrap();
         let (tx, _) = broadcast::channel(8);
         let (show_tx, _) = broadcast::channel(8);
-        let app = build_router(AppState {
-            gateway: Arc::clone(&gw),
-            oauth_events: tx,
-            show_events: show_tx,
-        });
+        let app = build_router(AppState::new(Arc::clone(&gw), tx, show_tx));
 
         // 1. POST /mcp initialize -> 200 OK + Mcp-Session-Id + protocolVersion 2025-03-26
         let init_resp = app

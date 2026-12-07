@@ -249,11 +249,7 @@ mod tests {
 
         let (oauth_tx, mut oauth_rx) = broadcast::channel(8);
         let (show_tx, _) = broadcast::channel(4);
-        let app = build_router(AppState {
-            gateway: Arc::clone(&gw),
-            oauth_events: oauth_tx,
-            show_events: show_tx,
-        });
+        let app = build_router(AppState::new(Arc::clone(&gw), oauth_tx, show_tx));
 
         let resp = app
             .oneshot(
