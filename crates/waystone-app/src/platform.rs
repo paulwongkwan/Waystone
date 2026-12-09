@@ -45,7 +45,15 @@ pub fn restore_and_focus_window(ui_weak: &slint::Weak<WaystoneWindow>) {
     if let Some(w) = ui_weak.upgrade() {
         let _ = w.show();
         #[cfg(windows)]
-        focus_waystone_win32_window();
+        {
+            focus_waystone_win32_window();
+            // When launched with `--minimized`, `w.show()` registers the window in
+            // Slint's `inactive_windows` and creates the Win32 HWND on the next
+            // `about_to_wait` tick. Retry focus shortly after so first-time restore works.
+            slint::Timer::single_shot(std::time::Duration::from_millis(60), || {
+                focus_waystone_win32_window();
+            });
+        }
     }
 }
 
@@ -101,10 +109,14 @@ pub fn is_window_minimized() -> bool {
 #[cfg(windows)]
 fn focus_waystone_win32_window() {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
-        SW_RESTORE, SW_SHOW,
+        BringWindowToTop, EnumWindows, FlashWindowEx, GetClassNameW, GetForegroundWindow,
+        GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos, ShowWindow, FLASHWINFO,
+        FLASHW_ALL, FLASHW_TIMERNOFG, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -119,7 +131,37 @@ fn focus_waystone_win32_window() {
                 if cls == "Window Class" {
                     let _ = ShowWindow(hwnd, SW_SHOW);
                     let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                    let _ = BringWindowToTop(hwnd);
+
+                    if !SetForegroundWindow(hwnd).as_bool() {
+                        let fg = GetForegroundWindow();
+                        let fg_tid = if !fg.0.is_null() {
+                            GetWindowThreadProcessId(fg, None)
+                        } else {
+                            0
+                        };
+                        let cur_tid = GetCurrentThreadId();
+                        let attached = fg_tid != 0
+                            && fg_tid != cur_tid
+                            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                        let focused = SetForegroundWindow(hwnd).as_bool();
+                        if attached {
+                            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                        }
+                        if !focused {
+                            let fi = FLASHWINFO {
+                                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                                hwnd,
+                                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                                uCount: 5,
+                                dwTimeout: 0,
+                            };
+                            let _ = FlashWindowEx(&fi);
+                        }
+                    }
                     return BOOL(0);
                 }
             }

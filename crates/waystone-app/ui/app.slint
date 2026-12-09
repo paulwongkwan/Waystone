@@ -86,12 +86,6 @@ export struct FacetTagRow {
     selected: bool,
 }
 
-export struct ApprovalOptionRow {
-    value: string,
-    label: string,
-    is-deny: bool,
-}
-
 export struct AuditRow {
     ts: string,
     kind: string,
@@ -2445,12 +2439,6 @@ export component WaystoneWindow inherits Window {
     in-out property <string> update-release-url: "";
     in-out property <string> update-notes-preview: "";
     in-out property <string> update-status-text: "";
-    in-out property <bool> show-approval-modal: false;
-    in-out property <string> approval-plugin-name: "";
-    in-out property <string> approval-tool-name: "";
-    in-out property <string> approval-prompt-title: "";
-    in-out property <string> approval-args-preview: "";
-    in-out property <[ApprovalOptionRow]> approval-options: [];
     in-out property <bool> show-add-custom-plugin: false;
     in-out property <string> custom-plugin-id: "";
     in-out property <string> custom-plugin-name: "";
@@ -2579,7 +2567,6 @@ export component WaystoneWindow inherits Window {
     callback set-auto-check-updates(bool);
     callback check-for-updates();
     callback download-and-install-update();
-    callback respond-tool-approval(string);
 
     HorizontalLayout {
         x: 0px;
@@ -5356,104 +5343,6 @@ export component WaystoneWindow inherits Window {
                             if (root.confirm-action == "enable-all") { root.set-all-skills-active(true); }
                             if (root.confirm-action == "disable-all") { root.set-all-skills-active(false); }
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    // =========================================================================
-    // INTERACTIVE TOOL EXECUTION APPROVAL MODAL
-    // =========================================================================
-    if root.show-approval-modal : Rectangle {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        background: #00000099;
-
-        TouchArea {}
-
-        Rectangle {
-            width: min(560px, parent.width - 48px);
-            height: min(modal-col.preferred-height, parent.height - 40px);
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            border-radius: 12px;
-            border-width: 1px;
-            border-color: root.warn-fg;
-            background: root.card-bg;
-            clip: true;
-
-            modal-col := VerticalLayout {
-                padding: 18px;
-                spacing: 11px;
-                height: 100%;
-
-                HorizontalLayout {
-                    vertical-stretch: 0;
-                    spacing: 8px;
-                    Badge {
-                        text: Tr.zh-hk ? "操作確認" : "MCP Approval";
-                        bg: root.warn-bg;
-                        fg: root.warn-fg;
-                        y: (parent.height - self.height) / 2;
-                    }
-                    Text {
-                        text: root.approval-prompt-title != "" ? root.approval-prompt-title : (Tr.zh-hk ? "確認執行敏感／寫入工具" : "Confirm Tool Execution");
-                        font-size: 15px;
-                        font-weight: 700;
-                        color: root.text-primary;
-                        wrap: word-wrap;
-                        min-width: 0px;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "×";
-                        width: 30px;
-                        height: 30px;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.respond-tool-approval(""); }
-                    }
-                }
-
-                Text {
-                    vertical-stretch: 0;
-                    text: root.approval-plugin-name + "  ·  " + root.approval-tool-name;
-                    font-size: 13px;
-                    font-weight: 700;
-                    color: root.info-fg;
-                    wrap: word-wrap;
-                }
-
-                Text {
-                    vertical-stretch: 0;
-                    text: Tr.zh-hk
-                        ? "請先核對下列詳情後選擇授權方式："
-                        : "Review the action details below and choose an option:";
-                    font-size: 12px;
-                    color: root.text-muted;
-                    wrap: word-wrap;
-                }
-
-                TextEdit {
-                    vertical-stretch: 1;
-                    min-height: 80px;
-                    max-height: 220px;
-                    read-only: true;
-                    wrap: word-wrap;
-                    text: root.approval-args-preview;
-                }
-
-                VerticalLayout {
-                    vertical-stretch: 0;
-                    spacing: 7px;
-                    for opt[idx] in root.approval-options : Button {
-                        text: opt.label;
-                        primary: !opt.is-deny && idx == 0;
-                        height: 32px;
-                        clicked => { root.respond-tool-approval(opt.value); }
                     }
                 }
             }

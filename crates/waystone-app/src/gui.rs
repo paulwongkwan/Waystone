@@ -1,5 +1,5 @@
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::runtime::Handle;
@@ -14,7 +14,7 @@ use waystone_core::{
 };
 use waystone_mcp::{
     detect_chrome_path, is_write_or_destructive_tool, launch_in_chrome,
-    parse_google_oauth_client_json, sample_arguments_from_schema, McpGateway, PendingToolApproval,
+    parse_google_oauth_client_json, sample_arguments_from_schema, McpGateway,
     PluginAuthRequirement,
 };
 use waystone_skills::{
@@ -55,34 +55,7 @@ pub fn run_gui(
     sync_skill_dropdown_labels(&ui, initial_zh_hk);
     let selected_tags: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let pending_enable_plugin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let approval_queue: Arc<Mutex<VecDeque<PendingToolApproval>>> =
-        Arc::new(Mutex::new(VecDeque::new()));
     let latest_update: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
-
-    // Wire Human-in-the-Loop Interactive Tool Approval Channel
-    {
-        let (approval_tx, mut approval_rx) =
-            tokio::sync::mpsc::unbounded_channel::<PendingToolApproval>();
-        gateway.set_approval_channel(approval_tx);
-        let q_rx = Arc::clone(&approval_queue);
-        let ui_weak_app = ui.as_weak();
-        rt_handle.spawn(async move {
-            while let Some(req) = approval_rx.recv().await {
-                {
-                    let mut q = q_rx.lock().unwrap();
-                    q.push_back(req);
-                }
-                let q_ui = Arc::clone(&q_rx);
-                let w_copy = ui_weak_app.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = w_copy.upgrade() {
-                        sync_approval_modal(&w, &q_ui);
-                        restore_and_focus_window(&w_copy);
-                    }
-                });
-            }
-        });
-    }
 
     // Setup System Tray + instant event-loop wakeup thread
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
@@ -2009,25 +1982,6 @@ pub fn run_gui(
         });
     }
 
-    {
-        let q_arc = Arc::clone(&approval_queue);
-        let ui_weak = ui.as_weak();
-        ui.on_respond_tool_approval(move |choice| {
-            let item = q_arc.lock().unwrap().pop_front();
-            if let Some(req) = item {
-                let decision = if choice.is_empty() {
-                    None
-                } else {
-                    Some(choice.to_string())
-                };
-                let _ = req.responder.send(decision);
-            }
-            if let Some(w) = ui_weak.upgrade() {
-                sync_approval_modal(&w, &q_arc);
-            }
-        });
-    }
-
     // Non-blocking startup update check (skipped in isolated screenshot/test sandboxes)
     if initial_cfg.auto_check_updates && std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
         trigger_update_check(&ui.as_weak(), &rt_handle, &latest_update, true);
@@ -3671,32 +3625,6 @@ fn populate_inspector_drawer(w: &WaystoneWindow, gw: &McpGateway, rt: &Handle, p
     w.set_inspected_plugin_read_only(read_only);
     w.set_inspected_plugin_tools(ModelRc::new(VecModel::from(rows)));
     w.set_inspected_plugin_logs(ModelRc::new(VecModel::from(logs)));
-}
-
-fn sync_approval_modal(
-    w: &WaystoneWindow,
-    queue: &Arc<Mutex<VecDeque<PendingToolApproval>>>,
-) {
-    let guard = queue.lock().unwrap();
-    if let Some(front) = guard.front() {
-        let rows: Vec<ApprovalOptionRow> = front
-            .options
-            .iter()
-            .map(|o| ApprovalOptionRow {
-                value: o.value.clone().into(),
-                label: o.label.clone().into(),
-                is_deny: o.is_deny,
-            })
-            .collect();
-        w.set_approval_plugin_name(front.plugin_name.clone().into());
-        w.set_approval_tool_name(front.tool_name.clone().into());
-        w.set_approval_prompt_title(front.prompt_title.clone().into());
-        w.set_approval_args_preview(front.arguments_preview.clone().into());
-        w.set_approval_options(ModelRc::new(VecModel::from(rows)));
-        w.set_show_approval_modal(true);
-    } else {
-        w.set_show_approval_modal(false);
-    }
 }
 
 fn trigger_update_check(

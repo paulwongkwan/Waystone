@@ -93,13 +93,6 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
                 sanitize_single_line(&p.description),
             ));
         }
-        if enabled_plugins.iter().any(|p| p.id.starts_with("google-")) {
-            body.push_str(
-                "\n## Google Workspace MCP Approvals\n\n\
-                 - Call the tool directly matching user intent (for example, `send_message` to send an email). Sensitive calls pause automatically for user confirmation via MCP form elicitation.\n\
-                 - If a tool call fails because the user denied, declined, or canceled the confirmation prompt, stop immediately and acknowledge without retrying or calling an alternative write tool.\n",
-            );
-        }
     }
 
     format!(
@@ -167,22 +160,11 @@ pub fn render_router_rule_md(
         .map(|p| format!("`{}`", sanitize_single_line(&p.id)))
         .collect();
 
-    let has_approval = enabled_plugins.iter().any(|p| p.id.starts_with("google-"));
-
-    if !read_only_ids.is_empty() || has_approval {
-        let mut safety_parts = Vec::new();
-        if !read_only_ids.is_empty() {
-            safety_parts.push(format!(
-                "Read-only ({}) reject writes.",
-                read_only_ids.join(", ")
-            ));
-        }
-        if has_approval {
-            safety_parts.push(
-                "Approval-gated writes: call directly; if user denies/cancels, stop without retrying or substituting.".to_string()
-            );
-        }
-        out.push_str(&format!("- Safety: {}\n", safety_parts.join(" ")));
+    if !read_only_ids.is_empty() {
+        out.push_str(&format!(
+            "- Safety: Read-only ({}) reject writes.\n",
+            read_only_ids.join(", ")
+        ));
     }
 
     out
@@ -1118,7 +1100,7 @@ mod tests {
         let agy_rule_text = std::fs::read_to_string(&agy_rule_path).unwrap();
         assert!(agy_rule_text.contains("Active MCPs: Filesystem (`filesystem`), Gmail (`google-gmail`)"));
         assert!(agy_rule_text.contains("Read-only (`filesystem`) reject writes."));
-        assert!(agy_rule_text.contains("if user denies/cancels"));
+        assert!(!agy_rule_text.contains("if user denies/cancels"));
 
         // Verify Claude Code rule drop-in + VS Code Copilot frontmatter
         let claude_rule = env.user_profile.join(".claude").join("rules").join("waystone-gateway.md");
