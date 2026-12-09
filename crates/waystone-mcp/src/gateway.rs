@@ -54,7 +54,8 @@ pub fn is_write_or_destructive_tool(tool_name: &str) -> bool {
         "refund", "charge", "cancel", "revoke", "archive", "trash", "move", "rename",
         "clear", "reset", "destroy", "kill", "close", "draft", "compose", "reply",
         "forward", "share", "grant", "set", "add", "execute", "exec", "eval", "click",
-        "type", "fill", "submit", "navigate", "upload",
+        "type", "fill", "submit", "navigate", "upload", "press", "drag", "scroll", "perform",
+        "focus",
     ];
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -130,6 +131,7 @@ pub struct McpGateway {
     oauth: OAuthManager,
     skills: SkillCatalog,
     http_client: HttpMcpClient,
+    desktop_pilot: Arc<waystone_desktop::DesktopPilotService>,
     job: Option<WindowsJobObject>,
     stdio_pool: AsyncMutex<HashMap<String, RunningStdio>>,
     stdio_spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -156,6 +158,7 @@ impl McpGateway {
             oauth,
             skills,
             http_client: HttpMcpClient::new(),
+            desktop_pilot: Arc::new(waystone_desktop::DesktopPilotService::new()),
             job,
             stdio_pool: AsyncMutex::new(HashMap::new()),
             stdio_spawn_locks: AsyncMutex::new(HashMap::new()),
@@ -181,6 +184,28 @@ impl McpGateway {
             let _ = gw
                 .db
                 .apply_skill_overrides_for_enabled_plugins(&cfg.skill_overrides, &enabled_ids);
+            for m in &manifests {
+                if matches!(m.runtime, PluginRuntime::Builtin)
+                    && cfg.is_plugin_enabled(&m.id, m.default_enabled)
+                {
+                    let defs = gw.builtin_tools_for(&m.id);
+                    if !defs.is_empty() {
+                        let now = Utc::now().to_rfc3339();
+                        let records: Vec<ToolRecord> = defs
+                            .into_iter()
+                            .map(|t| ToolRecord {
+                                plugin_id: m.id.clone(),
+                                qualified_name: format!("{}__{}", m.id, t.name),
+                                tool_name: t.name,
+                                description: t.description.unwrap_or_default(),
+                                input_schema: t.input_schema,
+                                updated_at: now.clone(),
+                            })
+                            .collect();
+                        let _ = gw.db.replace_plugin_tools(&m.id, &records);
+                    }
+                }
+            }
         }
 
         Ok(gw)
@@ -314,6 +339,9 @@ impl McpGateway {
 
     pub async fn restart_plugin(&self, plugin_id: &str) -> Result<usize> {
         self.stop_stdio_plugin(plugin_id).await;
+        if plugin_id == waystone_desktop::PLUGIN_ID {
+            self.desktop_pilot.clear_cache();
+        }
         self.write_plugin_errors().remove(plugin_id);
         self.clear_respawn_backoff(plugin_id);
         self.append_plugin_log(plugin_id, "Restart requested; re-indexing tools");
@@ -1081,6 +1109,9 @@ impl McpGateway {
         if !enabled {
             self.clear_respawn_backoff(plugin_id);
             self.stop_stdio_plugin(plugin_id).await;
+            if plugin_id == waystone_desktop::PLUGIN_ID {
+                self.desktop_pilot.clear_cache();
+            }
         } else {
             // Best-effort tool cache warm on enable; if missing runtime or OAuth, record error without failing toggle.
             if let Err(err) = self.refresh_plugin_tools(plugin_id).await {
@@ -1228,7 +1259,7 @@ impl McpGateway {
             .unwrap_or_default();
 
         let raw_tools: Vec<McpToolDef> = match &manifest.runtime {
-            PluginRuntime::Builtin => Vec::new(),
+            PluginRuntime::Builtin => self.builtin_tools_for(&manifest.id),
             PluginRuntime::Stdio { .. } => {
                 let client = self.get_or_spawn_stdio(&manifest, &user_cfg).await?;
                 client.list_tools().await?
@@ -1702,22 +1733,33 @@ impl McpGateway {
         let id = req.id.clone();
 
         let result: Result<Value> = match req.method.as_str() {
-            "initialize" => Ok(json!({
-                "protocolVersion": "2025-03-26",
-                "capabilities": {
-                    "tools": { "listChanged": true },
-                    "prompts": { "listChanged": true },
-                    "resources": { "subscribe": false, "listChanged": true },
-                    "experimental": {
-                        "io.modelcontextprotocol/skills": { "directoryRead": true }
-                    }
-                },
-                "serverInfo": {
-                    "name": "Waystone",
-                    "version": "0.1.0"
-                },
-                "instructions": self.build_mcp_instructions()
-            })),
+            "initialize" => {
+                let requested_ver = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim);
+                let negotiated_ver = requested_ver
+                    .filter(|v| matches!(*v, "2025-06-18" | "2025-03-26" | "2024-11-05"))
+                    .unwrap_or("2025-03-26");
+                Ok(json!({
+                    "protocolVersion": negotiated_ver,
+                    "capabilities": {
+                        "tools": { "listChanged": true },
+                        "prompts": { "listChanged": true },
+                        "resources": { "subscribe": false, "listChanged": true },
+                        "experimental": {
+                            "io.modelcontextprotocol/skills": { "directoryRead": true }
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "Waystone",
+                        "version": waystone_core::WAYSTONE_RELEASE_VERSION
+                    },
+                    "instructions": self.build_mcp_instructions()
+                }))
+            }
             "ping" => Ok(json!({})),
             "notifications/initialized" => return None,
             "tools/list" => Ok(json!({ "tools": gateway_meta_tools_for(&self.enabled_manifests()) })),
@@ -2040,11 +2082,23 @@ impl McpGateway {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(10)
-                    .clamp(1, 50) as usize;
+                let limit = match args.get("limit").filter(|v| !v.is_null()) {
+                    None => 10usize,
+                    Some(v) => {
+                        let Some(n) = v.as_i64() else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `limit`: expected integer between 1 and 50",
+                            );
+                        };
+                        if !(1..=50).contains(&n) {
+                            return McpCallToolResult::error(format!(
+                                "Invalid argument `limit`: {n} is out of range (expected integer between 1 and 50). Enabled plugins: {}",
+                                self.enabled_plugin_ids().join(", ")
+                            ));
+                        }
+                        n as usize
+                    }
+                };
                 let include_schema = args
                     .get("include_schema")
                     .and_then(|v| v.as_bool())
@@ -2105,11 +2159,50 @@ impl McpGateway {
                     Some("usage") => SortBy::Usage,
                     _ => SortBy::Name,
                 };
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(10)
-                    .clamp(1, 50) as usize;
+                let available_only = match args.get("available_only").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(v) => {
+                        let Some(b) = v.as_bool() else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `available_only`: expected boolean",
+                            );
+                        };
+                        Some(b)
+                    }
+                };
+                let page = match args.get("page").filter(|v| !v.is_null()) {
+                    None => 1usize,
+                    Some(v) => {
+                        let Some(p) = v.as_i64() else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `page`: expected integer >= 1",
+                            );
+                        };
+                        if p < 1 {
+                            return McpCallToolResult::error(
+                                "Invalid argument `page`: must be >= 1",
+                            );
+                        }
+                        p as usize
+                    }
+                };
+                let limit = match args.get("limit").filter(|v| !v.is_null()) {
+                    None => 20usize,
+                    Some(v) => {
+                        let Some(n) = v.as_i64() else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `limit`: expected integer between 1 and 50",
+                            );
+                        };
+                        if !(1..=50).contains(&n) {
+                            return McpCallToolResult::error(format!(
+                                "Invalid argument `limit`: {n} is out of range (expected integer between 1 and 50). Enabled plugins: {}",
+                                self.enabled_plugin_ids().join(", ")
+                            ));
+                        }
+                        n as usize
+                    }
+                };
 
                 let filter = SkillFilter {
                     q: query_str,
@@ -2118,13 +2211,13 @@ impl McpGateway {
                     owner,
                     plugin,
                     source: None,
-                    available_only: Some(true),
+                    available_only,
                 };
                 let list_q = SkillListQuery {
                     filter: filter.clone(),
                     sort,
                     order: None,
-                    page: 1,
+                    page,
                     page_size: limit,
                 };
 
@@ -2142,6 +2235,9 @@ impl McpGateway {
                         McpCallToolResult::json_text(&json!({
                             "skills": list.items,
                             "total": list.total,
+                            "page": list.page,
+                            "page_size": list.page_size,
+                            "has_more": list.has_more,
                             "facets": {
                                 "tags": facets.tags,
                                 "categories": facets.categories,
@@ -2318,6 +2414,16 @@ impl McpGateway {
         include_schema: bool,
     ) -> Result<Value> {
         let enabled = self.enabled_plugin_ids();
+        if query.trim().is_empty() && plugin_filter.is_none() {
+            anyhow::bail!(
+                "Provide a non-empty `query` or specify `plugin` to list a plugin's tools. Enabled plugins: {}",
+                if enabled.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    enabled.join(", ")
+                }
+            );
+        }
         let target_plugins: Vec<String> = match plugin_filter {
             Some(p) => enabled.into_iter().filter(|id| id == p).collect(),
             None => enabled,
@@ -2329,9 +2435,23 @@ impl McpGateway {
             .filter(|t| self.is_tool_blocked(&t.plugin_id, &t.tool_name).is_none())
             .collect();
 
+        let cfg_snap = self.config_snapshot();
+        let cat_by_plugin: HashMap<String, String> = self
+            .all_manifests_from_cfg(&cfg_snap)
+            .into_iter()
+            .map(|m| (m.id, m.category))
+            .collect();
         let tag_lists: Vec<Vec<String>> = tools
             .iter()
-            .map(|t| vec![t.plugin_id.clone(), t.tool_name.clone()])
+            .map(|t| {
+                let mut tags = vec![t.plugin_id.clone(), t.tool_name.clone(), "tool".to_string()];
+                if let Some(cat) = cat_by_plugin.get(&t.plugin_id) {
+                    if !cat.is_empty() {
+                        tags.push(cat.clone());
+                    }
+                }
+                tags
+            })
             .collect();
         let candidates: Vec<SearchCandidate<'_>> = tools
             .iter()
@@ -2431,6 +2551,24 @@ impl McpGateway {
                 &reason,
             );
             return McpCallToolResult::error(reason);
+        }
+
+        if let Ok(plugin_tools) = self.db.list_tools_for_plugins(std::slice::from_ref(&plugin_id)) {
+            if let Some(rec) = plugin_tools.into_iter().find(|t| t.tool_name == tool_name) {
+                if let Err(err) = validate_arguments_against_schema(&rec.input_schema, &arguments) {
+                    let msg = format!("Invalid arguments for `{plugin_id}__{tool_name}`: {err}");
+                    let ms = start.elapsed().as_millis() as i64;
+                    let _ = self.db.log_audit(
+                        "call_tool",
+                        &format!("{plugin_id}__{tool_name}"),
+                        Some(&plugin_id),
+                        ms,
+                        false,
+                        &msg,
+                    );
+                    return McpCallToolResult::error(msg);
+                }
+            }
         }
 
         let user_cfg = cfg.plugins.get(&manifest.id).cloned().unwrap_or_default();
@@ -2534,6 +2672,22 @@ impl McpGateway {
         }
     }
 
+    fn builtin_tools_for(&self, plugin_id: &str) -> Vec<McpToolDef> {
+        if plugin_id == waystone_desktop::PLUGIN_ID {
+            return self
+                .desktop_pilot
+                .tool_definitions()
+                .into_iter()
+                .map(|d| McpToolDef {
+                    name: d.name,
+                    description: Some(d.description),
+                    input_schema: d.input_schema,
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
     fn accept_language(&self) -> &'static str {
         if is_zh_hk(&self.config_snapshot().language) {
             "zh-HK, zh;q=0.9, en;q=0.8"
@@ -2550,10 +2704,37 @@ impl McpGateway {
         arguments: Value,
     ) -> Result<McpCallToolResult> {
         match &manifest.runtime {
-            PluginRuntime::Builtin => Ok(McpCallToolResult::error(format!(
-                "Built-in plugin `{}` has been removed; configure a catalog or custom MCP server.",
-                manifest.id
-            ))),
+            PluginRuntime::Builtin => {
+                if manifest.id == waystone_desktop::PLUGIN_ID {
+                    let res = self
+                        .desktop_pilot
+                        .call_tool(tool_name, arguments, &user_cfg.env)
+                        .await;
+                    let content = res
+                        .content
+                        .into_iter()
+                        .map(|c| match c {
+                            waystone_desktop::DesktopContent::Text(t) => crate::protocol::McpContent::text(t),
+                            waystone_desktop::DesktopContent::Image { data, mime_type } => {
+                                crate::protocol::McpContent::image(data, mime_type)
+                            }
+                        })
+                        .collect();
+                    let mut extra = serde_json::Map::new();
+                    if let Some(sc) = res.structured_content {
+                        extra.insert("structuredContent".into(), sc);
+                    }
+                    return Ok(McpCallToolResult {
+                        content,
+                        is_error: res.is_error,
+                        extra,
+                    });
+                }
+                Ok(McpCallToolResult::error(format!(
+                    "Built-in plugin `{}` has been removed; configure a catalog or custom MCP server.",
+                    manifest.id
+                )))
+            }
             PluginRuntime::Stdio { .. } => {
                 let client = self.get_or_spawn_stdio(manifest, user_cfg).await?;
                 match client.call_tool(tool_name, arguments.clone()).await {
@@ -2787,7 +2968,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "search_skills".into(),
             description: Some(
-                "Search available Agent Skills (`SKILL.md` playbooks) with optional tag (OR), category, owner, and sorting (`name` or `usage`)."
+                "Search the indexed Agent Skills catalog (`SKILL.md` playbooks), matching `/api/skills`. Returns both enabled (`available: true`) and catalog-only (`available: false`) skills unless `available_only` is specified, with `page`/`limit` pagination."
                     .into(),
             ),
             input_schema: json!({
@@ -2798,8 +2979,10 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                     "category": { "type": "string" },
                     "owner": { "type": "string" },
                     "plugin": { "type": "string" },
+                    "available_only": { "type": "boolean", "description": "Filter by enabled (true) or disabled (false); omit to search the entire indexed catalog" },
                     "sort": { "type": "string", "enum": ["name", "usage"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    "page": { "type": "integer", "minimum": 1, "description": "1-based page number (default 1)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results per page (1-50, default 20)" }
                 }
             }),
         },
@@ -3185,6 +3368,129 @@ fn toggle_vec_item(list: &mut Vec<String>, item: &str, present: bool) {
     } else {
         list.retain(|s| s != item);
     }
+}
+
+fn validate_arguments_against_schema(schema: &Value, args: &Value) -> Result<(), String> {
+    if !schema.is_object() {
+        return Ok(());
+    }
+    validate_json_value(schema, args, "arguments")
+}
+
+fn validate_json_value(schema: &Value, val: &Value, path: &str) -> Result<(), String> {
+    let Some(s_obj) = schema.as_object() else {
+        return Ok(());
+    };
+
+    if let Some(any_of) = s_obj.get("anyOf").and_then(|v| v.as_array()) {
+        if !any_of.is_empty() && !any_of.iter().any(|sub| validate_json_value(sub, val, path).is_ok()) {
+            return Err(format!("`{path}` does not match any allowed schema variant"));
+        }
+    }
+
+    if let Some(enum_vals) = s_obj.get("enum").and_then(|v| v.as_array()) {
+        if !enum_vals.iter().any(|e| e == val) {
+            return Err(format!("`{path}` must be one of the allowed enum values"));
+        }
+    }
+
+    if let Some(ty) = s_obj.get("type").and_then(|v| v.as_str()) {
+        match ty {
+            "object" => {
+                let Some(obj) = val.as_object() else {
+                    return Err(format!("`{path}` must be an object"));
+                };
+                if let Some(req) = s_obj.get("required").and_then(|v| v.as_array()) {
+                    for r in req.iter().filter_map(|v| v.as_str()) {
+                        if !obj.contains_key(r) {
+                            return Err(format!("Missing required property `{r}`"));
+                        }
+                    }
+                }
+                let props = s_obj.get("properties").and_then(|v| v.as_object());
+                let forbid_extra = s_obj
+                    .get("additionalProperties")
+                    .and_then(|v| v.as_bool())
+                    == Some(false);
+                if forbid_extra {
+                    if let Some(props_map) = props {
+                        for k in obj.keys() {
+                            if !props_map.contains_key(k) {
+                                return Err(format!("Unknown property `{k}` in `{path}`"));
+                            }
+                        }
+                    }
+                }
+                if let Some(props_map) = props {
+                    for (k, v) in obj {
+                        if v.is_null() {
+                            continue;
+                        }
+                        if let Some(prop_schema) = props_map.get(k) {
+                            validate_json_value(prop_schema, v, k)?;
+                        }
+                    }
+                }
+            }
+            "string" => {
+                let Some(s) = val.as_str() else {
+                    return Err(format!("`{path}` must be a string"));
+                };
+                if let Some(min_len) = s_obj.get("minLength").and_then(|v| v.as_u64()) {
+                    if (s.chars().count() as u64) < min_len {
+                        return Err(format!("`{path}` length must be >= {min_len}"));
+                    }
+                }
+                if let Some(max_len) = s_obj.get("maxLength").and_then(|v| v.as_u64()) {
+                    if (s.chars().count() as u64) > max_len {
+                        return Err(format!("`{path}` length must be <= {max_len}"));
+                    }
+                }
+            }
+            "integer" => {
+                let Some(num) = val.as_i64().map(|n| n as f64).or_else(|| {
+                    val.as_u64().map(|n| n as f64).or_else(|| {
+                        val.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0)
+                    })
+                }) else {
+                    return Err(format!("`{path}` must be an integer"));
+                };
+                if let Some(min) = s_obj.get("minimum").and_then(|v| v.as_f64()) {
+                    if num < min {
+                        return Err(format!("`{path}` must be >= {min}"));
+                    }
+                }
+                if let Some(max) = s_obj.get("maximum").and_then(|v| v.as_f64()) {
+                    if num > max {
+                        return Err(format!("`{path}` must be <= {max}"));
+                    }
+                }
+            }
+            "number" => {
+                let Some(num) = val.as_f64().filter(|f| f.is_finite()) else {
+                    return Err(format!("`{path}` must be a number"));
+                };
+                if let Some(min) = s_obj.get("minimum").and_then(|v| v.as_f64()) {
+                    if num < min {
+                        return Err(format!("`{path}` must be >= {min}"));
+                    }
+                }
+                if let Some(max) = s_obj.get("maximum").and_then(|v| v.as_f64()) {
+                    if num > max {
+                        return Err(format!("`{path}` must be <= {max}"));
+                    }
+                }
+            }
+            "boolean" if !val.is_boolean() => {
+                return Err(format!("`{path}` must be a boolean"));
+            }
+            "array" if !val.is_array() => {
+                return Err(format!("`{path}` must be an array"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4162,5 +4468,149 @@ for line in sys.stdin:
             .collect();
         assert_eq!(gflow_entries.len(), 1);
         assert!(!gflow_entries[0].custom);
+    }
+
+    #[tokio::test]
+    async fn desktop_pilot_builtin_lifecycle_search_call_and_safe_mode() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("WAYSTONE_DATA_DIR", prev),
+                    None => std::env::remove_var("WAYSTONE_DATA_DIR"),
+                }
+            }
+        }
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let desktop_manifest = default_plugins()
+            .into_iter()
+            .find(|m| m.id == waystone_desktop::PLUGIN_ID)
+            .expect("desktop-pilot should be in default_plugins");
+        assert!(!desktop_manifest.default_enabled);
+        assert_eq!(desktop_manifest.runtime, PluginRuntime::Builtin);
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+
+        // Disabled by default -> no tools indexed and calls fail cleanly.
+        let disabled_call = gw
+            .call_discovered_tool("desktop-pilot__list_apps", json!({}))
+            .await;
+        assert!(disabled_call.is_error);
+
+        // Enable desktop-pilot -> 14 tools indexed immediately in SQLite.
+        gw.set_plugin_enabled("desktop-pilot", true).await.unwrap();
+        let indexed = gw
+            .db()
+            .count_tools_for_plugins(&["desktop-pilot".into()])
+            .unwrap();
+        assert_eq!(indexed, 14);
+
+        // search_tools discovers desktop-pilot tools with schema.
+        let search_click = gw.search_tools("desktop click", None, 10, true).unwrap();
+        let click_tools = search_click["tools"].as_array().unwrap();
+        assert!(click_tools
+            .iter()
+            .any(|t| t["qualified_name"] == "desktop-pilot__click" && t["input_schema"].is_object()));
+
+        let search_apps = gw
+            .search_tools("list apps", Some("desktop-pilot"), 10, false)
+            .unwrap();
+        assert!(search_apps["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["qualified_name"] == "desktop-pilot__list_apps"));
+
+        // P9: `tool` query and broad desktop query surface all 14 desktop-pilot tools.
+        let search_tool_kw = gw
+            .search_tools("tool", Some("desktop-pilot"), 50, false)
+            .unwrap();
+        assert_eq!(search_tool_kw["count"], 14);
+        let search_broad = gw
+            .search_tools("mouse keyboard window screen app", Some("desktop-pilot"), 50, false)
+            .unwrap();
+        assert_eq!(search_broad["count"], 14);
+
+        // P8: nonsense query returns 0 hits; empty query without plugin fails cleanly.
+        let search_noise = gw
+            .search_tools("zzzzqqqq nothing matches", None, 10, false)
+            .unwrap();
+        assert_eq!(search_noise["count"], 0);
+        assert!(gw.search_tools("", None, 10, false).is_err());
+
+        // P6: schema validation rejects click_count=4 and limit=51.
+        let bad_click = gw
+            .call_discovered_tool(
+                "desktop-pilot__click",
+                json!({"app": "Notepad", "x": 10, "y": 10, "click_count": 4}),
+            )
+            .await;
+        assert!(bad_click.is_error);
+        let limit_err = gw
+            .handle_meta_tool_call("search_tools", json!({"query": "test", "limit": 51}))
+            .await;
+        assert!(limit_err.is_error);
+
+        // Global physical input is enabled by default; setting WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT="0" disables it.
+        gw.update_config(|cfg| {
+            cfg.plugins
+                .entry("desktop-pilot".into())
+                .or_default()
+                .env
+                .insert("WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT".into(), "0".into());
+        })
+        .unwrap();
+        let global_res = gw
+            .call_discovered_tool(
+                "desktop-pilot__click",
+                json!({"app": "NonExistentAppXYZ", "x": 10, "y": 10, "click_method": "global"}),
+            )
+            .await;
+        assert!(global_res.is_error);
+
+        // Enable Read-Only Safe Mode: observation tools allowed, action tools blocked.
+        gw.set_plugin_read_only("desktop-pilot", true).unwrap();
+        for action in [
+            "click",
+            "press_key",
+            "scroll",
+            "drag",
+            "perform_secondary_action",
+            "type_text",
+            "set_value",
+            "focus_window",
+        ] {
+            let reason = gw.is_tool_blocked("desktop-pilot", action);
+            assert!(
+                reason.is_some(),
+                "Expected Read-Only Safe Mode to block `{action}`"
+            );
+        }
+        for obs in [
+            "list_displays",
+            "list_apps",
+            "list_windows",
+            "get_app_state",
+            "query_elements",
+            "wait_for_state",
+        ] {
+            assert!(
+                gw.is_tool_blocked("desktop-pilot", obs).is_none(),
+                "Expected Read-Only Safe Mode to allow `{obs}`"
+            );
+        }
+
+        // Disable plugin -> clears cache and rejects calls.
+        gw.set_plugin_enabled("desktop-pilot", false).await.unwrap();
+        let after_disable = gw
+            .call_discovered_tool("desktop-pilot__list_apps", json!({}))
+            .await;
+        assert!(after_disable.is_error);
     }
 }

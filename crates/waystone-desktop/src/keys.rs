@@ -1,0 +1,322 @@
+use crate::model::DesktopError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Space,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    CapsLock,
+    PrintScreen,
+    Pause,
+    F(u8),
+    Numpad(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedKey {
+    pub modifiers: Vec<Modifier>,
+    pub key: KeyCode,
+}
+
+pub fn parse_key_spec(spec: &str) -> Result<ParsedKey, DesktopError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(DesktopError::invalid_args("Missing `key`"));
+    }
+
+    let parts: Vec<&str> = if trimmed == "+" {
+        vec!["+"]
+    } else {
+        trimmed.split('+').collect()
+    };
+
+    let mut modifiers = Vec::new();
+    let mut main_key: Option<KeyCode> = None;
+
+    for (idx, raw_part) in parts.iter().enumerate() {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return Err(DesktopError::invalid_args(format!(
+                "Invalid key specification `{spec}`"
+            )));
+        }
+        let is_last = idx + 1 == parts.len();
+        if !is_last {
+            if let Some(m) = parse_modifier(part) {
+                if !modifiers.contains(&m) {
+                    modifiers.push(m);
+                }
+                continue;
+            }
+            return Err(DesktopError::invalid_args(format!(
+                "Unknown modifier `{part}` in `{spec}`"
+            )));
+        }
+
+        main_key = Some(parse_single_key(part)?);
+    }
+
+    let Some(key) = main_key else {
+        return Err(DesktopError::invalid_args(format!(
+            "Missing key in `{spec}`"
+        )));
+    };
+
+    Ok(ParsedKey { modifiers, key })
+}
+
+fn parse_modifier(raw: &str) -> Option<Modifier> {
+    match raw.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "control_l" | "control_r" => Some(Modifier::Ctrl),
+        "alt" | "opt" | "option" | "alt_l" | "alt_r" => Some(Modifier::Alt),
+        "shift" | "shift_l" | "shift_r" => Some(Modifier::Shift),
+        "super" | "super_l" | "super_r" | "cmd" | "command" | "meta" | "win" | "windows" => {
+            Some(Modifier::Super)
+        }
+        _ => None,
+    }
+}
+
+fn parse_single_key(raw: &str) -> Result<KeyCode, DesktopError> {
+    let mut chars = raw.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        return Ok(KeyCode::Char(ch));
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "return" | "enter" | "kp_enter" => KeyCode::Enter,
+        "tab" | "iso_left_tab" => KeyCode::Tab,
+        "backspace" | "bs" => KeyCode::Backspace,
+        "escape" | "esc" => KeyCode::Escape,
+        "space" => KeyCode::Space,
+        "delete" | "del" => KeyCode::Delete,
+        "insert" | "ins" => KeyCode::Insert,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "page_up" | "pageup" | "prior" | "pgup" => KeyCode::PageUp,
+        "page_down" | "pagedown" | "next" | "pgdn" => KeyCode::PageDown,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "caps_lock" | "capslock" => KeyCode::CapsLock,
+        "print" | "print_screen" | "printscreen" | "prtsc" => KeyCode::PrintScreen,
+        "pause" | "break" => KeyCode::Pause,
+        "plus" => KeyCode::Char('+'),
+        "minus" => KeyCode::Char('-'),
+        _ => {
+            if let Some(num) = lower.strip_prefix("kp_") {
+                if let Ok(n) = num.parse::<u8>() {
+                    if n <= 9 {
+                        return Ok(KeyCode::Numpad(n));
+                    }
+                }
+            }
+            if let Some(fnum) = lower.strip_prefix('f') {
+                if let Ok(n) = fnum.parse::<u8>() {
+                    if (1..=24).contains(&n) {
+                        return Ok(KeyCode::F(n));
+                    }
+                }
+            }
+            return Err(DesktopError::invalid_args(format!(
+                "Unsupported key `{raw}`"
+            )));
+        }
+    };
+    Ok(code)
+}
+
+/// Maps `KeyCode` to Windows Virtual-Key code (`VK_*`).
+pub fn to_windows_vk(key: KeyCode) -> Option<u16> {
+    let vk = match key {
+        KeyCode::Enter => 0x0D,
+        KeyCode::Tab => 0x09,
+        KeyCode::Backspace => 0x08,
+        KeyCode::Escape => 0x1B,
+        KeyCode::Space => 0x20,
+        KeyCode::Delete => 0x2E,
+        KeyCode::Insert => 0x2D,
+        KeyCode::Home => 0x24,
+        KeyCode::End => 0x23,
+        KeyCode::PageUp => 0x21,
+        KeyCode::PageDown => 0x22,
+        KeyCode::Up => 0x26,
+        KeyCode::Down => 0x28,
+        KeyCode::Left => 0x25,
+        KeyCode::Right => 0x27,
+        KeyCode::CapsLock => 0x14,
+        KeyCode::PrintScreen => 0x2C,
+        KeyCode::Pause => 0x13,
+        KeyCode::F(n) if (1..=24).contains(&n) => 0x6F + n as u16,
+        KeyCode::Numpad(n) if n <= 9 => 0x60 + n as u16,
+        KeyCode::Char(c) => match c.to_ascii_uppercase() {
+            'A'..='Z' | '0'..='9' => c.to_ascii_uppercase() as u16,
+            ';' | ':' => 0xBA,
+            '=' | '+' => 0xBB,
+            ',' | '<' => 0xBC,
+            '-' | '_' => 0xBD,
+            '.' | '>' => 0xBE,
+            '/' | '?' => 0xBF,
+            '`' | '~' => 0xC0,
+            '[' | '{' => 0xDB,
+            '\\' | '|' => 0xDC,
+            ']' | '}' => 0xDD,
+            '\'' | '"' => 0xDE,
+            ' ' => 0x20,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(vk)
+}
+
+/// Maps `KeyCode` to macOS Carbon virtual keycode.
+#[allow(dead_code)]
+pub fn to_macos_keycode(key: KeyCode) -> Option<u16> {
+    let code = match key {
+        KeyCode::Enter => 0x24,
+        KeyCode::Tab => 0x30,
+        KeyCode::Space => 0x31,
+        KeyCode::Backspace => 0x33,
+        KeyCode::Escape => 0x35,
+        KeyCode::Delete => 0x75,
+        KeyCode::Home => 0x73,
+        KeyCode::End => 0x77,
+        KeyCode::PageUp => 0x74,
+        KeyCode::PageDown => 0x79,
+        KeyCode::Left => 0x7B,
+        KeyCode::Right => 0x7C,
+        KeyCode::Down => 0x7D,
+        KeyCode::Up => 0x7E,
+        KeyCode::F(1) => 0x7A,
+        KeyCode::F(2) => 0x78,
+        KeyCode::F(3) => 0x63,
+        KeyCode::F(4) => 0x76,
+        KeyCode::F(5) => 0x60,
+        KeyCode::F(6) => 0x61,
+        KeyCode::F(7) => 0x62,
+        KeyCode::F(8) => 0x64,
+        KeyCode::F(9) => 0x65,
+        KeyCode::F(10) => 0x6D,
+        KeyCode::F(11) => 0x67,
+        KeyCode::F(12) => 0x6F,
+        KeyCode::Numpad(0) => 0x52,
+        KeyCode::Numpad(1) => 0x53,
+        KeyCode::Numpad(2) => 0x54,
+        KeyCode::Numpad(3) => 0x55,
+        KeyCode::Numpad(4) => 0x56,
+        KeyCode::Numpad(5) => 0x57,
+        KeyCode::Numpad(6) => 0x58,
+        KeyCode::Numpad(7) => 0x59,
+        KeyCode::Numpad(8) => 0x5B,
+        KeyCode::Numpad(9) => 0x5C,
+        KeyCode::Char(c) => match c.to_ascii_lowercase() {
+            'a' => 0x00,
+            's' => 0x01,
+            'd' => 0x02,
+            'f' => 0x03,
+            'h' => 0x04,
+            'g' => 0x05,
+            'z' => 0x06,
+            'x' => 0x07,
+            'c' => 0x08,
+            'v' => 0x09,
+            'b' => 0x0B,
+            'q' => 0x0C,
+            'w' => 0x0D,
+            'e' => 0x0E,
+            'r' => 0x0F,
+            'y' => 0x10,
+            't' => 0x11,
+            '1' => 0x12,
+            '2' => 0x13,
+            '3' => 0x14,
+            '4' => 0x15,
+            '6' => 0x16,
+            '5' => 0x17,
+            '=' => 0x18,
+            '9' => 0x19,
+            '7' => 0x1A,
+            '-' => 0x1B,
+            '8' => 0x1C,
+            '0' => 0x1D,
+            ']' => 0x1E,
+            'o' => 0x1F,
+            'u' => 0x20,
+            '[' => 0x21,
+            'i' => 0x22,
+            'p' => 0x23,
+            'l' => 0x25,
+            'j' => 0x26,
+            '\'' => 0x27,
+            'k' => 0x28,
+            ';' => 0x29,
+            '\\' => 0x2A,
+            ',' => 0x2B,
+            '/' => 0x2C,
+            'n' => 0x2D,
+            'm' => 0x2E,
+            '.' => 0x2F,
+            '`' => 0x32,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_single_keys_and_chords() {
+        let p1 = parse_key_spec("Return").unwrap();
+        assert!(p1.modifiers.is_empty());
+        assert_eq!(p1.key, KeyCode::Enter);
+        assert_eq!(to_windows_vk(p1.key), Some(0x0D));
+
+        let p2 = parse_key_spec("Ctrl+Shift+A").unwrap();
+        assert_eq!(p2.modifiers, vec![Modifier::Ctrl, Modifier::Shift]);
+        assert_eq!(p2.key, KeyCode::Char('A'));
+        assert_eq!(to_windows_vk(p2.key), Some(b'A' as u16));
+
+        let p3 = parse_key_spec("super+c").unwrap();
+        assert_eq!(p3.modifiers, vec![Modifier::Super]);
+        assert_eq!(p3.key, KeyCode::Char('c'));
+
+        let p4 = parse_key_spec("KP_0").unwrap();
+        assert_eq!(p4.key, KeyCode::Numpad(0));
+        assert_eq!(to_windows_vk(p4.key), Some(0x60));
+
+        let p5 = parse_key_spec("F12").unwrap();
+        assert_eq!(p5.key, KeyCode::F(12));
+        assert_eq!(to_windows_vk(p5.key), Some(0x7B));
+
+        assert!(parse_key_spec("").is_err());
+        assert!(parse_key_spec("bogus_key_xyz").is_err());
+    }
+}

@@ -88,6 +88,27 @@ pub struct McpCallToolResult {
     pub extra: serde_json::Map<String, Value>,
 }
 
+impl McpContent {
+    pub fn text(s: impl Into<String>) -> Self {
+        Self {
+            kind: "text".into(),
+            text: Some(s.into()),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    pub fn image(data: String, mime_type: impl Into<String>) -> Self {
+        let mut extra = serde_json::Map::new();
+        extra.insert("data".into(), Value::String(data));
+        extra.insert("mimeType".into(), Value::String(mime_type.into()));
+        Self {
+            kind: "image".into(),
+            text: None,
+            extra,
+        }
+    }
+}
+
 impl McpCallToolResult {
     pub fn text(s: impl Into<String>) -> Self {
         Self {

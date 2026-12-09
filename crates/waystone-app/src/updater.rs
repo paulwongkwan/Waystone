@@ -156,7 +156,10 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
                 std::env::consts::ARCH
             )
         } else {
-            "Latest release is missing a Windows x64 setup.exe asset".to_string()
+            format!(
+                "Latest release is missing a Windows {} setup.exe asset",
+                std::env::consts::ARCH
+            )
         }
     })?;
     let installer = &rel.assets[installer_idx];
@@ -270,7 +273,14 @@ pub fn select_installer_asset_for_target_arch(
                 .or_else(|| lower.iter().position(|n| n.ends_with("-linux-x86_64.tar.gz")))
         }
     } else {
-        lower.iter().position(|n| n.ends_with("-x64-setup.exe"))
+        if target_arch == "aarch64" {
+            lower
+                .iter()
+                .position(|n| n.ends_with("-arm64-setup.exe"))
+                .or_else(|| lower.iter().position(|n| n.ends_with("-x64-setup.exe")))
+        } else {
+            lower.iter().position(|n| n.ends_with("-x64-setup.exe"))
+        }
     }
 }
 
@@ -399,6 +409,24 @@ mod tests {
         assert_eq!(
             select_installer_asset_for_target_arch(&linux_arm_tar_only, "linux", "aarch64"),
             Some(1)
+        );
+
+        let win_arm_assets = [
+            "Waystone-0.1.0-beta.12-x64-setup.exe",
+            "Waystone-0.1.0-beta.12-arm64-setup.exe",
+        ];
+        assert_eq!(
+            select_installer_asset_for_target_arch(&win_arm_assets, "windows", "aarch64"),
+            Some(1)
+        );
+        assert_eq!(
+            select_installer_asset_for_target_arch(&win_arm_assets, "windows", "x86_64"),
+            Some(0)
+        );
+        let win_x64_only = ["Waystone-0.1.0-beta.12-x64-setup.exe"];
+        assert_eq!(
+            select_installer_asset_for_target_arch(&win_x64_only, "windows", "aarch64"),
+            Some(0)
         );
     }
 

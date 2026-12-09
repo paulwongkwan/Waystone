@@ -836,6 +836,22 @@ pub fn default_plugins() -> Vec<PluginManifest> {
             source_url: Some("https://github.com/ffroliva/gflow-cli".into()),
             secret_required: false,
         },
+        PluginManifest {
+            id: "desktop-pilot".into(),
+            name: "Desktop Pilot".into(),
+            description: "Native built-in Computer Use plugin for desktop automation: inspect multi-monitor displays, list apps and windows, inspect accessibility trees, capture smart resized screenshots, query UI elements, wait for UI settle, and perform clicks, scrolling, typing, keyboard shortcuts, and verified value updates.".into(),
+            category: "Desktop".into(),
+            runtime: PluginRuntime::Builtin,
+            default_enabled: false,
+            custom: false,
+            bundled_skill_names: vec![],
+            setup_instructions: Some(
+                "Runs natively inside Waystone with zero extra processes or idle RAM.\n- Use `search_tools` (plugin: `desktop-pilot`) and `call_tool` to inspect apps/windows and automate UI.\n- Works with Waystone Read-Only Safe Mode (allows observation tools; blocks click/type/key/scroll/drag/set_value/focus_window).\n- Global Physical Input & Shortcuts is enabled by default for foreground focus, coordinate/fallback clicks, and shortcuts (e.g. Ctrl+L). Toggle it live below or set `WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=0` to disable.\n- On macOS, grant Accessibility and Screen Recording permissions to Waystone.".into(),
+            ),
+            setup_url: Some("https://github.com/ifuryst/open-computer-use".into()),
+            source_url: Some("https://github.com/ifuryst/open-computer-use".into()),
+            secret_required: false,
+        },
     ]
 }
 
@@ -948,7 +964,7 @@ mod tests {
     fn catalog_plugins_have_icons_clean_names_and_token_instructions() {
         let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/plugin-icons");
         let plugins = default_plugins();
-        assert_eq!(plugins.len(), 27);
+        assert_eq!(plugins.len(), 28);
 
         for m in plugins {
             // Clean names: never embed third-party agent names in default catalog display names

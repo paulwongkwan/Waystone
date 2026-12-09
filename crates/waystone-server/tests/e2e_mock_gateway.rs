@@ -834,11 +834,20 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // =========================================================================
     // 4. Tool Discovery, Built-ins, Mock Stdio, Mock HTTP/SSE & Edge Cases
     // =========================================================================
-    // Limit clamping (0->1, 999->50), plugin filter, include_schema=false
+    // Limit validation (0 and 51 rejected), plugin filter, include_schema=false
+    for bad_lim in [0, 51] {
+        let bad_search = agent
+            .meta_call(
+                "search_tools",
+                json!({"query": "echo", "plugin": "mock-stdio", "limit": bad_lim, "include_schema": false}),
+            )
+            .await;
+        assert_eq!(bad_search["isError"], true);
+    }
     let search_clamped = agent
         .meta_call(
             "search_tools",
-            json!({"query": "echo", "plugin": "mock-stdio", "limit": 0, "include_schema": false}),
+            json!({"query": "echo", "plugin": "mock-stdio", "limit": 1, "include_schema": false}),
         )
         .await;
     let search_obj: Value =
@@ -984,10 +993,20 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // =========================================================================
     // Folder skills start disabled by default; the user enables this one explicitly.
     gw.db().set_skill_available("mock-owner/sidecar-skill", true).unwrap();
+    let s_all = agent
+        .meta_call("search_skills", json!({"limit": 5, "page": 1}))
+        .await;
+    let s_all_json: Value =
+        serde_json::from_str(s_all["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(s_all_json["total"].as_u64().unwrap() >= 1);
+    assert_eq!(s_all_json["page"], 1);
+    assert_eq!(s_all_json["page_size"], 5);
+    assert!(s_all_json["has_more"].is_boolean());
+
     let s_uncat = agent
         .meta_call(
             "search_skills",
-            json!({"category": "__uncategorized__", "limit": 5}),
+            json!({"category": "__uncategorized__", "available_only": true, "limit": 5}),
         )
         .await;
     let s_uncat_json: Value =

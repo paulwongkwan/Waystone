@@ -1,0 +1,4203 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::c_void;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use windows::core::{BSTR, VARIANT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+    GetDC, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, SRCCOPY,
+};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
+    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
+    IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
+    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope,
+    TreeScope_Children, TreeScope_Element, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsRangeValuePatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_RangeValuePatternId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
+    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_SHIFT,
+    VK_TAB,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, ChildWindowFromPointEx, EnumWindows, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PeekMessageW, PostMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, WindowFromPoint, ASFW_ANY,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, GUITHREADINFO, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST,
+    MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_RESTORE, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
+
+use crate::backend::{
+    ClickParams, DesktopConfig, DragParams, FocusWindowParams, GetStateParams, PressKeyParams,
+    QueryParams, QueryResult, ScrollParams, SecondaryActionParams, SetValueParams, TypeTextParams,
+};
+use crate::image_enc::{capture_to_encoded_image, ImageFormat};
+use crate::keys::{parse_key_spec, to_windows_vk, KeyCode, Modifier};
+use crate::model::{
+    compute_logical_element_id, format_element_line, hash_tree_text, is_prunable_wrapper,
+    limit_text, name_digest, ActionReceipt, AppInfo, AppSnapshot, DeliveryStatus, DesktopError,
+    DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect, TextLimit, WindowInfo,
+};
+use crate::session::{resolve_point_to_screen, CachedAppState, SessionStore};
+
+const MAX_UIA_RAW_NODES: usize = 3000;
+
+fn ensure_per_monitor_dpi_aware() {
+    static DPI_INIT: Once = Once::new();
+    DPI_INIT.call_once(|| unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    });
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Result<Self, DesktopError> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(DesktopError::state_unavailable(format!(
+                "Failed to initialize Windows COM (0x{:08X})",
+                hr.0
+            )))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct ScreenDcGuard(HDC);
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { ReleaseDC(None, self.0) };
+        }
+    }
+}
+
+struct MemDcGuard(HDC);
+impl Drop for MemDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct GdiObjGuard(HGDIOBJ);
+impl Drop for GdiObjGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawWindow {
+    hwnd: HWND,
+    pid: u32,
+    title: String,
+    class_name: String,
+    exe_name: String,
+    exe_stem: String,
+    bounds: Rect,
+    is_focused: bool,
+    is_minimized: bool,
+    is_maximized: bool,
+    owner: HWND,
+    is_taskbar: bool,
+    taskbar_label: Option<String>,
+    display_id: Option<String>,
+    scale_factor: Option<f64>,
+}
+
+fn hwnd_to_i64(hwnd: HWND) -> i64 {
+    hwnd.0 as isize as i64
+}
+
+fn i64_to_hwnd(id: i64) -> HWND {
+    HWND(id as isize as *mut c_void)
+}
+
+fn get_window_text_str(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 2];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+fn get_class_name_str(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+fn get_process_exe_name(pid: u32) -> (String, String) {
+    if pid == 0 {
+        return (String::new(), String::new());
+    }
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return (String::new(), String::new());
+    };
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    };
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
+    }
+    if ok.is_err() || size == 0 {
+        return (String::new(), String::new());
+    }
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    let file_name = std::path::Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let stem = std::path::Path::new(&full)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    (file_name, stem)
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+fn get_hwnd_rect(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return None;
+    }
+    Some(Rect {
+        x: r.left as f64,
+        y: r.top as f64,
+        width: (r.right - r.left) as f64,
+        height: (r.bottom - r.top) as f64,
+    })
+}
+
+fn rect_from_win32(r: RECT) -> Rect {
+    Rect {
+        x: r.left as f64,
+        y: r.top as f64,
+        width: (r.right - r.left) as f64,
+        height: (r.bottom - r.top) as f64,
+    }
+}
+
+fn enum_displays_raw() -> Vec<(isize, DisplayInfo)> {
+    ensure_per_monitor_dpi_aware();
+    struct MonCtx {
+        items: Vec<(isize, DisplayInfo)>,
+    }
+
+    unsafe extern "system" fn mon_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut MonCtx);
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, (&mut info as *mut MONITORINFOEXW).cast()).as_bool() {
+            return BOOL(1);
+        }
+        let nul_pos = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let name = String::from_utf16_lossy(&info.szDevice[..nul_pos]);
+        let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+        let bounds = rect_from_win32(info.monitorInfo.rcMonitor);
+        let work_area = rect_from_win32(info.monitorInfo.rcWork);
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() {
+            dpi_x = 96;
+            dpi_y = 96;
+        }
+        let scale_factor = (dpi_x.max(1) as f64) / 96.0;
+        ctx.items.push((
+            hmon.0 as isize,
+            DisplayInfo {
+                id: String::new(),
+                name,
+                index: 0,
+                is_primary,
+                bounds,
+                work_area,
+                dpi_x,
+                dpi_y,
+                scale_factor,
+            },
+        ));
+        BOOL(1)
+    }
+
+    let mut ctx = MonCtx { items: Vec::new() };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(mon_proc),
+            LPARAM(&mut ctx as *mut MonCtx as isize),
+        );
+    }
+
+    ctx.items.sort_by(|a, b| {
+        b.1.is_primary
+            .cmp(&a.1.is_primary)
+            .then_with(|| {
+                a.1.bounds
+                    .x
+                    .partial_cmp(&b.1.bounds.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                a.1.bounds
+                    .y
+                    .partial_cmp(&b.1.bounds.y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    for (idx, (_, d)) in ctx.items.iter_mut().enumerate() {
+        d.index = idx + 1;
+        d.id = format!("display-{}", idx + 1);
+    }
+    ctx.items
+}
+
+pub fn list_displays() -> Result<DisplayLayout, DesktopError> {
+    let raw = enum_displays_raw();
+    let displays: Vec<DisplayInfo> = raw.into_iter().map(|(_, d)| d).collect();
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } as f64;
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } as f64;
+    let virtual_bounds = if vw > 0.0 && vh > 0.0 {
+        Rect {
+            x: vx,
+            y: vy,
+            width: vw,
+            height: vh,
+        }
+    } else if !displays.is_empty() {
+        let min_x = displays.iter().map(|d| d.bounds.x).fold(f64::INFINITY, f64::min);
+        let min_y = displays.iter().map(|d| d.bounds.y).fold(f64::INFINITY, f64::min);
+        let max_x = displays
+            .iter()
+            .map(|d| d.bounds.x + d.bounds.width)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_y = displays
+            .iter()
+            .map(|d| d.bounds.y + d.bounds.height)
+            .fold(f64::NEG_INFINITY, f64::max);
+        Rect {
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).max(0.0),
+            height: (max_y - min_y).max(0.0),
+        }
+    } else {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }
+    };
+    Ok(DisplayLayout {
+        virtual_bounds,
+        displays,
+    })
+}
+
+fn enum_visible_windows() -> Vec<RawWindow> {
+    ensure_per_monitor_dpi_aware();
+    let displays = enum_displays_raw();
+    struct EnumCtx {
+        fg: HWND,
+        displays: Vec<(isize, DisplayInfo)>,
+        items: Vec<RawWindow>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        let class_name = get_class_name_str(hwnd);
+        let is_primary_taskbar = class_name == "Shell_TrayWnd";
+        let is_secondary_taskbar = class_name == "Shell_SecondaryTrayWnd";
+        let is_taskbar = is_primary_taskbar || is_secondary_taskbar;
+
+        let title = get_window_text_str(hwnd);
+        let Some(bounds) = get_hwnd_rect(hwnd) else {
+            return BOOL(1);
+        };
+        if !is_taskbar && !bounds.is_non_empty() {
+            return BOOL(1);
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let (exe_name, exe_stem) = get_process_exe_name(pid);
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        let is_minimized = IsIconic(hwnd).as_bool();
+        let is_maximized = IsZoomed(hwnd).as_bool();
+        let is_focused = hwnd == ctx.fg;
+
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let (display_id, mut scale_factor) = ctx
+            .displays
+            .iter()
+            .find(|(m, _)| *m == hmon.0 as isize)
+            .map(|(_, d)| (Some(d.id.clone()), Some(d.scale_factor)))
+            .unwrap_or((None, None));
+        let win_dpi = GetDpiForWindow(hwnd);
+        if win_dpi > 0 {
+            scale_factor = Some((win_dpi as f64) / 96.0);
+        }
+
+        ctx.items.push(RawWindow {
+            hwnd,
+            pid,
+            title,
+            class_name,
+            exe_name,
+            exe_stem,
+            bounds,
+            is_focused,
+            is_minimized,
+            is_maximized,
+            owner,
+            is_taskbar,
+            taskbar_label: None,
+            display_id,
+            scale_factor,
+        });
+        BOOL(1)
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    let mut ctx = EnumCtx {
+        fg,
+        displays,
+        items: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    }
+
+    // Label taskbars left-to-right ("Taskbar", "Taskbar 2", "Taskbar 3", ...).
+    let mut taskbar_indices: Vec<usize> = ctx
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.is_taskbar)
+        .map(|(i, _)| i)
+        .collect();
+    taskbar_indices.sort_by(|&a, &b| {
+        let wa = &ctx.items[a];
+        let wb = &ctx.items[b];
+        let a_primary = wa.class_name == "Shell_TrayWnd";
+        let b_primary = wb.class_name == "Shell_TrayWnd";
+        b_primary
+            .cmp(&a_primary)
+            .then_with(|| wa.bounds.x.partial_cmp(&wb.bounds.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    for (rank, idx) in taskbar_indices.into_iter().enumerate() {
+        ctx.items[idx].taskbar_label = Some(if rank == 0 {
+            "Taskbar".to_string()
+        } else {
+            format!("Taskbar {}", rank + 1)
+        });
+    }
+
+    ctx.items
+}
+
+fn is_process_elevated(pid: Option<u32>) -> bool {
+    let proc_handle = match pid {
+        Some(p) => {
+            let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p) })
+            else {
+                return false;
+            };
+            Some(h)
+        }
+        None => None,
+    };
+    let target = proc_handle.unwrap_or_else(|| unsafe { GetCurrentProcess() });
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    let ok = unsafe { OpenProcessToken(target, TOKEN_QUERY, &mut token) }.is_ok();
+    let mut elevated = false;
+    if ok {
+        let mut info = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut info as *mut TOKEN_ELEVATION).cast::<c_void>()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        }
+        .is_ok()
+        {
+            elevated = info.TokenIsElevated != 0;
+        }
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(token);
+        }
+    }
+    if let Some(h) = proc_handle {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+    }
+    elevated
+}
+
+fn assert_input_allowed_for_pid(pid: u32) -> Result<(), DesktopError> {
+    if is_process_elevated(Some(pid)) && !is_process_elevated(None) {
+        return Err(DesktopError::perm_denied(format!(
+            "Target process (PID {pid}) is running elevated (Administrator) while Waystone is not elevated; Windows UIPI blocks input."
+        )));
+    }
+    Ok(())
+}
+
+fn assert_window_responds(hwnd: HWND, label: &str) -> Result<(), DesktopError> {
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return Err(DesktopError::app_unresponsive(format!(
+            "Window `{label}` is not responding"
+        )));
+    }
+    Ok(())
+}
+
+fn match_app_tier(w: &RawWindow, query: &str) -> Option<u8> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(ref tb) = w.taskbar_label {
+        if tb.eq_ignore_ascii_case(q) {
+            return Some(4);
+        }
+    }
+    if let Ok(pid) = q.parse::<u32>() {
+        if w.pid == pid {
+            return Some(4);
+        }
+    }
+    let ql = q.to_ascii_lowercase();
+    if w.exe_stem.to_ascii_lowercase() == ql || w.exe_name.to_ascii_lowercase() == ql {
+        return Some(3);
+    }
+    if w.title.eq_ignore_ascii_case(q) {
+        return Some(2);
+    }
+    if w.exe_stem.to_ascii_lowercase().contains(&ql) {
+        return Some(1);
+    }
+    if w.title.to_ascii_lowercase().contains(&ql) {
+        return Some(0);
+    }
+    None
+}
+
+fn rank_matched_window(w: &RawWindow, tier: u8) -> (u8, u8, u8, u8, i64) {
+    let fg = u8::from(w.is_focused);
+    let top = u8::from(w.owner.0.is_null() && !w.is_minimized);
+    let titled = u8::from(!w.title.trim().is_empty());
+    let area = (w.bounds.width.max(0.0) * w.bounds.height.max(0.0)) as i64;
+    (tier, fg, top, titled, area)
+}
+
+fn resolve_target_window(query: &str, window_id: Option<i64>) -> Result<RawWindow, DesktopError> {
+    let all = enum_visible_windows();
+    let matching: Vec<(u8, RawWindow)> = all
+        .into_iter()
+        .filter_map(|w| match_app_tier(&w, query).map(|tier| (tier, w)))
+        .collect();
+    if matching.is_empty() {
+        return Err(DesktopError::app_not_found(format!(
+            "No running visible window matched `{query}`. Call `list_apps` to see running desktop apps."
+        )));
+    }
+
+    if let Some(wid) = window_id {
+        if let Some((_, found)) = matching
+            .into_iter()
+            .find(|(_, w)| hwnd_to_i64(w.hwnd) == wid)
+        {
+            return Ok(found);
+        }
+        return Err(DesktopError::stale(format!(
+            "Window ID {wid} is no longer open or does not belong to `{query}`"
+        )));
+    }
+
+    // Prefer higher match tier (PID/Taskbar > exact exe > exact title > exe substr > title substr),
+    // then focused window, non-owned non-minimized top-level, non-empty title, and largest area.
+    let (_, best) = matching
+        .into_iter()
+        .max_by(|(ta, a), (tb, b)| rank_matched_window(a, *ta).cmp(&rank_matched_window(b, *tb)))
+        .unwrap();
+    Ok(best)
+}
+
+fn is_normal_app_window(w: &RawWindow) -> bool {
+    if w.is_taskbar || w.class_name == "WorkerW" {
+        return false;
+    }
+    if w.title.trim().is_empty() && w.owner.0.is_null() && !w.is_focused {
+        return false;
+    }
+    if w.title.trim().is_empty() && w.bounds.width <= 32.0 && w.bounds.height <= 32.0 {
+        return false;
+    }
+    true
+}
+
+pub fn list_apps() -> Result<Vec<AppInfo>, DesktopError> {
+    let windows = enum_visible_windows();
+    let mut by_key: BTreeMap<String, AppInfo> = BTreeMap::new();
+
+    for w in windows {
+        if w.is_taskbar {
+            let name = w.taskbar_label.clone().unwrap_or_else(|| "Taskbar".into());
+            by_key.insert(
+                format!("taskbar:{name}"),
+                AppInfo {
+                    name,
+                    pid: w.pid,
+                    executable: w.exe_name,
+                    window_count: 1,
+                    is_foreground: w.is_focused,
+                    is_taskbar: true,
+                    bounds: Some(w.bounds),
+                },
+            );
+            continue;
+        }
+        if !is_normal_app_window(&w) {
+            continue;
+        }
+        let name = if !w.exe_stem.is_empty() {
+            w.exe_stem.clone()
+        } else if !w.title.is_empty() {
+            w.title.clone()
+        } else {
+            format!("PID {}", w.pid)
+        };
+        let key = format!("{}:{}", name.to_ascii_lowercase(), w.pid);
+        let entry = by_key.entry(key).or_insert_with(|| AppInfo {
+            name,
+            pid: w.pid,
+            executable: w.exe_name.clone(),
+            window_count: 0,
+            is_foreground: false,
+            is_taskbar: false,
+            bounds: Some(w.bounds),
+        });
+        entry.window_count += 1;
+        if w.is_focused {
+            entry.is_foreground = true;
+        }
+    }
+
+    let mut apps: Vec<AppInfo> = by_key.into_values().collect();
+    apps.sort_by(|a, b| {
+        b.is_foreground
+            .cmp(&a.is_foreground)
+            .then_with(|| a.is_taskbar.cmp(&b.is_taskbar))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    Ok(apps)
+}
+
+fn resolve_display_id<'a>(displays: &'a [DisplayInfo], query: &str) -> Option<&'a str> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if q.eq_ignore_ascii_case("primary") {
+        return displays
+            .iter()
+            .find(|d| d.is_primary)
+            .map(|d| d.id.as_str());
+    }
+    displays
+        .iter()
+        .find(|d| {
+            d.id.eq_ignore_ascii_case(q)
+                || d.index.to_string() == q
+                || d.name.eq_ignore_ascii_case(q)
+        })
+        .map(|d| d.id.as_str())
+}
+
+fn filter_list_windows(
+    all: Vec<RawWindow>,
+    app: &str,
+    display: Option<&str>,
+    displays: &[DisplayInfo],
+) -> Vec<WindowInfo> {
+    let mut matched: Vec<(u8, RawWindow)> = all
+        .into_iter()
+        .filter_map(|w| match_app_tier(&w, app).map(|tier| (tier, w)))
+        .collect();
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let max_tier = matched.iter().map(|(t, _)| *t).max().unwrap_or(0);
+    if max_tier >= 1 {
+        let top_pids: Vec<u32> = matched
+            .iter()
+            .filter(|(t, _)| *t == max_tier)
+            .map(|(_, w)| w.pid)
+            .collect();
+        matched.retain(|(_, w)| top_pids.contains(&w.pid));
+    }
+    let is_taskbar_query = matched.iter().any(|(_, w)| {
+        w.taskbar_label
+            .as_ref()
+            .is_some_and(|tb| tb.eq_ignore_ascii_case(app.trim()))
+    });
+    if !is_taskbar_query {
+        matched.retain(|(_, w)| is_normal_app_window(w));
+    } else {
+        matched.retain(|(_, w)| w.is_taskbar);
+    }
+    if let Some(d_raw) = display.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(target_did) = resolve_display_id(displays, d_raw) else {
+            return Vec::new();
+        };
+        matched.retain(|(_, w)| w.display_id.as_deref() == Some(target_did));
+    }
+    matched.sort_by_key(|(ta, a)| std::cmp::Reverse(rank_matched_window(a, *ta)));
+    matched
+        .into_iter()
+        .map(|(_, w)| WindowInfo {
+            window_id: hwnd_to_i64(w.hwnd),
+            pid: w.pid,
+            title: if w.is_taskbar {
+                w.taskbar_label.unwrap_or_else(|| "Taskbar".into())
+            } else {
+                w.title
+            },
+            class_name: w.class_name,
+            bounds: w.bounds,
+            is_focused: w.is_focused,
+            is_minimized: w.is_minimized,
+            is_maximized: w.is_maximized,
+            is_popup: !w.owner.0.is_null(),
+            display_id: w.display_id,
+            scale_factor: w.scale_factor,
+        })
+        .collect()
+}
+
+pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>, DesktopError> {
+    let all = enum_visible_windows();
+    let displays: Vec<DisplayInfo> = enum_displays_raw().into_iter().map(|(_, d)| d).collect();
+    let list = filter_list_windows(all, app, display, &displays);
+    if list.is_empty() {
+        return Err(DesktopError::app_not_found(format!(
+            "No visible windows found for `{app}`"
+        )));
+    }
+    Ok(list)
+}
+
+fn control_type_name(id: i32) -> &'static str {
+    match id {
+        50000 => "Button",
+        50001 => "Calendar",
+        50002 => "CheckBox",
+        50003 => "ComboBox",
+        50004 => "Edit",
+        50005 => "Hyperlink",
+        50006 => "Image",
+        50007 => "ListItem",
+        50008 => "List",
+        50009 => "Menu",
+        50010 => "MenuBar",
+        50011 => "MenuItem",
+        50012 => "ProgressBar",
+        50013 => "RadioButton",
+        50014 => "ScrollBar",
+        50015 => "Slider",
+        50016 => "Spinner",
+        50017 => "StatusBar",
+        50018 => "Tab",
+        50019 => "TabItem",
+        50020 => "Text",
+        50021 => "ToolBar",
+        50022 => "ToolTip",
+        50023 => "Tree",
+        50024 => "TreeItem",
+        50025 => "Custom",
+        50026 => "Group",
+        50027 => "Thumb",
+        50028 => "DataGrid",
+        50029 => "DataItem",
+        50030 => "Document",
+        50031 => "SplitButton",
+        50032 => "Window",
+        50033 => "Pane",
+        50034 => "Header",
+        50035 => "HeaderItem",
+        50036 => "Table",
+        50037 => "TitleBar",
+        50038 => "Separator",
+        50039 => "SemanticZoom",
+        50040 => "AppBar",
+        _ => "Unknown",
+    }
+}
+
+fn create_uia_and_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest), DesktopError> {
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(|e| {
+            DesktopError::state_unavailable(format!("CoCreateInstance(CUIAutomation) failed: {e}"))
+        })?;
+    let req = unsafe { uia.CreateCacheRequest() }.map_err(|e| {
+        DesktopError::state_unavailable(format!("CreateCacheRequest failed: {e}"))
+    })?;
+    unsafe {
+        let _ = req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0));
+        for prop in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_NativeWindowHandlePropertyId,
+            UIA_RuntimeIdPropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
+            UIA_IsScrollPatternAvailablePropertyId,
+            UIA_IsRangeValuePatternAvailablePropertyId,
+        ] {
+            let _ = req.AddProperty(prop);
+        }
+    }
+    Ok((uia, req))
+}
+
+fn variant_bool(v: &VARIANT) -> bool {
+    bool::try_from(v).unwrap_or(false)
+}
+
+fn read_cached_rect(el: &IUIAutomationElement) -> Option<Rect> {
+    let r = unsafe { el.CachedBoundingRectangle() }.ok()?;
+    let w = (r.right - r.left) as f64;
+    let h = (r.bottom - r.top) as f64;
+    if w > 0.0 && h > 0.0 {
+        Some(Rect {
+            x: r.left as f64,
+            y: r.top as f64,
+            width: w,
+            height: h,
+        })
+    } else {
+        None
+    }
+}
+
+fn read_cached_runtime_id(el: &IUIAutomationElement) -> Vec<i32> {
+    let Ok(var) = (unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) }) else {
+        return Vec::new();
+    };
+    // SAFETY: Read VT_I4 | VT_ARRAY SafeArray if present.
+    unsafe {
+        let raw = var.as_raw();
+        let vt = raw.Anonymous.Anonymous.vt;
+        if (vt & 0x2000) == 0 {
+            return Vec::new();
+        }
+        let psa = raw.Anonymous.Anonymous.Anonymous.parray;
+        if psa.is_null() {
+            return Vec::new();
+        }
+        let psa_com = psa.cast::<windows::Win32::System::Com::SAFEARRAY>();
+        let Ok(lbound) = windows::Win32::System::Ole::SafeArrayGetLBound(psa_com, 1) else {
+            return Vec::new();
+        };
+        let Ok(ubound) = windows::Win32::System::Ole::SafeArrayGetUBound(psa_com, 1) else {
+            return Vec::new();
+        };
+        if ubound < lbound {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity((ubound - lbound + 1) as usize);
+        for i in lbound..=ubound {
+            let mut val = 0i32;
+            if windows::Win32::System::Ole::SafeArrayGetElement(
+                psa_com,
+                &i,
+                (&mut val as *mut i32).cast::<c_void>(),
+            )
+            .is_ok()
+            {
+                out.push(val);
+            }
+        }
+        out
+    }
+}
+
+fn read_cached_actions(el: &IUIAutomationElement) -> Vec<String> {
+    let mut actions = Vec::new();
+    let checks = [
+        (UIA_IsInvokePatternAvailablePropertyId, "invoke"),
+        (UIA_IsTogglePatternAvailablePropertyId, "toggle"),
+        (UIA_IsSelectionItemPatternAvailablePropertyId, "select"),
+        (UIA_IsExpandCollapsePatternAvailablePropertyId, "expand_collapse"),
+        (UIA_IsValuePatternAvailablePropertyId, "set_value"),
+        (UIA_IsRangeValuePatternAvailablePropertyId, "range_value"),
+        (UIA_IsScrollPatternAvailablePropertyId, "scroll"),
+    ];
+    for (prop, label) in checks {
+        if let Ok(v) = unsafe { el.GetCachedPropertyValue(prop) } {
+            if variant_bool(&v) {
+                actions.push(label.to_string());
+            }
+        }
+    }
+    actions
+}
+
+fn read_cached_value(el: &IUIAutomationElement, is_password: bool, limit: TextLimit) -> Option<String> {
+    if is_password {
+        return Some("[REDACTED]".to_string());
+    }
+    let Ok(v) = (unsafe { el.GetCachedPropertyValue(UIA_ValueValuePropertyId) }) else {
+        return None;
+    };
+    let s = BSTR::try_from(&v).ok()?.to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(limit_text(&s, limit))
+    }
+}
+
+fn read_cached_toggle_state(
+    el: &IUIAutomationElement,
+    actions: &[String],
+    role: &str,
+) -> Option<String> {
+    if !actions.iter().any(|a| a == "toggle") && !matches!(role, "CheckBox" | "RadioButton") {
+        return None;
+    }
+    let Ok(v) = (unsafe { el.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId) }) else {
+        return None;
+    };
+    let state_num = i32::try_from(&v).ok()?;
+    match state_num {
+        0 => Some("unchecked".to_string()),
+        1 => Some("checked".to_string()),
+        2 => Some("indeterminate".to_string()),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_uia_tree(
+    el: &IUIAutomationElement,
+    req: &IUIAutomationCacheRequest,
+    window_hwnd: i64,
+    window_bounds: Rect,
+    depth: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    text_limit: TextLimit,
+    visited: &mut usize,
+    id_counts: &mut HashMap<String, usize>,
+    elements: &mut Vec<ElementRecord>,
+    lines: &mut Vec<String>,
+    truncated_by_nodes: &mut bool,
+    truncated_by_depth: &mut bool,
+) {
+    if depth > max_depth {
+        *truncated_by_depth = true;
+        return;
+    }
+    if elements.len() >= max_nodes || *visited >= MAX_UIA_RAW_NODES {
+        *truncated_by_nodes = true;
+        return;
+    }
+    *visited += 1;
+
+    let is_offscreen = unsafe { el.GetCachedPropertyValue(UIA_IsOffscreenPropertyId) }
+        .ok()
+        .map(|v| variant_bool(&v))
+        .unwrap_or(false);
+
+    let name_raw = unsafe { el.CachedName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let name = limit_text(&name_raw, text_limit);
+    let ctrl_id = unsafe { el.CachedControlType() }
+        .map(|c| c.0)
+        .unwrap_or(0);
+    let role = control_type_name(ctrl_id).to_string();
+    let automation_id = unsafe { el.CachedAutomationId() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let class_name = unsafe { el.CachedClassName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let is_enabled = unsafe { el.CachedIsEnabled() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let is_focused = unsafe { el.CachedHasKeyboardFocus() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let is_password = unsafe { el.CachedIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let native_hwnd = unsafe { el.CachedNativeWindowHandle() }
+        .map(|h| h.0 as isize as i64)
+        .unwrap_or(0);
+    let bounds = read_cached_rect(el);
+    let actions = read_cached_actions(el);
+    let value = read_cached_value(el, is_password, text_limit);
+    let toggle_state = read_cached_toggle_state(el, &actions, &role);
+    let runtime_id = read_cached_runtime_id(el);
+
+    let is_container_role = matches!(
+        role.as_str(),
+        "Window" | "Pane" | "Group" | "Custom" | "Document" | "List" | "Table" | "Tree" | "Tab" | "ScrollBar"
+    );
+    if is_offscreen && depth > 0 && !is_container_role {
+        return;
+    }
+
+    let prune = depth > 0
+        && (is_offscreen || is_prunable_wrapper(&role, &name, value.as_deref(), &actions, is_focused));
+
+    let child_depth = if prune {
+        depth
+    } else {
+        let index = elements.len() + 1;
+        let digest = name_digest(&name);
+        let base_key = format!("{role}\0{automation_id}\0{digest}");
+        let occ = {
+            let c = id_counts.entry(base_key).or_insert(0);
+            *c += 1;
+            *c
+        };
+        let element_id = compute_logical_element_id(&role, &automation_id, &digest, occ);
+        let rec = ElementRecord {
+            index,
+            element_id,
+            runtime_id,
+            automation_id,
+            name: name.clone(),
+            name_digest: digest,
+            role,
+            class_name,
+            value,
+            is_enabled,
+            is_focused,
+            is_password,
+            toggle_state,
+            native_hwnd,
+            window_hwnd,
+            bounds,
+            actions,
+        };
+        lines.push(format_element_line(depth, &rec, window_bounds));
+        elements.push(rec);
+        depth + 1
+    };
+
+    if let Ok(children) = unsafe { el.GetCachedChildren() } {
+        let count = unsafe { children.Length() }.unwrap_or(0);
+        if count > 0 && child_depth > max_depth {
+            *truncated_by_depth = true;
+            return;
+        }
+        for i in 0..count {
+            if elements.len() >= max_nodes || *visited >= MAX_UIA_RAW_NODES {
+                *truncated_by_nodes = true;
+                break;
+            }
+            if let Ok(child) = unsafe { children.GetElement(i) } {
+                if let Ok(cached_child) = unsafe { child.BuildUpdatedCache(req) } {
+                    walk_uia_tree(
+                        &cached_child,
+                        req,
+                        window_hwnd,
+                        window_bounds,
+                        child_depth,
+                        max_depth,
+                        max_nodes,
+                        text_limit,
+                        visited,
+                        id_counts,
+                        elements,
+                        lines,
+                        truncated_by_nodes,
+                        truncated_by_depth,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn read_focus_and_selection(
+    uia: &IUIAutomation,
+    target_pid: u32,
+    limit: TextLimit,
+) -> (Option<String>, Option<String>) {
+    let Ok(focused) = (unsafe { uia.GetFocusedElement() }) else {
+        return (None, None);
+    };
+    let f_pid = unsafe { focused.CurrentProcessId() }.unwrap_or(0) as u32;
+    if f_pid != target_pid {
+        return (None, None);
+    }
+    let is_pw = unsafe { focused.CurrentIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let ctrl = unsafe { focused.CurrentControlType() }
+        .map(|c| control_type_name(c.0))
+        .unwrap_or("Control");
+    let fname = unsafe { focused.CurrentName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let focus_str = if fname.is_empty() {
+        Some(ctrl.to_string())
+    } else {
+        Some(format!("{ctrl} \"{}\"", limit_text(&fname, limit)))
+    };
+
+    let selected = if is_pw {
+        None
+    } else if let Ok(tp) = unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+        if let Ok(ranges) = unsafe { tp.GetSelection() } {
+            let count = unsafe { ranges.Length() }.unwrap_or(0);
+            if count > 0 {
+                if let Ok(r0) = unsafe { ranges.GetElement(0) } {
+                    unsafe { r0.GetText(512) }
+                        .ok()
+                        .map(|b| limit_text(&b.to_string(), limit))
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (focus_str, selected)
+}
+
+fn create_top_down_dib(
+    mem_dc: HDC,
+    w: u32,
+    h: u32,
+) -> Result<(windows::Win32::Graphics::Gdi::HBITMAP, *mut c_void), String> {
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w as i32;
+    bmi.bmiHeader.biHeight = -(h as i32); // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let hbmp = unsafe {
+        CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        )
+    }
+    .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
+    if bits_ptr.is_null() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+        return Err("CreateDIBSection returned null pixel pointer".to_string());
+    }
+    Ok((hbmp, bits_ptr))
+}
+
+fn capture_window_image(
+    hwnd: HWND,
+    bounds: Rect,
+    max_edge: u32,
+    format: ImageFormat,
+    max_bytes: usize,
+    region: Option<Rect>,
+) -> Result<(String, ImageMeta), String> {
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+    if screen_dc.0.is_invalid() {
+        return Err("GetDC(NULL) failed".to_string());
+    }
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+    if mem_dc.0.is_invalid() {
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+
+    // First try full-window PrintWindow so maximized/negative-coord/partially off-screen
+    // multi-monitor windows retain exact 1:1 window-local origin & dimensions.
+    let full_w = (bounds.width.round() as i32).clamp(1, 8192) as u32;
+    let full_h = (bounds.height.round() as i32).clamp(1, 8192) as u32;
+    if full_w >= 24 && full_h >= 24 {
+        let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, full_w, full_h)?;
+        let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+        let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+        let mut pw_ok = unsafe {
+            PrintWindow(hwnd, mem_dc.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+        };
+        let byte_len = (full_w as usize) * (full_h as usize) * 4;
+        if pw_ok {
+            let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+            if slice.iter().all(|&b| b == 0) {
+                pw_ok = false;
+            }
+        }
+        if pw_ok {
+            let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
+            unsafe { SelectObject(mem_dc.0, old_obj) };
+            return capture_to_encoded_image(
+                bgra,
+                full_w,
+                full_h,
+                max_edge,
+                format,
+                max_bytes,
+                region,
+            )
+            .map_err(|e| e.to_string());
+        }
+        unsafe { SelectObject(mem_dc.0, old_obj) };
+    }
+
+    // Fallback: BitBlt against the virtual desktop intersection and preserve any clip offset.
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+
+    let left = (bounds.x.round() as i32).max(vx);
+    let top = (bounds.y.round() as i32).max(vy);
+    let right = ((bounds.x + bounds.width).round() as i32).min(vx + vw);
+    let bottom = ((bounds.y + bounds.height).round() as i32).min(vy + vh);
+    let w = (right - left).max(0) as u32;
+    let h = (bottom - top).max(0) as u32;
+    if w < 24 || h < 24 {
+        return Err(format!("Window bounds are off-screen or too small ({w}x{h})"));
+    }
+
+    let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, w, h)?;
+    let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let blt_ok = unsafe {
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            screen_dc.0,
+            left,
+            top,
+            SRCCOPY,
+        )
+    };
+    if blt_ok.is_err() {
+        unsafe { SelectObject(mem_dc.0, old_obj) };
+        return Err("PrintWindow and BitBlt both failed".to_string());
+    }
+    let byte_len = (w as usize) * (h as usize) * 4;
+    let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
+    unsafe { SelectObject(mem_dc.0, old_obj) };
+
+    let cap_off_x = (left as f64) - bounds.x;
+    let cap_off_y = (top as f64) - bounds.y;
+    let adj_region = region.map(|r| Rect {
+        x: r.x - cap_off_x,
+        y: r.y - cap_off_y,
+        width: r.width,
+        height: r.height,
+    });
+    let (b64, mut meta) =
+        capture_to_encoded_image(bgra, w, h, max_edge, format, max_bytes, adj_region)
+            .map_err(|e| e.to_string())?;
+    meta.offset_x += cap_off_x;
+    meta.offset_y += cap_off_y;
+    Ok((b64, meta))
+}
+
+fn is_chromium_window(exe_stem: &str, class_name: &str) -> bool {
+    if class_name.eq_ignore_ascii_case("Chrome_WidgetWin_1") {
+        return true;
+    }
+    matches!(
+        exe_stem.to_ascii_lowercase().as_str(),
+        "chrome" | "msedge" | "brave" | "chromium" | "vivaldi" | "opera" | "arc"
+    )
+}
+
+fn warm_chromium_accessibility(hwnd: HWND) {
+    const WM_GETOBJECT_MSG: u32 = 0x003D;
+    const OBJID_CLIENT_ID: isize = -4;
+    let mut res = 0usize;
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            WM_GETOBJECT_MSG,
+            WPARAM(0),
+            LPARAM(OBJID_CLIENT_ID),
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&mut res),
+        );
+    }
+}
+
+pub fn get_app_state(
+    params: &GetStateParams,
+    session: &SessionStore,
+) -> Result<AppSnapshot, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+    let mut win = resolve_target_window(&params.app, params.window_id)?;
+    assert_window_responds(win.hwnd, &params.app)?;
+
+    let wid = hwnd_to_i64(win.hwnd);
+    let mut elements = Vec::new();
+    let mut lines = Vec::new();
+    let mut focused_summary = None;
+    let mut selected_text = None;
+    let mut note_parts: Vec<String> = Vec::new();
+    let mut visited = 0usize;
+    let mut truncated_by_nodes = false;
+    let mut truncated_by_depth = false;
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+
+    if params.include_ax {
+        let (uia, req) = create_uia_and_cache()?;
+        let root = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) }.map_err(|e| {
+            DesktopError::state_unavailable(format!("ElementFromHandleBuildCache failed: {e}"))
+        })?;
+        walk_uia_tree(
+            &root,
+            &req,
+            wid,
+            win.bounds,
+            0,
+            params.max_tree_depth,
+            params.max_tree_nodes,
+            params.text_limit,
+            &mut visited,
+            &mut id_counts,
+            &mut elements,
+            &mut lines,
+            &mut truncated_by_nodes,
+            &mut truncated_by_depth,
+        );
+
+        // Cold Chromium windows without `--force-renderer-accessibility` may expose only browser
+        // chrome on the first UIA walk until WM_GETOBJECT / renderer accessibility warms up.
+        if !truncated_by_nodes
+            && !truncated_by_depth
+            && is_chromium_window(&win.exe_stem, &win.class_name)
+            && !elements.iter().any(|e| e.role == "Document")
+        {
+            warm_chromium_accessibility(win.hwnd);
+            for delay_ms in [120u64, 180, 220, 280] {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if let Ok(retry_root) = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) } {
+                    elements.clear();
+                    lines.clear();
+                    id_counts.clear();
+                    visited = 0;
+                    truncated_by_nodes = false;
+                    truncated_by_depth = false;
+                    walk_uia_tree(
+                        &retry_root,
+                        &req,
+                        wid,
+                        win.bounds,
+                        0,
+                        params.max_tree_depth,
+                        params.max_tree_nodes,
+                        params.text_limit,
+                        &mut visited,
+                        &mut id_counts,
+                        &mut elements,
+                        &mut lines,
+                        &mut truncated_by_nodes,
+                        &mut truncated_by_depth,
+                    );
+                    if elements.iter().any(|e| e.role == "Document")
+                        || truncated_by_nodes
+                        || truncated_by_depth
+                    {
+                        break;
+                    }
+                }
+            }
+            if !truncated_by_nodes
+                && !truncated_by_depth
+                && !elements.iter().any(|e| e.role == "Document")
+            {
+                note_parts.push(
+                    "Warning: Chromium renderer accessibility tree was not ready (no Document node exposed); retry `get_app_state` or `wait_for_state` if page content is still loading."
+                        .into(),
+                );
+            }
+        }
+
+        // Also capture owned popup / menu windows for this process if open, deduplicating against
+        // elements already exposed in the main window tree (e.g., Chrome context menus).
+        let mut seen_rids: HashSet<Vec<i32>> = elements
+            .iter()
+            .filter(|e| !e.runtime_id.is_empty())
+            .map(|e| e.runtime_id.clone())
+            .collect();
+        let mut seen_sigs: HashSet<(String, String, i64, i64)> = elements
+            .iter()
+            .filter_map(|e| {
+                e.bounds.map(|b| {
+                    (
+                        e.role.clone(),
+                        e.name.clone(),
+                        b.x.round() as i64,
+                        b.y.round() as i64,
+                    )
+                })
+            })
+            .collect();
+
+        let popups: Vec<RawWindow> = enum_visible_windows()
+            .into_iter()
+            .filter(|p| {
+                p.hwnd != win.hwnd
+                    && p.pid == win.pid
+                    && (p.owner == win.hwnd || p.class_name == "#32768")
+            })
+            .collect();
+        for pop in popups {
+            if elements.len() >= params.max_tree_nodes {
+                truncated_by_nodes = true;
+                break;
+            }
+            if let Ok(pop_root) = unsafe { uia.ElementFromHandleBuildCache(pop.hwnd, &req) } {
+                let mut pvisited = 0usize;
+                let mut pop_elements = Vec::new();
+                let mut pop_lines = Vec::new();
+                let mut pop_id_counts: HashMap<String, usize> = HashMap::new();
+                let remaining = params.max_tree_nodes.saturating_sub(elements.len());
+                walk_uia_tree(
+                    &pop_root,
+                    &req,
+                    hwnd_to_i64(pop.hwnd),
+                    win.bounds,
+                    0,
+                    params.max_tree_depth,
+                    remaining,
+                    params.text_limit,
+                    &mut pvisited,
+                    &mut pop_id_counts,
+                    &mut pop_elements,
+                    &mut pop_lines,
+                    &mut truncated_by_nodes,
+                    &mut truncated_by_depth,
+                );
+                visited += pvisited;
+
+                let mut deduped = Vec::new();
+                for el in pop_elements {
+                    let rid_dup = !el.runtime_id.is_empty() && seen_rids.contains(&el.runtime_id);
+                    let sig = el.bounds.map(|b| {
+                        (
+                            el.role.clone(),
+                            el.name.clone(),
+                            b.x.round() as i64,
+                            b.y.round() as i64,
+                        )
+                    });
+                    let sig_dup = sig.as_ref().is_some_and(|s| seen_sigs.contains(s));
+                    if rid_dup || sig_dup {
+                        continue;
+                    }
+                    deduped.push((el, sig));
+                }
+
+                let has_meaningful = deduped.iter().any(|(e, _)| {
+                    !is_non_clickable_role(&e.role) || !e.name.is_empty() || !e.actions.is_empty()
+                });
+                if !has_meaningful {
+                    continue;
+                }
+
+                lines.push(format!(
+                    "\nPopup window [{}] \"{}\":",
+                    hwnd_to_i64(pop.hwnd),
+                    pop.title
+                ));
+                for (mut el, sig) in deduped {
+                    if elements.len() >= params.max_tree_nodes {
+                        truncated_by_nodes = true;
+                        break;
+                    }
+                    let new_idx = elements.len() + 1;
+                    let base_key = format!("{}\0{}\0{}", el.role, el.automation_id, el.name_digest);
+                    let occ = {
+                        let c = id_counts.entry(base_key).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    el.index = new_idx;
+                    el.element_id = compute_logical_element_id(
+                        &el.role,
+                        &el.automation_id,
+                        &el.name_digest,
+                        occ,
+                    );
+                    if !el.runtime_id.is_empty() {
+                        seen_rids.insert(el.runtime_id.clone());
+                    }
+                    if let Some(s) = sig {
+                        seen_sigs.insert(s);
+                    }
+                    lines.push(format_element_line(1, &el, win.bounds));
+                    elements.push(el);
+                }
+            }
+        }
+
+        let (f, s) = read_focus_and_selection(&uia, win.pid, params.text_limit);
+        focused_summary = f;
+        selected_text = s;
+    } else {
+        note_parts.push("AX skipped (include_ax=false).".into());
+    }
+
+    // Re-read the live Win32 window title so post-action snapshots reflect rapid title updates.
+    let mut fresh_title = get_window_text_str(win.hwnd);
+    if is_chromium_window(&win.exe_stem, &win.class_name) {
+        if let Some(doc_name) = elements
+            .iter()
+            .find(|e| e.role == "Document" && !e.name.trim().is_empty())
+            .map(|e| e.name.trim().to_string())
+        {
+            for _ in 0..5 {
+                if fresh_title.contains(&doc_name) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                let updated = get_window_text_str(win.hwnd);
+                if !updated.is_empty() {
+                    fresh_title = updated;
+                }
+            }
+        }
+    }
+    if !fresh_title.is_empty() {
+        win.title = fresh_title.clone();
+        if let Some(root_el) = elements.first_mut() {
+            if root_el.index == 1 && root_el.role == "Window" {
+                let limited = limit_text(&fresh_title, params.text_limit);
+                if root_el.name != limited {
+                    root_el.name = limited;
+                    root_el.name_digest = name_digest(&root_el.name);
+                    if !lines.is_empty() {
+                        lines[0] = format_element_line(0, root_el, win.bounds);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut image_meta = None;
+    let mut screenshot_base64 = None;
+    if params.include_screenshot {
+        if win.is_minimized {
+            note_parts.push("Window is minimized; screenshot skipped.".into());
+        } else {
+            match capture_window_image(
+                win.hwnd,
+                win.bounds,
+                params.max_image_edge,
+                params.image_format,
+                params.max_image_bytes,
+                params.region,
+            ) {
+                Ok((b64, meta)) => {
+                    screenshot_base64 = Some(b64);
+                    image_meta = Some(meta);
+                }
+                Err(msg) => {
+                    if params.region.is_some() {
+                        return Err(DesktopError::invalid_args(msg));
+                    }
+                    if !params.include_ax {
+                        return Err(DesktopError::state_unavailable(msg));
+                    }
+                    note_parts.push(format!("Screenshot unavailable: {msg}"));
+                }
+            }
+        }
+    }
+
+    let tree_text = lines.join("\n");
+    let tree_hash = hash_tree_text(&tree_text);
+    let app_display = if let Some(ref tb) = win.taskbar_label {
+        tb.clone()
+    } else if !win.exe_stem.is_empty() {
+        win.exe_stem.clone()
+    } else {
+        params.app.clone()
+    };
+
+    if params.include_ax {
+        session.put_ax_snapshot(CachedAppState {
+            app_key: SessionStore::normalize_key(&params.app),
+            app_name: app_display.clone(),
+            pid: win.pid,
+            window_id: wid,
+            window_bounds: win.bounds,
+            image_meta: image_meta.clone(),
+            elements: elements.clone(),
+            tree_hash,
+            ax_valid: true,
+            updated_at: Instant::now(),
+        });
+    } else if !session.update_screenshot_only(&params.app, wid, win.bounds, image_meta.clone()) {
+        session.put(CachedAppState {
+            app_key: SessionStore::normalize_key(&params.app),
+            app_name: app_display.clone(),
+            pid: win.pid,
+            window_id: wid,
+            window_bounds: win.bounds,
+            image_meta: image_meta.clone(),
+            elements: Vec::new(),
+            tree_hash: 0,
+            ax_valid: false,
+            updated_at: Instant::now(),
+        });
+    }
+
+    Ok(AppSnapshot {
+        app_name: app_display,
+        pid: win.pid,
+        window: WindowInfo {
+            window_id: wid,
+            pid: win.pid,
+            title: win.title,
+            class_name: win.class_name,
+            bounds: win.bounds,
+            is_focused: win.is_focused,
+            is_minimized: win.is_minimized,
+            is_maximized: win.is_maximized,
+            is_popup: !win.owner.0.is_null(),
+            display_id: win.display_id,
+            scale_factor: win.scale_factor,
+        },
+        focused_summary,
+        selected_text,
+        tree_text,
+        elements,
+        image_meta,
+        screenshot_base64,
+        ax_included: params.include_ax,
+        tree_hash,
+        truncated: truncated_by_nodes || truncated_by_depth,
+        truncated_by_nodes,
+        truncated_by_depth,
+        visited_nodes: visited,
+        note: if note_parts.is_empty() {
+            None
+        } else {
+            Some(note_parts.join(" "))
+        },
+        captured_at: Instant::now(),
+    })
+}
+
+pub fn query_elements(
+    params: &QueryParams,
+    session: &SessionStore,
+) -> Result<QueryResult, DesktopError> {
+    let _com = ComGuard::init()?;
+    let win = resolve_target_window(&params.app, params.window_id)?;
+    assert_window_responds(win.hwnd, &params.app)?;
+
+    let (uia, req) = create_uia_and_cache()?;
+    let root = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) }.map_err(|e| {
+        DesktopError::state_unavailable(format!("ElementFromHandleBuildCache failed: {e}"))
+    })?;
+
+    let mut all_elements = Vec::new();
+    let mut dummy_lines = Vec::new();
+    let mut visited = 0usize;
+    let mut walk_truncated_nodes = false;
+    let mut walk_truncated_depth = false;
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    walk_uia_tree(
+        &root,
+        &req,
+        hwnd_to_i64(win.hwnd),
+        win.bounds,
+        0,
+        64,
+        2500,
+        TextLimit::Default500,
+        &mut visited,
+        &mut id_counts,
+        &mut all_elements,
+        &mut dummy_lines,
+        &mut walk_truncated_nodes,
+        &mut walk_truncated_depth,
+    );
+
+    if !walk_truncated_nodes
+        && !walk_truncated_depth
+        && is_chromium_window(&win.exe_stem, &win.class_name)
+        && !all_elements.iter().any(|e| e.role == "Document")
+    {
+        warm_chromium_accessibility(win.hwnd);
+        for delay_ms in [120u64, 180, 250] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if let Ok(retry_root) = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) } {
+                all_elements.clear();
+                dummy_lines.clear();
+                id_counts.clear();
+                visited = 0;
+                walk_truncated_nodes = false;
+                walk_truncated_depth = false;
+                walk_uia_tree(
+                    &retry_root,
+                    &req,
+                    hwnd_to_i64(win.hwnd),
+                    win.bounds,
+                    0,
+                    64,
+                    2500,
+                    TextLimit::Default500,
+                    &mut visited,
+                    &mut id_counts,
+                    &mut all_elements,
+                    &mut dummy_lines,
+                    &mut walk_truncated_nodes,
+                    &mut walk_truncated_depth,
+                );
+                if all_elements.iter().any(|e| e.role == "Document")
+                    || walk_truncated_nodes
+                    || walk_truncated_depth
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    let text_q = params.text.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let role_q = params.role.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let auto_q = params
+        .automation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for rec in &all_elements {
+        if let Some(rq) = role_q {
+            if !rec.role.eq_ignore_ascii_case(rq) {
+                continue;
+            }
+        }
+        if let Some(aq) = auto_q {
+            if !rec.automation_id.eq_ignore_ascii_case(aq) {
+                continue;
+            }
+        }
+        if let Some(tq) = text_q {
+            let hit = if params.exact {
+                rec.name == tq || rec.value.as_deref() == Some(tq)
+            } else {
+                let tql = tq.to_ascii_lowercase();
+                rec.name.to_ascii_lowercase().contains(&tql)
+                    || rec
+                        .value
+                        .as_deref()
+                        .map(|v| v.to_ascii_lowercase().contains(&tql))
+                        .unwrap_or(false)
+            };
+            if !hit {
+                continue;
+            }
+        }
+        if matches.len() >= params.limit {
+            truncated = true;
+            break;
+        }
+        // Preserve original full-tree element `index` so `query_elements` and `get_app_state` share one index namespace.
+        matches.push(rec.clone());
+    }
+
+    let app_display = if !win.exe_stem.is_empty() {
+        win.exe_stem.clone()
+    } else {
+        params.app.clone()
+    };
+
+    session.put_ax_snapshot(CachedAppState {
+        app_key: SessionStore::normalize_key(&params.app),
+        app_name: app_display.clone(),
+        pid: win.pid,
+        window_id: hwnd_to_i64(win.hwnd),
+        window_bounds: win.bounds,
+        image_meta: None,
+        elements: all_elements,
+        tree_hash: 0,
+        ax_valid: true,
+        updated_at: Instant::now(),
+    });
+
+    Ok(QueryResult {
+        app_name: app_display,
+        pid: win.pid,
+        window_id: hwnd_to_i64(win.hwnd),
+        window_bounds: win.bounds,
+        matches,
+        visited_nodes: visited,
+        truncated,
+    })
+}
+
+fn find_live_element(
+    uia: &IUIAutomation,
+    req: &IUIAutomationCacheRequest,
+    record: &ElementRecord,
+) -> Result<IUIAutomationElement, DesktopError> {
+    let hwnd = i64_to_hwnd(record.window_hwnd);
+    if !unsafe { IsWindow(hwnd) }.as_bool() {
+        return Err(DesktopError::stale(
+            "Observed window is no longer open; call `get_app_state` again.",
+        ));
+    }
+    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, req) }.map_err(|_| {
+        DesktopError::stale("Could not re-acquire observed window; call `get_app_state` again.")
+    })?;
+
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    let mut best_fallback: Option<IUIAutomationElement> = None;
+    let mut unnamed_fallback: Option<IUIAutomationElement> = None;
+    let mut unnamed_seen = 0usize;
+    let wants_unnamed = record.automation_id.is_empty() && record.name_digest.is_empty();
+    let target_unnamed_occ = record
+        .element_id
+        .rsplit_once('#')
+        .and_then(|(_, n)| n.parse::<usize>().ok())
+        .unwrap_or(1);
+
+    while let Some(el) = stack.pop() {
+        if visited >= MAX_UIA_RAW_NODES {
+            break;
+        }
+        visited += 1;
+
+        let rid = read_cached_runtime_id(&el);
+        if !record.runtime_id.is_empty() && rid == record.runtime_id {
+            return Ok(el);
+        }
+
+        let ctrl = unsafe { el.CachedControlType() }
+            .map(|c| control_type_name(c.0))
+            .unwrap_or("");
+        let aid = unsafe { el.CachedAutomationId() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let name = unsafe { el.CachedName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+
+        if best_fallback.is_none() {
+            let role_ok = ctrl == record.role;
+            let aid_ok = !record.automation_id.is_empty() && aid == record.automation_id;
+            let name_ok = !record.name_digest.is_empty() && name_digest(&name) == record.name_digest;
+            if role_ok && (aid_ok || name_ok) {
+                best_fallback = Some(el.clone());
+            } else if wants_unnamed && role_ok && aid.is_empty() && name.is_empty() {
+                unnamed_seen += 1;
+                if unnamed_seen == target_unnamed_occ {
+                    unnamed_fallback = Some(el.clone());
+                }
+            }
+        }
+
+        if let Ok(children) = unsafe { el.GetCachedChildren() } {
+            let count = unsafe { children.Length() }.unwrap_or(0);
+            for i in (0..count).rev() {
+                if let Ok(c) = unsafe { children.GetElement(i) } {
+                    if let Ok(cc) = unsafe { c.BuildUpdatedCache(req) } {
+                        stack.push(cc);
+                    }
+                }
+            }
+        }
+    }
+
+    best_fallback.or(unnamed_fallback).ok_or_else(|| {
+        DesktopError::stale(format!(
+            "Element [{}] ({} \"{}\") is no longer present; call `get_app_state` again.",
+            record.index, record.role, record.name
+        ))
+    })
+}
+
+fn capture_live_tree_hash(hwnd: HWND, bounds: Rect) -> Option<u64> {
+    let (uia, req) = create_uia_and_cache().ok()?;
+    let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, &req) }.ok()?;
+    let mut elements = Vec::new();
+    let mut lines = Vec::new();
+    let mut visited = 0usize;
+    let mut id_counts = HashMap::new();
+    let mut tn = false;
+    let mut td = false;
+    walk_uia_tree(
+        &root,
+        &req,
+        hwnd_to_i64(hwnd),
+        bounds,
+        0,
+        64,
+        1200,
+        TextLimit::Default500,
+        &mut visited,
+        &mut id_counts,
+        &mut elements,
+        &mut lines,
+        &mut tn,
+        &mut td,
+    );
+    Some(hash_tree_text(&lines.join("\n")))
+}
+
+fn lookup_cached_element(
+    cached: &CachedAppState,
+    app: &str,
+    element_index: Option<usize>,
+    element_id: Option<&str>,
+) -> Result<ElementRecord, DesktopError> {
+    if !cached.ax_valid {
+        return Err(DesktopError::stale(format!(
+            "Element handles for `{app}` were invalidated; call `get_app_state` with include_ax=true."
+        )));
+    }
+    let rec = if let Some(eid) = element_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = cached.elements.iter().find(|e| e.element_id == eid).cloned() {
+            found
+        } else if let Some(idx) = element_index.filter(|&i| i >= 1) {
+            let max_idx = cached.elements.iter().map(|e| e.index).max().unwrap_or(0);
+            if max_idx > 0 && idx > max_idx {
+                return Err(DesktopError::invalid_index(format!(
+                    "Element index {idx} is out of range (valid: 1..={max_idx}) for `{app}`; call `get_app_state` with include_ax=true."
+                )));
+            }
+            cached
+                .elements
+                .iter()
+                .find(|e| e.index == idx)
+                .cloned()
+                .ok_or_else(|| {
+                    DesktopError::stale(format!(
+                        "Element index {idx} not found in latest observation for `{app}`; call `get_app_state` with include_ax=true."
+                    ))
+                })?
+        } else {
+            return Err(DesktopError::stale(format!(
+                "Element id `{eid}` not found in latest observation for `{app}`; call `get_app_state` with include_ax=true or `query_elements`."
+            )));
+        }
+    } else if let Some(idx) = element_index {
+        let max_idx = cached.elements.iter().map(|e| e.index).max().unwrap_or(0);
+        if idx == 0 || (max_idx > 0 && idx > max_idx) {
+            return Err(DesktopError::invalid_index(format!(
+                "Element index {idx} is out of range (valid: 1..={max_idx}) for `{app}`; call `get_app_state` with include_ax=true."
+            )));
+        }
+        cached
+            .elements
+            .iter()
+            .find(|e| e.index == idx)
+            .cloned()
+            .ok_or_else(|| {
+                DesktopError::stale(format!(
+                    "Element index {idx} not found in latest observation for `{app}`; call `get_app_state` with include_ax=true."
+                ))
+            })?
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide either `element_id` or `element_index`",
+        ));
+    };
+    if !rec.is_enabled {
+        return Err(DesktopError::disabled(format!(
+            "Element [{}] ({}) is disabled",
+            rec.index, rec.role
+        )));
+    }
+    Ok(rec)
+}
+
+fn require_cached_element(
+    session: &SessionStore,
+    app: &str,
+    window_id: Option<i64>,
+    element_index: Option<usize>,
+    element_id: Option<&str>,
+) -> Result<(CachedAppState, ElementRecord), DesktopError> {
+    let win = resolve_target_window(app, window_id)?;
+    let wid = hwnd_to_i64(win.hwnd);
+    let cached = session.get_by_window_id(wid).ok_or_else(|| {
+        DesktopError::observation_expired(format!(
+            "No active observation for `{app}` window [{wid}] (observations expire after 10 minutes); call `get_app_state` with include_ax=true or `query_elements` first."
+        ))
+    })?;
+    let rec = lookup_cached_element(&cached, app, element_index, element_id)?;
+    Ok((cached, rec))
+}
+
+fn is_pid_or_hwnd_foreground(hwnd: HWND, pid: u32) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    if fg == hwnd {
+        return true;
+    }
+    if pid != 0 {
+        let mut fg_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+        return fg_pid == pid;
+    }
+    false
+}
+
+fn activate_window(hwnd: HWND) -> Result<bool, DesktopError> {
+    if !unsafe { IsWindow(hwnd) }.as_bool() {
+        return Err(DesktopError::stale("Target window no longer exists."));
+    }
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    let mut target_pid = 0u32;
+    let target_tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut target_pid)) };
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_tid = if !fg.0.is_null() {
+        unsafe { GetWindowThreadProcessId(fg, None) }
+    } else {
+        0
+    };
+    let cur_tid = unsafe { GetCurrentThreadId() };
+
+    let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
+    let attach_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+
+    unsafe {
+        if attach_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, true);
+        }
+        if attach_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, true);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attach_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attach_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(120);
+    loop {
+        if is_pid_or_hwnd_foreground(hwnd, target_pid) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    unsafe {
+        SwitchToThisWindow(hwnd, true);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    let deadline2 = Instant::now() + Duration::from_millis(100);
+    loop {
+        if is_pid_or_hwnd_foreground(hwnd, target_pid) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline2 {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn ensure_foreground_with_retry(hwnd: HWND, pid: u32) -> Result<bool, DesktopError> {
+    if is_pid_or_hwnd_foreground(hwnd, pid) {
+        return Ok(true);
+    }
+    for attempt in 0..3 {
+        if attempt > 0 {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        if activate_window(hwnd)? {
+            return Ok(true);
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    Ok(is_pid_or_hwnd_foreground(hwnd, pid))
+}
+
+pub fn focus_window(
+    params: &FocusWindowParams,
+    _session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    let win = resolve_target_window(&params.app, params.window_id)?;
+    assert_input_allowed_for_pid(win.pid)?;
+    assert_window_responds(win.hwnd, &params.app)?;
+    let verified = activate_window(win.hwnd)?;
+    Ok(ActionReceipt {
+        delivery: if verified {
+            DeliveryStatus::DeliveredVerified
+        } else {
+            DeliveryStatus::DeliveredUnverified
+        },
+        via: "set_foreground".into(),
+        message: if verified {
+            format!("Focused window `{}` (PID {}).", win.title, win.pid)
+        } else {
+            format!(
+                "Attempted to focus window `{}` (PID {}), but Windows kept another window in foreground.",
+                win.title, win.pid
+            )
+        },
+        window_id: hwnd_to_i64(win.hwnd),
+        pre_action_tree_hash: None,
+        allow_hash_verification: false,
+        settle_after_action: false,
+    })
+}
+
+fn post_client_click(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    button: &str,
+    count: u32,
+) -> Result<(), DesktopError> {
+    let mut root_pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    if !unsafe { ScreenToClient(hwnd, &mut root_pt) }.as_bool() {
+        return Err(DesktopError::action_failed("ScreenToClient failed"));
+    }
+    let child = unsafe { ChildWindowFromPointEx(hwnd, root_pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED) };
+    let target_hwnd = if !child.0.is_null() && child != hwnd {
+        child
+    } else {
+        hwnd
+    };
+    let mut pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    if !unsafe { ScreenToClient(target_hwnd, &mut pt) }.as_bool() {
+        pt = root_pt;
+    }
+    let lparam = LPARAM(((pt.y & 0xFFFF) << 16 | (pt.x & 0xFFFF)) as isize);
+    let (down_msg, up_msg, dbl_msg) = match button {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, None),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, None),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, Some(WM_LBUTTONDBLCLK)),
+    };
+    let wparam_down = match button {
+        "right" => WPARAM(2),
+        "middle" => WPARAM(16),
+        _ => WPARAM(1),
+    };
+    unsafe {
+        let _ = PostMessageW(target_hwnd, WM_MOUSEMOVE, WPARAM(0), lparam);
+        for i in 0..count.max(1) {
+            if i == 1 {
+                if let Some(dbl) = dbl_msg {
+                    let _ = PostMessageW(target_hwnd, dbl, wparam_down, lparam);
+                    let _ = PostMessageW(target_hwnd, up_msg, WPARAM(0), lparam);
+                    continue;
+                }
+            }
+            let _ = PostMessageW(target_hwnd, down_msg, wparam_down, lparam);
+            let _ = PostMessageW(target_hwnd, up_msg, WPARAM(0), lparam);
+        }
+    }
+    Ok(())
+}
+
+fn verify_global_point(hwnd: HWND, expected_bounds: Rect, sx: i32, sy: i32) -> Result<(), DesktopError> {
+    let cur = get_hwnd_rect(hwnd).ok_or_else(|| {
+        DesktopError::stale("Window disappeared before global input; observe again.")
+    })?;
+    if (cur.x - expected_bounds.x).abs() > 6.0
+        || (cur.y - expected_bounds.y).abs() > 6.0
+        || (cur.width - expected_bounds.width).abs() > 12.0
+        || (cur.height - expected_bounds.height).abs() > 12.0
+    {
+        return Err(DesktopError::stale(
+            "Window geometry changed since last observation; call `get_app_state` again.",
+        ));
+    }
+
+    let sxf = sx as f64;
+    let syf = sy as f64;
+    if sxf < cur.x || syf < cur.y || sxf >= cur.x + cur.width || syf >= cur.y + cur.height {
+        return Err(DesktopError::invalid_args(format!(
+            "Target point ({sx}, {sy}) is outside window bounds (x:{:.0}, y:{:.0}, w:{:.0}, h:{:.0})",
+            cur.x, cur.y, cur.width, cur.height
+        )));
+    }
+
+    let mon = unsafe { MonitorFromPoint(POINT { x: sx, y: sy }, MONITOR_DEFAULTTONULL) };
+    if mon.0.is_null() {
+        return Err(DesktopError::invalid_args(format!(
+            "Target point ({sx}, {sy}) is not on any active display monitor"
+        )));
+    }
+
+    let mut target_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut target_pid)) };
+    let hit = unsafe { WindowFromPoint(POINT { x: sx, y: sy }) };
+    if hit.0.is_null() {
+        return Err(DesktopError::action_failed(
+            "Target coordinate is outside any visible window",
+        ));
+    }
+    let mut hit_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hit, Some(&mut hit_pid)) };
+    if hit != hwnd && hit_pid != target_pid {
+        return Err(DesktopError::action_failed(
+            "Target point is occluded by another application's window; bring target window into view first.",
+        ));
+    }
+    Ok(())
+}
+
+fn map_virtual_screen_point(sx: i32, sy: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
+    let ax = (((sx - vx) as f64 + 0.5) * 65536.0 / (vw.max(1) as f64))
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    let ay = (((sy - vy) as f64 + 0.5) * 65536.0 / (vh.max(1) as f64))
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    (ax, ay)
+}
+
+fn screen_to_virtual_abs(sx: i32, sy: i32) -> (i32, i32) {
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+    map_virtual_screen_point(sx, sy, vx, vy, vw, vh)
+}
+
+fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), DesktopError> {
+    let (ax, ay) = screen_to_virtual_abs(sx, sy);
+    let (down_flag, up_flag) = match button {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    };
+
+    let mut inputs = Vec::with_capacity(1 + (count.max(1) as usize) * 2);
+    inputs.push(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: ax,
+                dy: ay,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    for _ in 0..count.max(1) {
+        inputs.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: down_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: up_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        return Err(DesktopError::action_failed("SendInput mouse click failed"));
+    }
+    Ok(())
+}
+
+fn is_non_clickable_role(role: &str) -> bool {
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "window"
+            | "text"
+            | "pane"
+            | "group"
+            | "document"
+            | "list"
+            | "table"
+            | "tree"
+            | "scrollbar"
+            | "titlebar"
+            | "statusbar"
+            | "separator"
+            | "tooltip"
+            | "progressbar"
+    )
+}
+
+fn has_clickable_action(actions: &[String]) -> bool {
+    actions
+        .iter()
+        .any(|a| matches!(a.as_str(), "invoke" | "toggle" | "select" | "expand_collapse"))
+}
+
+fn click_verb(button: &str, count: u32) -> String {
+    let base = match button {
+        "right" => "Right-clicked",
+        "middle" => "Middle-clicked",
+        _ => "Clicked",
+    };
+    if count > 1 {
+        format!("{base} ({count}x)")
+    } else {
+        base.to_string()
+    }
+}
+
+fn find_expanded_combobox_for_listitem(
+    uia: &IUIAutomation,
+    req: &IUIAutomationCacheRequest,
+    el: &IUIAutomationElement,
+    cached: &CachedAppState,
+) -> Option<IUIAutomationElement> {
+    if let Ok(walker) = unsafe { uia.ControlViewWalker() } {
+        let mut cur = el.clone();
+        for _ in 0..5 {
+            let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
+                break;
+            };
+            let ctrl = unsafe { parent.CurrentControlType() }
+                .map(|c| control_type_name(c.0))
+                .unwrap_or("");
+            if ctrl == "ComboBox" {
+                if let Ok(ec) = unsafe {
+                    parent.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                        UIA_ExpandCollapsePatternId,
+                    )
+                } {
+                    if unsafe { ec.CurrentExpandCollapseState() }.ok()
+                        == Some(ExpandCollapseState_Expanded)
+                    {
+                        return Some(parent);
+                    }
+                }
+            }
+            cur = parent;
+        }
+    }
+
+    for cb_rec in cached
+        .elements
+        .iter()
+        .filter(|e| e.role == "ComboBox" && e.actions.iter().any(|a| a == "expand_collapse"))
+    {
+        if let Ok(cb_el) = find_live_element(uia, req, cb_rec) {
+            if let Ok(ec) = unsafe {
+                cb_el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+            } {
+                if unsafe { ec.CurrentExpandCollapseState() }.ok()
+                    == Some(ExpandCollapseState_Expanded)
+                {
+                    return Some(cb_el);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_collapse_parent_combobox(
+    combo_opt: Option<IUIAutomationElement>,
+    rec: &ElementRecord,
+    via_label: &str,
+    via_code: &str,
+    window_id: i64,
+    pre_hash: Option<u64>,
+) -> Option<ActionReceipt> {
+    let combo = combo_opt?;
+    let ec = unsafe {
+        combo.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    }
+    .ok()?;
+    if unsafe { ec.CurrentExpandCollapseState() }.ok() == Some(ExpandCollapseState_Expanded) {
+        let _ = unsafe { ec.Collapse() };
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let collapsed = unsafe { ec.CurrentExpandCollapseState() }.ok() == Some(ExpandCollapseState_Collapsed);
+    Some(ActionReceipt {
+        delivery: if collapsed {
+            DeliveryStatus::DeliveredVerified
+        } else {
+            DeliveryStatus::DeliveredUnverified
+        },
+        via: via_code.into(),
+        message: if collapsed {
+            format!(
+                "Selected [{}] {} via {} and collapsed parent ComboBox.",
+                rec.index, rec.role, via_label
+            )
+        } else {
+            format!(
+                "Selected [{}] {} via {}, but parent ComboBox popup remained expanded; call `perform_secondary_action` collapse on the ComboBox.",
+                rec.index, rec.role, via_label
+            )
+        },
+        window_id,
+        pre_action_tree_hash: pre_hash,
+        allow_hash_verification: collapsed,
+        settle_after_action: false,
+    })
+}
+
+pub fn click(
+    params: &ClickParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+
+    let has_elem = params.element_index.is_some() || params.element_id.is_some();
+    let has_coords = params.x.is_some() || params.y.is_some();
+    if has_elem && has_coords {
+        return Err(DesktopError::invalid_args(
+            "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+        ));
+    }
+
+    if has_elem {
+        let (cached, rec) = require_cached_element(
+            session,
+            &params.app,
+            params.window_id,
+            params.element_index,
+            params.element_id.as_deref(),
+        )?;
+        assert_input_allowed_for_pid(cached.pid)?;
+        let hwnd = i64_to_hwnd(cached.window_id);
+        assert_window_responds(hwnd, &params.app)?;
+
+        let method = params.click_method.as_str();
+        if method != "accessibility" && cfg.allow_global_input {
+            let fg = unsafe { GetForegroundWindow() };
+            let mut fg_pid = 0u32;
+            unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+            if fg != hwnd && fg_pid != cached.pid {
+                let _ = activate_window(hwnd);
+            }
+        }
+        let pre_hash = capture_live_tree_hash(hwnd, cached.window_bounds);
+
+        if method == "accessibility" || (method == "auto" && params.mouse_button == "left" && params.click_count == 1) {
+            let (uia, req) = create_uia_and_cache()?;
+            let el = find_live_element(&uia, &req, &rec)?;
+            let parent_combo = if rec.role.eq_ignore_ascii_case("ListItem") {
+                find_expanded_combobox_for_listitem(&uia, &req, &el, &cached)
+            } else {
+                None
+            };
+            if let Ok(inv) = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) } {
+                unsafe { inv.Invoke() }.map_err(|e| DesktopError::uncertain(format!("UIA Invoke failed: {e}")))?;
+                std::thread::sleep(Duration::from_millis(60));
+                if let Some(receipt) = try_collapse_parent_combobox(
+                    parent_combo,
+                    &rec,
+                    "UIA Invoke",
+                    "uia_invoke",
+                    cached.window_id,
+                    pre_hash,
+                ) {
+                    return Ok(receipt);
+                }
+                return Ok(ActionReceipt {
+                    delivery: DeliveryStatus::DeliveredUnverified,
+                    via: "uia_invoke".into(),
+                    message: format!("Clicked [{}] {} via UIA Invoke.", rec.index, rec.role),
+                    window_id: cached.window_id,
+                    pre_action_tree_hash: pre_hash,
+                    allow_hash_verification: true,
+                    settle_after_action: false,
+                });
+            }
+            if let Ok(tog) = unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) } {
+                let before_tog = unsafe { tog.CurrentToggleState() }.ok();
+                unsafe { tog.Toggle() }.map_err(|e| DesktopError::uncertain(format!("UIA Toggle failed: {e}")))?;
+                std::thread::sleep(Duration::from_millis(40));
+                let after_tog = unsafe { tog.CurrentToggleState() }.ok();
+                if before_tog.is_some() && after_tog == before_tog {
+                    return Err(DesktopError::uncertain("Toggle state did not change"));
+                }
+                return Ok(ActionReceipt {
+                    delivery: DeliveryStatus::DeliveredVerified,
+                    via: "uia_toggle".into(),
+                    message: format!("Toggled [{}] {} via UIA Toggle.", rec.index, rec.role),
+                    window_id: cached.window_id,
+                    pre_action_tree_hash: pre_hash,
+                    allow_hash_verification: true,
+                    settle_after_action: false,
+                });
+            }
+            if let Ok(sel) = unsafe { el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) } {
+                unsafe { sel.Select() }.map_err(|e| DesktopError::uncertain(format!("UIA Select failed: {e}")))?;
+                std::thread::sleep(Duration::from_millis(40));
+                if let Some(receipt) = try_collapse_parent_combobox(
+                    parent_combo,
+                    &rec,
+                    "UIA SelectionItem",
+                    "uia_select",
+                    cached.window_id,
+                    pre_hash,
+                ) {
+                    return Ok(receipt);
+                }
+                let is_sel = unsafe { sel.CurrentIsSelected() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                return Ok(ActionReceipt {
+                    delivery: if is_sel {
+                        DeliveryStatus::DeliveredVerified
+                    } else {
+                        DeliveryStatus::DeliveredUnverified
+                    },
+                    via: "uia_select".into(),
+                    message: format!("Selected [{}] {} via UIA SelectionItem.", rec.index, rec.role),
+                    window_id: cached.window_id,
+                    pre_action_tree_hash: pre_hash,
+                    allow_hash_verification: true,
+                    settle_after_action: false,
+                });
+            }
+            if method == "accessibility" {
+                return Err(DesktopError::not_supported(format!(
+                    "Element [{}] ({}) does not expose an accessibility click pattern",
+                    rec.index, rec.role
+                )));
+            }
+        }
+
+        if method == "auto" && !has_clickable_action(&rec.actions) && is_non_clickable_role(&rec.role) {
+            return Err(DesktopError::not_supported(format!(
+                "Element [{}] ({}) is a non-interactive container/text element with no accessibility click action; target a child control, pass explicit `x`/`y` coordinates, or set `click_method: \"global\"`.",
+                rec.index, rec.role
+            )));
+        }
+
+        let verb = click_verb(&params.mouse_button, params.click_count);
+        let b = rec.bounds.ok_or_else(|| {
+            DesktopError::state_unavailable("Element has no bounding rectangle for pointer click")
+        })?;
+        let (cx, cy) = b.center();
+        let target_hwnd = if rec.native_hwnd != 0 {
+            i64_to_hwnd(rec.native_hwnd)
+        } else {
+            hwnd
+        };
+
+        if method == "global" || (method == "auto" && cfg.allow_global_input) {
+            if !cfg.allow_global_input {
+                return Err(DesktopError::perm_denied(
+                    "click_method `global` is disabled; enable Global Physical Input & Shortcuts in Waystone -> Desktop Pilot -> Setup / Configure (or unset WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=0).",
+                ));
+            }
+            if verify_global_point(hwnd, cached.window_bounds, cx.round() as i32, cy.round() as i32).is_err() {
+                let _ = activate_window(hwnd);
+            }
+            verify_global_point(hwnd, cached.window_bounds, cx.round() as i32, cy.round() as i32)?;
+            send_global_click(
+                cx.round() as i32,
+                cy.round() as i32,
+                &params.mouse_button,
+                params.click_count,
+            )?;
+            std::thread::sleep(Duration::from_millis(60));
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "global".into(),
+                message: format!("{verb} [{}] {} via global pointer.", rec.index, rec.role),
+                window_id: cached.window_id,
+                pre_action_tree_hash: pre_hash,
+                allow_hash_verification: true,
+                settle_after_action: false,
+            });
+        }
+
+        post_client_click(
+            target_hwnd,
+            cx.round() as i32,
+            cy.round() as i32,
+            &params.mouse_button,
+            params.click_count,
+        )?;
+        std::thread::sleep(Duration::from_millis(60));
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: "app_post".into(),
+            message: format!("{verb} [{}] {} via app_post.", rec.index, rec.role),
+            window_id: cached.window_id,
+            pre_action_tree_hash: pre_hash,
+            allow_hash_verification: true,
+            settle_after_action: false,
+        });
+    }
+
+    // Coordinate click
+    let (Some(x), Some(y)) = (params.x, params.y) else {
+        return Err(DesktopError::invalid_args(
+            "Provide either `element_index` or both `x` and `y` coordinates",
+        ));
+    };
+    if params.click_method == "accessibility" {
+        return Err(DesktopError::invalid_args(
+            "`click_method: \"accessibility\"` requires `element_index`",
+        ));
+    }
+
+    let win = resolve_target_window(&params.app, params.window_id)?;
+    let win_hwnd = win.hwnd;
+    let wid = hwnd_to_i64(win_hwnd);
+    let pid = win.pid;
+    let cached = session.get_by_window_id(wid);
+    let (bounds, img_meta) = if let Some(ref c) = cached {
+        (c.window_bounds, c.image_meta.as_ref())
+    } else {
+        (win.bounds, None)
+    };
+    assert_input_allowed_for_pid(pid)?;
+    assert_window_responds(win_hwnd, &params.app)?;
+
+    let (sx, sy) = resolve_point_to_screen(
+        x,
+        y,
+        params.coord_space,
+        params.screenshot_id.as_deref(),
+        bounds,
+        img_meta,
+    )?;
+    let sxi = sx.round() as i32;
+    let syi = sy.round() as i32;
+    let verb = click_verb(&params.mouse_button, params.click_count);
+    let pre_hash = capture_live_tree_hash(win_hwnd, bounds);
+
+    if params.click_method == "global" || (params.click_method == "auto" && cfg.allow_global_input) {
+        if !cfg.allow_global_input {
+            return Err(DesktopError::perm_denied(
+                "click_method `global` is disabled; enable Global Physical Input & Shortcuts in Waystone -> Desktop Pilot -> Setup / Configure (or unset WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=0).",
+            ));
+        }
+        if verify_global_point(win_hwnd, bounds, sxi, syi).is_err() {
+            let _ = activate_window(win_hwnd);
+        }
+        verify_global_point(win_hwnd, bounds, sxi, syi)?;
+        send_global_click(sxi, syi, &params.mouse_button, params.click_count)?;
+        std::thread::sleep(Duration::from_millis(60));
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: "global".into(),
+            message: format!("{verb} ({x:.0}, {y:.0}) via global pointer."),
+            window_id: wid,
+            pre_action_tree_hash: pre_hash,
+            allow_hash_verification: true,
+            settle_after_action: false,
+        });
+    }
+
+    post_client_click(win_hwnd, sxi, syi, &params.mouse_button, params.click_count)?;
+    std::thread::sleep(Duration::from_millis(60));
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredUnverified,
+        via: "app_post".into(),
+        message: format!("{verb} ({x:.0}, {y:.0}) via app_post."),
+        window_id: wid,
+        pre_action_tree_hash: pre_hash,
+        allow_hash_verification: true,
+        settle_after_action: false,
+    })
+}
+
+pub fn perform_secondary_action(
+    params: &SecondaryActionParams,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    let _com = ComGuard::init()?;
+    let (cached, rec) = require_cached_element(
+        session,
+        &params.app,
+        params.window_id,
+        Some(params.element_index),
+        params.element_id.as_deref(),
+    )?;
+    assert_input_allowed_for_pid(cached.pid)?;
+    let hwnd = i64_to_hwnd(cached.window_id);
+    let pre_hash = capture_live_tree_hash(hwnd, cached.window_bounds);
+    let (uia, req) = create_uia_and_cache()?;
+    let el = find_live_element(&uia, &req, &rec)?;
+    let act = params.action.trim().to_ascii_lowercase();
+
+    match act.as_str() {
+        "invoke" | "press" => {
+            let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+                .map_err(|_| DesktopError::not_supported("Element does not support `invoke`"))?;
+            unsafe { p.Invoke() }.map_err(|e| DesktopError::uncertain(format!("Invoke failed: {e}")))?;
+        }
+        "toggle" => {
+            let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+                .map_err(|_| DesktopError::not_supported("Element does not support `toggle`"))?;
+            let before = unsafe { p.CurrentToggleState() }.ok();
+            unsafe { p.Toggle() }.map_err(|e| DesktopError::uncertain(format!("Toggle failed: {e}")))?;
+            if let Some(b) = before {
+                let after = unsafe { p.CurrentToggleState() }.ok();
+                if after == Some(b) {
+                    return Err(DesktopError::uncertain("Toggle state did not change"));
+                }
+            }
+        }
+        "select" => {
+            let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) }
+                .map_err(|_| DesktopError::not_supported("Element does not support `select`"))?;
+            unsafe { p.Select() }.map_err(|e| DesktopError::uncertain(format!("Select failed: {e}")))?;
+        }
+        "expand" => {
+            let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) }
+                .map_err(|_| DesktopError::not_supported("Element does not support `expand`"))?;
+            if unsafe { p.CurrentExpandCollapseState() }.ok() != Some(ExpandCollapseState_Expanded) {
+                unsafe { p.Expand() }.map_err(|e| DesktopError::uncertain(format!("Expand failed: {e}")))?;
+            }
+        }
+        "collapse" => {
+            let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) }
+                .map_err(|_| DesktopError::not_supported("Element does not support `collapse`"))?;
+            if unsafe { p.CurrentExpandCollapseState() }.ok() != Some(ExpandCollapseState_Collapsed) {
+                unsafe { p.Collapse() }.map_err(|e| DesktopError::uncertain(format!("Collapse failed: {e}")))?;
+            }
+        }
+        "focus" => {
+            unsafe { el.SetFocus() }.map_err(|e| DesktopError::action_failed(format!("SetFocus failed: {e}")))?;
+        }
+        "increment" | "decrement" => {
+            let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) }
+                .map_err(|_| DesktopError::not_supported("Element does not support range increment/decrement"))?;
+            let cur = unsafe { p.CurrentValue() }.unwrap_or(0.0);
+            let step = unsafe { p.CurrentSmallChange() }.unwrap_or(1.0).max(1.0);
+            let next = if act == "increment" { cur + step } else { cur - step };
+            unsafe { p.SetValue(next) }.map_err(|e| DesktopError::uncertain(format!("Range SetValue failed: {e}")))?;
+        }
+        other => {
+            return Err(DesktopError::invalid_args(format!(
+                "Unsupported action `{other}` (supported: invoke, toggle, select, expand, collapse, focus, increment, decrement)"
+            )));
+        }
+    }
+
+    let verified = act == "toggle" || act == "expand" || act == "collapse";
+    if !verified {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    Ok(ActionReceipt {
+        delivery: if verified {
+            DeliveryStatus::DeliveredVerified
+        } else {
+            DeliveryStatus::DeliveredUnverified
+        },
+        via: format!("uia:{act}"),
+        message: format!("Performed `{act}` on [{}] {}.", rec.index, rec.role),
+        window_id: cached.window_id,
+        pre_action_tree_hash: pre_hash,
+        allow_hash_verification: true,
+        settle_after_action: false,
+    })
+}
+
+pub fn scroll(
+    params: &ScrollParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+    let dir = params.direction.trim().to_ascii_lowercase();
+    if !matches!(dir.as_str(), "up" | "down" | "left" | "right") {
+        return Err(DesktopError::invalid_args(
+            "`direction` must be `up`, `down`, `left`, or `right`",
+        ));
+    }
+    if !params.pages.is_finite() || params.pages <= 0.0 {
+        return Err(DesktopError::invalid_args(
+            "`pages` must be a finite number greater than 0",
+        ));
+    }
+
+    let has_elem = params.element_index.is_some() || params.element_id.is_some();
+    let has_coords = params.x.is_some() || params.y.is_some();
+    if has_elem && has_coords {
+        return Err(DesktopError::invalid_args(
+            "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+        ));
+    }
+
+    if has_elem {
+        let (cached, rec) = require_cached_element(
+            session,
+            &params.app,
+            params.window_id,
+            params.element_index,
+            params.element_id.as_deref(),
+        )?;
+        assert_input_allowed_for_pid(cached.pid)?;
+        let (uia, req) = create_uia_and_cache()?;
+        let el = find_live_element(&uia, &req, &rec)?;
+        if let Ok(sp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) } {
+            let before_v = unsafe { sp.CurrentVerticalScrollPercent() }.ok();
+            let before_h = unsafe { sp.CurrentHorizontalScrollPercent() }.ok();
+            let amount_v = match (dir.as_str(), params.pages >= 0.5) {
+                ("up", true) => ScrollAmount_LargeDecrement,
+                ("up", false) => ScrollAmount_SmallDecrement,
+                ("down", true) => ScrollAmount_LargeIncrement,
+                ("down", false) => ScrollAmount_SmallIncrement,
+                _ => ScrollAmount_NoAmount,
+            };
+            let amount_h = match (dir.as_str(), params.pages >= 0.5) {
+                ("left", true) => ScrollAmount_LargeDecrement,
+                ("left", false) => ScrollAmount_SmallDecrement,
+                ("right", true) => ScrollAmount_LargeIncrement,
+                ("right", false) => ScrollAmount_SmallIncrement,
+                _ => ScrollAmount_NoAmount,
+            };
+            let steps = params.pages.abs().ceil().clamp(1.0, 10.0) as usize;
+            for _ in 0..steps {
+                unsafe { sp.Scroll(amount_h, amount_v) }
+                    .map_err(|e| DesktopError::uncertain(format!("UIA Scroll failed: {e}")))?;
+            }
+            let mut moved = false;
+            let mut last_v = before_v;
+            let mut last_h = before_h;
+            let poll_end = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < poll_end {
+                std::thread::sleep(Duration::from_millis(50));
+                let cur_v = unsafe { sp.CurrentVerticalScrollPercent() }.ok();
+                let cur_h = unsafe { sp.CurrentHorizontalScrollPercent() }.ok();
+                if (before_v.is_some() && cur_v != before_v)
+                    || (before_h.is_some() && cur_h != before_h)
+                {
+                    moved = true;
+                }
+                if moved && cur_v == last_v && cur_h == last_h {
+                    break;
+                }
+                last_v = cur_v;
+                last_h = cur_h;
+            }
+            return Ok(ActionReceipt {
+                delivery: if moved {
+                    DeliveryStatus::DeliveredVerified
+                } else {
+                    DeliveryStatus::DeliveredUnverified
+                },
+                via: "uia_scroll".into(),
+                message: format!("Scrolled [{}] {} `{dir}` via UIA ScrollPattern.", rec.index, rec.role),
+                window_id: cached.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: true,
+            });
+        }
+
+        // Fallback to WM_MOUSEWHEEL / WM_MOUSEHWHEEL
+        let hwnd = if rec.native_hwnd != 0 {
+            i64_to_hwnd(rec.native_hwnd)
+        } else {
+            i64_to_hwnd(cached.window_id)
+        };
+        let top_hwnd = i64_to_hwnd(cached.window_id);
+        let pre_hash = capture_live_tree_hash(top_hwnd, cached.window_bounds);
+        let (sx, sy) = rec
+            .bounds
+            .map(|b| b.center())
+            .unwrap_or_else(|| cached.window_bounds.center());
+        post_wheel(hwnd, sx.round() as i32, sy.round() as i32, &dir, params.pages)?;
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: "app_post_wheel".into(),
+            message: format!("Scrolled [{}] `{dir}` via window wheel message.", rec.index),
+            window_id: cached.window_id,
+            pre_action_tree_hash: pre_hash,
+            allow_hash_verification: false,
+            settle_after_action: true,
+        });
+    }
+
+    let (Some(x), Some(y)) = (params.x, params.y) else {
+        return Err(DesktopError::invalid_args(
+            "Provide `element_index` or both `x` and `y` coordinates for `scroll`",
+        ));
+    };
+    let win = resolve_target_window(&params.app, params.window_id)?;
+    let hwnd = win.hwnd;
+    let wid = hwnd_to_i64(hwnd);
+    let pid = win.pid;
+    let cached = session.get_by_window_id(wid);
+    let (bounds, img_meta) = if let Some(ref c) = cached {
+        (c.window_bounds, c.image_meta.as_ref())
+    } else {
+        (win.bounds, None)
+    };
+    assert_input_allowed_for_pid(pid)?;
+    let (sx, sy) = resolve_point_to_screen(
+        x,
+        y,
+        params.coord_space,
+        params.screenshot_id.as_deref(),
+        bounds,
+        img_meta,
+    )?;
+    let sxi = sx.round() as i32;
+    let syi = sy.round() as i32;
+
+    if cfg.allow_global_input {
+        if verify_global_point(hwnd, bounds, sxi, syi).is_err() {
+            let _ = activate_window(hwnd);
+        }
+        if verify_global_point(hwnd, bounds, sxi, syi).is_ok() {
+            let pre_hash = capture_live_tree_hash(hwnd, bounds);
+            let (ax, ay) = screen_to_virtual_abs(sxi, syi);
+            let delta = ((WHEEL_DELTA as f64) * params.pages.abs().clamp(0.1, 10.0)).round() as i32;
+            let (flag, signed_delta) = match dir.as_str() {
+                "up" => (MOUSEEVENTF_WHEEL, delta),
+                "down" => (MOUSEEVENTF_WHEEL, -delta),
+                "right" => (MOUSEEVENTF_HWHEEL, delta),
+                _ => (MOUSEEVENTF_HWHEEL, -delta),
+            };
+            let move_input = [INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }];
+            unsafe { SendInput(&move_input, std::mem::size_of::<INPUT>() as i32) };
+            std::thread::sleep(Duration::from_millis(25));
+            let wheel_input = [INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: signed_delta as u32,
+                        dwFlags: flag,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }];
+            unsafe { SendInput(&wheel_input, std::mem::size_of::<INPUT>() as i32) };
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "global_wheel".into(),
+                message: format!("Scrolled `{dir}` at ({x:.0}, {y:.0}) via global wheel."),
+                window_id: wid,
+                pre_action_tree_hash: pre_hash,
+                allow_hash_verification: false,
+                settle_after_action: true,
+            });
+        }
+    }
+
+    let pre_hash = capture_live_tree_hash(hwnd, bounds);
+    post_wheel(hwnd, sxi, syi, &dir, params.pages)?;
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredUnverified,
+        via: "app_post_wheel".into(),
+        message: format!("Scrolled `{dir}` at ({x:.0}, {y:.0}) via app_post."),
+        window_id: wid,
+        pre_action_tree_hash: pre_hash,
+        allow_hash_verification: false,
+        settle_after_action: true,
+    })
+}
+
+fn post_wheel(hwnd: HWND, sx: i32, sy: i32, dir: &str, pages: f64) -> Result<(), DesktopError> {
+    let delta = ((WHEEL_DELTA as f64) * pages.abs().clamp(0.1, 10.0)).round() as i16;
+    let (msg, signed_delta) = match dir {
+        "up" => (WM_MOUSEWHEEL, delta),
+        "down" => (WM_MOUSEWHEEL, -delta),
+        "right" => (WM_MOUSEHWHEEL, delta),
+        _ => (WM_MOUSEHWHEEL, -delta),
+    };
+    let wparam = WPARAM((signed_delta as u16 as usize) << 16);
+    let lparam = LPARAM(((sy & 0xFFFF) << 16 | (sx & 0xFFFF)) as isize);
+    unsafe {
+        let _ = PostMessageW(hwnd, msg, wparam, lparam);
+    }
+    Ok(())
+}
+
+pub fn drag(
+    params: &DragParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+    let win = resolve_target_window(&params.app, params.window_id)?;
+    let hwnd = win.hwnd;
+    let wid = hwnd_to_i64(hwnd);
+    let pid = win.pid;
+    let cached = session.get_by_window_id(wid);
+    let (bounds, img_meta) = if let Some(ref c) = cached {
+        (c.window_bounds, c.image_meta.as_ref())
+    } else {
+        (win.bounds, None)
+    };
+    assert_input_allowed_for_pid(pid)?;
+    assert_window_responds(hwnd, &params.app)?;
+
+    let (fx, fy) = resolve_point_to_screen(
+        params.from_x,
+        params.from_y,
+        params.coord_space,
+        params.screenshot_id.as_deref(),
+        bounds,
+        img_meta,
+    )?;
+    let (tx, ty) = resolve_point_to_screen(
+        params.to_x,
+        params.to_y,
+        params.coord_space,
+        params.screenshot_id.as_deref(),
+        bounds,
+        img_meta,
+    )?;
+    let fxi = fx.round() as i32;
+    let fyi = fy.round() as i32;
+    let txi = tx.round() as i32;
+    let tyi = ty.round() as i32;
+
+    if cfg.allow_global_input {
+        if !is_pid_or_hwnd_foreground(hwnd, pid) {
+            let _ = activate_window(hwnd);
+        }
+        verify_global_point(hwnd, bounds, fxi, fyi)?;
+        let pre_hash = capture_live_tree_hash(hwnd, bounds);
+        let uia_opt = create_uia_and_cache().ok();
+        let pre_selection = uia_opt
+            .as_ref()
+            .and_then(|(uia, _)| read_focus_and_selection(uia, pid, TextLimit::Default500).1);
+
+        let (ax0, ay0) = screen_to_virtual_abs(fxi, fyi);
+        let (ax1, ay1) = screen_to_virtual_abs(txi, tyi);
+        let send_mouse = |dx: i32, dy: i32, flags| {
+            let inp = [INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        mouseData: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }];
+            unsafe { SendInput(&inp, std::mem::size_of::<INPUT>() as i32) };
+        };
+        send_mouse(ax0, ay0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+        std::thread::sleep(Duration::from_millis(20));
+        send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
+        std::thread::sleep(Duration::from_millis(25));
+        let steps = 8;
+        for s in 1..=steps {
+            let t = s as f64 / steps as f64;
+            let cx = (ax0 as f64 + (ax1 - ax0) as f64 * t).round() as i32;
+            let cy = (ay0 as f64 + (ay1 - ay0) as f64 * t).round() as i32;
+            send_mouse(cx, cy, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        send_mouse(0, 0, MOUSEEVENTF_LEFTUP);
+
+        let mut selection_changed = false;
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(40));
+            let after_selection = uia_opt
+                .as_ref()
+                .and_then(|(uia, _)| read_focus_and_selection(uia, pid, TextLimit::Default500).1);
+            if after_selection.is_some() && after_selection != pre_selection {
+                selection_changed = true;
+                break;
+            }
+        }
+
+        return Ok(ActionReceipt {
+            delivery: if selection_changed {
+                DeliveryStatus::DeliveredVerified
+            } else {
+                DeliveryStatus::DeliveredUnverified
+            },
+            via: "global".into(),
+            message: format!(
+                "Drag delivered via global pointer path from ({:.0},{:.0}) to ({:.0},{:.0}).",
+                params.from_x, params.from_y, params.to_x, params.to_y
+            ),
+            window_id: wid,
+            pre_action_tree_hash: pre_hash,
+            allow_hash_verification: true,
+            settle_after_action: false,
+        });
+    }
+
+    let mut p0 = POINT { x: fxi, y: fyi };
+    let mut p1 = POINT { x: txi, y: tyi };
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut p0);
+        let _ = ScreenToClient(hwnd, &mut p1);
+    }
+    let lp0 = LPARAM(((p0.y & 0xFFFF) << 16 | (p0.x & 0xFFFF)) as isize);
+    let lp1 = LPARAM(((p1.y & 0xFFFF) << 16 | (p1.x & 0xFFFF)) as isize);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lp0);
+        let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), lp0);
+        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(1), lp1);
+        let _ = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), lp1);
+    }
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredUnverified,
+        via: "app_post".into(),
+        message: "Drag delivered via app_post (window-server drags require WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=1).".into(),
+        window_id: wid,
+        pre_action_tree_hash: None,
+        allow_hash_verification: false,
+        settle_after_action: false,
+    })
+}
+
+fn push_vk_tap(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYBD_EVENT_FLAGS(0),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    inputs.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+}
+
+fn send_global_unicode_text(text: &str) -> Result<(), DesktopError> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let chars: Vec<char> = normalized.chars().collect();
+    let chunks: Vec<&[char]> = chars.chunks(40).collect();
+    let multi_chunk = chunks.len() > 1;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let mut inputs = Vec::with_capacity(chunk.len() * 4);
+        for &ch in chunk {
+            match ch {
+                '\n' => push_vk_tap(&mut inputs, VK_RETURN),
+                '\t' => push_vk_tap(&mut inputs, VK_TAB),
+                _ => {
+                    let mut buf = [0u16; 2];
+                    let units = ch.encode_utf16(&mut buf);
+                    if units.len() == 2 {
+                        // Surrogate pair: [hi DOWN, lo DOWN, hi UP, lo UP]
+                        for &u in units.iter() {
+                            inputs.push(INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(0),
+                                        wScan: u,
+                                        dwFlags: KEYEVENTF_UNICODE,
+                                        time: 0,
+                                        dwExtraInfo: 0,
+                                    },
+                                },
+                            });
+                        }
+                        for &u in units.iter() {
+                            inputs.push(INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(0),
+                                        wScan: u,
+                                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                        time: 0,
+                                        dwExtraInfo: 0,
+                                    },
+                                },
+                            });
+                        }
+                    } else {
+                        let u = units[0];
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: u,
+                                    dwFlags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: u,
+                                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        if !inputs.is_empty() {
+            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            if sent == 0 {
+                return Err(DesktopError::action_failed("SendInput type_text failed"));
+            }
+        }
+        if multi_chunk && idx + 1 < chars.chunks(40).len() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(())
+}
+
+fn matches_single_variant(before: &str, after: &str, expected: &str) -> bool {
+    if expected.is_empty() || after == before {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = after[start..].find(expected) {
+        let pos = start + rel;
+        let prefix = &after[..pos];
+        let suffix = &after[pos + expected.len()..];
+        if before.starts_with(prefix)
+            && before.ends_with(suffix)
+            && prefix.len() + suffix.len() <= before.len()
+        {
+            return true;
+        }
+        if let Some(next_ch) = after[pos..].chars().next() {
+            start = pos + next_ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn matches_inserted_text(before: &str, after: &str, expected: &str) -> bool {
+    if matches_single_variant(before, after, expected) {
+        return true;
+    }
+    if expected.contains('\n') {
+        let crlf = expected.replace('\n', "\r\n");
+        if matches_single_variant(before, after, &crlf) {
+            return true;
+        }
+        let cr = expected.replace('\n', "\r");
+        if matches_single_variant(before, after, &cr) {
+            return true;
+        }
+    }
+    false
+}
+
+fn preview_for_error(s: &str) -> String {
+    let shown = limit_text(s, TextLimit::Chars(60));
+    format!("{shown:?} (len={})", s.chars().count())
+}
+
+fn read_uia_value(el: &IUIAutomationElement) -> Option<String> {
+    let vp = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.ok()?;
+    unsafe { vp.CurrentValue() }.ok().map(|b| b.to_string())
+}
+
+pub fn type_text(
+    params: &TypeTextParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    if params.text.is_empty() {
+        return Err(DesktopError::invalid_args(
+            "`text` must not be empty; use `set_value` with \"\" to clear a field.",
+        ));
+    }
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+    let mut live_el: Option<IUIAutomationElement> = None;
+    let mut before_val: Option<String> = None;
+    let mut is_password = false;
+    let mut focused_desc = String::new();
+
+    let (hwnd, win_hwnd, pid) = if params.element_index.is_some() || params.element_id.is_some() {
+        let (c, rec) = require_cached_element(
+            session,
+            &params.app,
+            params.window_id,
+            params.element_index,
+            params.element_id.as_deref(),
+        )?;
+        assert_input_allowed_for_pid(c.pid)?;
+        is_password = rec.is_password;
+        focused_desc = if rec.name.is_empty() {
+            format!("[{}] {}", rec.index, rec.role)
+        } else {
+            format!("[{}] {} \"{}\"", rec.index, rec.role, limit_text(&rec.name, TextLimit::Chars(40)))
+        };
+        let (uia, req) = create_uia_and_cache()?;
+        let el = find_live_element(&uia, &req, &rec)?;
+        if !is_password {
+            before_val = read_uia_value(&el);
+        }
+        let _ = unsafe { el.SetFocus() };
+        live_el = Some(el);
+        let top_hwnd = i64_to_hwnd(c.window_id);
+        let target = if rec.native_hwnd != 0 {
+            i64_to_hwnd(rec.native_hwnd)
+        } else {
+            top_hwnd
+        };
+        (target, top_hwnd, c.pid)
+    } else {
+        let w = resolve_target_window(&params.app, params.window_id)?;
+        (w.hwnd, w.hwnd, w.pid)
+    };
+    assert_input_allowed_for_pid(pid)?;
+    assert_window_responds(win_hwnd, &params.app)?;
+
+    let use_global = params.key_method == "global"
+        || (params.key_method == "auto" && cfg.allow_global_input);
+
+    if !use_global {
+        for u in params.text.encode_utf16() {
+            let mut res = 0usize;
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_CHAR,
+                    WPARAM(u as usize),
+                    LPARAM(1),
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    Some(&mut res),
+                );
+            }
+        }
+        if let Some(ref el) = live_el {
+            if !is_password {
+                std::thread::sleep(Duration::from_millis(40));
+                if let Some(after) = read_uia_value(el) {
+                    if matches_inserted_text(before_val.as_deref().unwrap_or(""), &after, &params.text) {
+                        return Ok(ActionReceipt {
+                            delivery: DeliveryStatus::DeliveredVerified,
+                            via: "app_post_wm_char".into(),
+                            message: format!(
+                                "Typed and verified {} char(s) via WM_CHAR.",
+                                params.text.chars().count()
+                            ),
+                            window_id: hwnd_to_i64(win_hwnd),
+                            pre_action_tree_hash: None,
+                            allow_hash_verification: false,
+                            settle_after_action: false,
+                        });
+                    }
+                    return Err(DesktopError::uncertain(format!(
+                        "WM_CHAR did not match expected text (expected {}, got {}); enable Global Physical Input or use `set_value`.",
+                        preview_for_error(&params.text),
+                        preview_for_error(&after)
+                    )));
+                }
+            }
+        }
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: "app_post_wm_char".into(),
+            message: format!("Typed {} char(s) via WM_CHAR.", params.text.chars().count()),
+            window_id: hwnd_to_i64(win_hwnd),
+            pre_action_tree_hash: None,
+            allow_hash_verification: false,
+            settle_after_action: false,
+        });
+    }
+
+    if !cfg.allow_global_input {
+        return Err(DesktopError::perm_denied(
+            "key_method `global` is disabled; enable Global Physical Input & Shortcuts in Waystone -> Desktop Pilot -> Setup / Configure (or unset WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=0).",
+        ));
+    }
+
+    if !ensure_foreground_with_retry(win_hwnd, pid)? {
+        return Err(DesktopError::action_failed(
+            "Target app could not be brought to the foreground for global keyboard input after retries; call `focus_window` first and retry.",
+        ));
+    }
+    if let Some(ref el) = live_el {
+        let _ = unsafe { el.SetFocus() };
+        std::thread::sleep(Duration::from_millis(20));
+    } else if let Ok((uia, _)) = create_uia_and_cache() {
+        if let Ok(focused) = unsafe { uia.GetFocusedElement() } {
+            let f_pid = unsafe { focused.CurrentProcessId() }.unwrap_or(0) as u32;
+            if f_pid == pid {
+                let ctrl = unsafe { focused.CurrentControlType() }
+                    .map(|c| control_type_name(c.0))
+                    .unwrap_or("Control");
+                let fname = unsafe { focused.CurrentName() }
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                focused_desc = if fname.is_empty() {
+                    format!("focused {ctrl}")
+                } else {
+                    format!("focused {ctrl} \"{}\"", limit_text(&fname, TextLimit::Chars(40)))
+                };
+                is_password = unsafe { focused.CurrentIsPassword() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if !is_password {
+                    before_val = read_uia_value(&focused);
+                }
+                live_el = Some(focused);
+            }
+        }
+    }
+
+    send_global_unicode_text(&params.text)?;
+
+    if let Some(ref el) = live_el {
+        if !is_password {
+            let has_value_pattern = before_val.is_some() || read_uia_value(el).is_some();
+            if has_value_pattern {
+                let before_s = before_val.as_deref().unwrap_or("");
+                let total_ms = 600 + ((params.text.chars().count() as u64) * 4).min(2400);
+                let start = Instant::now();
+                let deadline = start + Duration::from_millis(total_ms);
+                let mut last_seen = before_s.to_string();
+                let mut last_change_at = start;
+                let mut saw_change = false;
+
+                loop {
+                    if let Some(cur) = read_uia_value(el) {
+                        if matches_inserted_text(before_s, &cur, &params.text) {
+                            return Ok(ActionReceipt {
+                                delivery: DeliveryStatus::DeliveredVerified,
+                                via: "global_unicode".into(),
+                                message: format!(
+                                    "Typed and verified {} char(s) via global SendInput.",
+                                    params.text.chars().count()
+                                ),
+                                window_id: hwnd_to_i64(win_hwnd),
+                                pre_action_tree_hash: None,
+                                allow_hash_verification: false,
+                                settle_after_action: false,
+                            });
+                        }
+                        if cur != last_seen {
+                            if cur != before_s {
+                                saw_change = true;
+                            }
+                            last_seen = cur;
+                            last_change_at = Instant::now();
+                        } else if saw_change
+                            && last_change_at.elapsed() >= Duration::from_millis(250)
+                            && start.elapsed() >= Duration::from_millis(250)
+                        {
+                            let target_label = if focused_desc.is_empty() {
+                                "target field".to_string()
+                            } else {
+                                focused_desc.clone()
+                            };
+                            return Err(DesktopError::action_failed(format!(
+                                "Typed text mismatch in {target_label} after input settled: expected {}, got {} (control may have dropped newlines or non-BMP characters; use `set_value` if needed).",
+                                preview_for_error(&params.text),
+                                preview_for_error(&last_seen)
+                            )));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        let target_label = if focused_desc.is_empty() {
+                            "target field".to_string()
+                        } else {
+                            focused_desc.clone()
+                        };
+                        return Err(DesktopError::action_failed(format!(
+                            "Typed text in {target_label} did not match expected value within {}ms: expected {}, got {} (use `set_value` if needed).",
+                            total_ms,
+                            preview_for_error(&params.text),
+                            preview_for_error(&last_seen)
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        }
+    }
+
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredUnverified,
+        via: "global_unicode".into(),
+        message: format!("Typed {} char(s) via global SendInput.", params.text.chars().count()),
+        window_id: hwnd_to_i64(win_hwnd),
+        pre_action_tree_hash: None,
+        allow_hash_verification: false,
+        settle_after_action: false,
+    })
+}
+
+pub fn press_key(
+    params: &PressKeyParams,
+    cfg: &DesktopConfig,
+    _session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+    let parsed = parse_key_spec(&params.key)?;
+    let vk = to_windows_vk(parsed.key).ok_or_else(|| {
+        DesktopError::invalid_args(format!("No Windows Virtual-Key mapping for `{}`", params.key))
+    })?;
+
+    let w = resolve_target_window(&params.app, params.window_id)?;
+    let (hwnd, pid, win_bounds) = (w.hwnd, w.pid, w.bounds);
+    assert_input_allowed_for_pid(pid)?;
+    assert_window_responds(hwnd, &params.app)?;
+    let pre_hash = capture_live_tree_hash(hwnd, win_bounds);
+
+    let use_global = params.key_method == "global"
+        || (params.key_method == "auto" && !parsed.modifiers.is_empty() && cfg.allow_global_input);
+    if use_global {
+        if !cfg.allow_global_input {
+            return Err(DesktopError::perm_denied(
+                "key_method `global` is disabled; enable Global Physical Input & Shortcuts in Waystone -> Desktop Pilot -> Setup / Configure (or unset WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=0).",
+            ));
+        }
+        if !ensure_foreground_with_retry(hwnd, pid)? {
+            return Err(DesktopError::action_failed(
+                "Target app could not be brought to the foreground for global key press after retries; call `focus_window` first and retry.",
+            ));
+        }
+        let mod_vks: Vec<VIRTUAL_KEY> = parsed
+            .modifiers
+            .iter()
+            .map(|m| match m {
+                Modifier::Ctrl => VK_CONTROL,
+                Modifier::Alt => VK_MENU,
+                Modifier::Shift => VK_SHIFT,
+                Modifier::Super => VK_LWIN,
+            })
+            .collect();
+        let mut inputs = Vec::new();
+        for &mvk in &mod_vks {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: mvk,
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        for &mvk in mod_vks.iter().rev() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: mvk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Err(DesktopError::action_failed("SendInput press_key failed"));
+        }
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: "global".into(),
+            message: format!("Pressed `{}` via global SendInput.", params.key),
+            window_id: hwnd_to_i64(hwnd),
+            pre_action_tree_hash: pre_hash,
+            allow_hash_verification: true,
+            settle_after_action: false,
+        });
+    }
+
+    if !parsed.modifiers.is_empty() {
+        return Err(DesktopError::not_supported(
+            "Modifier key combinations cannot be delivered via window messages while Global Physical Input is disabled; enable it in Waystone -> Desktop Pilot -> Setup / Configure.",
+        ));
+    }
+
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let mut gti = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let key_hwnd = if tid != 0 && unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() && !gti.hwndFocus.0.is_null() {
+        gti.hwndFocus
+    } else {
+        hwnd
+    };
+    unsafe {
+        let _ = PostMessageW(key_hwnd, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1));
+        if let KeyCode::Char(c) = parsed.key {
+            let _ = PostMessageW(key_hwnd, WM_CHAR, WPARAM(c as usize), LPARAM(1));
+        }
+        let _ = PostMessageW(key_hwnd, WM_KEYUP, WPARAM(vk as usize), LPARAM(0xC000_0001));
+    }
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredUnverified,
+        via: "app_post".into(),
+        message: format!("Pressed `{}` via WM_KEYDOWN/WM_KEYUP.", params.key),
+        window_id: hwnd_to_i64(hwnd),
+        pre_action_tree_hash: pre_hash,
+        allow_hash_verification: true,
+        settle_after_action: false,
+    })
+}
+
+pub fn set_value(
+    params: &SetValueParams,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    let _com = ComGuard::init()?;
+    let (cached, rec) = require_cached_element(
+        session,
+        &params.app,
+        params.window_id,
+        Some(params.element_index),
+        params.element_id.as_deref(),
+    )?;
+    assert_input_allowed_for_pid(cached.pid)?;
+    let (uia, req) = create_uia_and_cache()?;
+    let el = find_live_element(&uia, &req, &rec)?;
+
+    if let Ok(vp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
+        let is_ro = unsafe { vp.CurrentIsReadOnly() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        if is_ro {
+            return Err(DesktopError::disabled(format!(
+                "Element [{}] is read-only",
+                rec.index
+            )));
+        }
+        let bstr = BSTR::from(params.value.as_str());
+        unsafe { vp.SetValue(&bstr) }
+            .map_err(|e| DesktopError::uncertain(format!("ValuePattern.SetValue failed: {e}")))?;
+
+        let deadline = Instant::now() + Duration::from_millis(600);
+        loop {
+            if let Ok(cur) = unsafe { vp.CurrentValue() } {
+                if cur == params.value {
+                    return Ok(ActionReceipt {
+                        delivery: DeliveryStatus::DeliveredVerified,
+                        via: "uia_value".into(),
+                        message: format!("Set and verified value on [{}] {}.", rec.index, rec.role),
+                        window_id: cached.window_id,
+                        pre_action_tree_hash: None,
+                        allow_hash_verification: false,
+                        settle_after_action: false,
+                    });
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(DesktopError::uncertain(format!(
+                    "Value write on [{}] {} could not be verified within 600ms; inspect state before retrying.",
+                    rec.index, rec.role
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    if let Ok(rp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) } {
+        let num = params.value.trim().parse::<f64>().map_err(|_| {
+            DesktopError::invalid_args(format!(
+                "Element [{}] expects a numeric value for RangeValuePattern",
+                rec.index
+            ))
+        })?;
+        unsafe { rp.SetValue(num) }
+            .map_err(|e| DesktopError::uncertain(format!("RangeValuePattern.SetValue failed: {e}")))?;
+        let actual = unsafe { rp.CurrentValue() }.unwrap_or(f64::NAN);
+        if (actual - num).abs() < 1e-3 {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredVerified,
+                via: "uia_range_value".into(),
+                message: format!("Set and verified range value {num} on [{}].", rec.index),
+                window_id: cached.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+        return Err(DesktopError::uncertain(
+            "Range value write did not match read-back; observe before retrying.",
+        ));
+    }
+
+    Err(DesktopError::not_supported(format!(
+        "Element [{}] ({}) does not expose ValuePattern or RangeValuePattern",
+        rec.index, rec.role
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_win(pid: u32, exe_stem: &str, title: &str, focused: bool) -> RawWindow {
+        RawWindow {
+            hwnd: HWND(pid as usize as *mut c_void),
+            pid,
+            title: title.to_string(),
+            class_name: String::new(),
+            exe_name: format!("{exe_stem}.exe"),
+            exe_stem: exe_stem.to_string(),
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            is_focused: focused,
+            is_minimized: false,
+            is_maximized: false,
+            owner: HWND(std::ptr::null_mut()),
+            is_taskbar: false,
+            taskbar_label: None,
+            display_id: Some("display-1".into()),
+            scale_factor: Some(1.0),
+        }
+    }
+
+    #[test]
+    fn match_app_tier_prefers_exact_exe_over_focused_browser_title() {
+        let chrome = mk_win(100, "chrome", "paulwongkwan/Waystone - Google Chrome", true);
+        let waystone = mk_win(200, "waystone", "Waystone", false);
+
+        let chrome_tier = match_app_tier(&chrome, "waystone").unwrap();
+        let waystone_tier = match_app_tier(&waystone, "waystone").unwrap();
+
+        assert!(waystone_tier > chrome_tier);
+        assert!(rank_matched_window(&waystone, waystone_tier) > rank_matched_window(&chrome, chrome_tier));
+    }
+
+    #[test]
+    fn list_windows_isolates_top_tier_pid_and_drops_tiny_helpers() {
+        let main_ws = mk_win(200, "waystone", "Waystone", true);
+        let mut tiny_helper = mk_win(200, "waystone", "", false);
+        tiny_helper.hwnd = HWND(201usize as *mut c_void);
+        tiny_helper.bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 22.0,
+            height: 22.0,
+        };
+        let chrome = mk_win(100, "chrome", "Privacy Policy — Waystone - Google Chrome", false);
+
+        let wins = filter_list_windows(vec![chrome, tiny_helper, main_ws], "waystone", None, &[]);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].pid, 200);
+    }
+
+    #[test]
+    fn lookup_cached_element_separates_invalid_index_and_supports_element_id() {
+        let store = SessionStore::new();
+        assert!(store.get_by_window_id(456).is_none());
+
+        let state = CachedAppState {
+            app_key: "waystone".into(),
+            app_name: "waystone".into(),
+            pid: 123,
+            window_id: 456,
+            window_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            image_meta: None,
+            elements: vec![ElementRecord {
+                index: 25,
+                element_id: "rt:42.456.4".into(),
+                runtime_id: vec![42, 456, 4],
+                automation_id: String::new(),
+                name: "Settings".into(),
+                name_digest: name_digest("Settings"),
+                role: "TabItem".into(),
+                class_name: String::new(),
+                value: None,
+                is_enabled: true,
+                is_focused: false,
+                is_password: false,
+                toggle_state: None,
+                native_hwnd: 0,
+                window_hwnd: 456,
+                bounds: None,
+                actions: vec!["invoke".into()],
+            }],
+            tree_hash: 1,
+            ax_valid: true,
+            updated_at: Instant::now(),
+        };
+        store.put(state);
+        let cached = store.get_by_window_id(456).unwrap();
+
+        let err0 = lookup_cached_element(&cached, "waystone", Some(0), None).unwrap_err();
+        assert_eq!(err0.code, crate::model::ErrorCode::InvalidIndex);
+        let err_big = lookup_cached_element(&cached, "waystone", Some(999999), None).unwrap_err();
+        assert_eq!(err_big.code, crate::model::ErrorCode::InvalidIndex);
+
+        let by_id = lookup_cached_element(&cached, "waystone", None, Some("rt:42.456.4")).unwrap();
+        assert_eq!(by_id.index, 25);
+        assert_eq!(by_id.name, "Settings");
+
+        // Stale element_id with valid element_index falls back to index cleanly.
+        let fallback =
+            lookup_cached_element(&cached, "waystone", Some(25), Some("rt:stale.999")).unwrap();
+        assert_eq!(fallback.index, 25);
+        assert_eq!(fallback.name, "Settings");
+
+        // Unknown app returns AppNotFound consistently in require_cached_element.
+        let err_app =
+            require_cached_element(&store, "NoSuchAppXYZ123", None, Some(1), None).unwrap_err();
+        assert_eq!(err_app.code, crate::model::ErrorCode::AppNotFound);
+    }
+
+    #[test]
+    fn non_clickable_containers_including_scrollable_document_are_rejected() {
+        for role in ["Document", "Pane", "List", "Window", "Text"] {
+            assert!(is_non_clickable_role(role), "{role} should be non-clickable");
+        }
+        assert!(!has_clickable_action(&["scroll".into()]));
+        assert!(has_clickable_action(&["invoke".into()]));
+        assert!(has_clickable_action(&["toggle".into()]));
+        assert!(has_clickable_action(&["select".into()]));
+    }
+
+    #[test]
+    fn scroll_rejects_zero_or_negative_pages() {
+        let store = SessionStore::new();
+        let cfg = DesktopConfig::default();
+        for bad in [0.0, -1.0, f64::NAN] {
+            let err = scroll(
+                &ScrollParams {
+                    app: "waystone".into(),
+                    window_id: None,
+                    element_index: None,
+                    element_id: None,
+                    x: Some(100.0),
+                    y: Some(100.0),
+                    coord_space: crate::model::CoordSpace::Window,
+                    screenshot_id: None,
+                    direction: "down".into(),
+                    pages: bad,
+                },
+                &cfg,
+                &store,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, crate::model::ErrorCode::InvalidArgs);
+        }
+    }
+
+    #[test]
+    fn list_windows_excludes_workerw_and_taskbar_for_explorer_but_allows_taskbar_query() {
+        let mut progman = mk_win(100, "explorer", "Program Manager", false);
+        progman.class_name = "Progman".into();
+        let mut workerw = mk_win(100, "explorer", "", false);
+        workerw.hwnd = HWND(101usize as *mut c_void);
+        workerw.class_name = "WorkerW".into();
+        let mut taskbar = mk_win(100, "explorer", "", false);
+        taskbar.hwnd = HWND(102usize as *mut c_void);
+        taskbar.class_name = "Shell_TrayWnd".into();
+        taskbar.is_taskbar = true;
+        taskbar.taskbar_label = Some("Taskbar".into());
+
+        let exp_wins = filter_list_windows(
+            vec![progman.clone(), workerw.clone(), taskbar.clone()],
+            "explorer",
+            None,
+            &[],
+        );
+        assert_eq!(exp_wins.len(), 1);
+        assert_eq!(exp_wins[0].title, "Program Manager");
+
+        let tb_wins = filter_list_windows(vec![progman, workerw, taskbar], "Taskbar", None, &[]);
+        assert_eq!(tb_wins.len(), 1);
+        assert_eq!(tb_wins[0].title, "Taskbar");
+    }
+
+    #[test]
+    fn matches_inserted_text_detects_dropped_newlines_and_emoji_while_accepting_valid_inserts() {
+        assert!(matches_inserted_text("", "git", "git"));
+        assert!(matches_inserted_text("git", "git 測試 👍", " 測試 👍"));
+        assert!(!matches_inserted_text("git", "git 測試 ", " 測試 👍"));
+        assert!(matches_inserted_text("", "A\nB", "A\nB"));
+        assert!(matches_inserted_text("", "A\r\nB", "A\nB"));
+        assert!(!matches_inserted_text("", "AB", "A\nB"));
+        let long_x = "x".repeat(300);
+        assert!(matches_inserted_text("", &long_x, &long_x));
+        let appended = format!("{long_x}{}", "y".repeat(60));
+        assert!(matches_inserted_text(&long_x, &appended, &"y".repeat(60)));
+        assert!(!matches_inserted_text("abc", "abc", "x"));
+        assert!(!matches_inserted_text("", "", ""));
+    }
+
+    #[test]
+    fn map_virtual_screen_point_handles_negative_and_multi_monitor_coords() {
+        // Two 1920x1080 monitors: left at (-1920, -200), primary at (0, 0), right at (1920, 0)
+        // Virtual desktop: vx=-1920, vy=-200, vw=5760, vh=1280
+        let vx = -1920;
+        let vy = -200;
+        let vw = 5760;
+        let vh = 1280;
+        for (sx, sy) in [(-1920, -200), (-960, 400), (0, 0), (1920, 500), (3839, 1079)] {
+            let (ax, ay) = map_virtual_screen_point(sx, sy, vx, vy, vw, vh);
+            assert!((0..=65535).contains(&ax));
+            assert!((0..=65535).contains(&ay));
+            let rx = vx + ((ax as i64 * vw as i64) / 65536) as i32;
+            let ry = vy + ((ay as i64 * vh as i64) / 65536) as i32;
+            assert_eq!(rx, sx, "x mismatch for ({sx}, {sy}) -> ax={ax}");
+            assert_eq!(ry, sy, "y mismatch for ({sx}, {sy}) -> ay={ay}");
+        }
+    }
+
+    #[test]
+    fn filter_list_windows_filters_by_display_id_and_primary() {
+        let mut w1 = mk_win(200, "waystone", "Main", true);
+        w1.display_id = Some("display-1".into());
+        let mut w2 = mk_win(200, "waystone", "Secondary", false);
+        w2.hwnd = HWND(201usize as *mut c_void);
+        w2.display_id = Some("display-2".into());
+
+        let displays = vec![
+            DisplayInfo {
+                id: "display-1".into(),
+                name: r"\\.\DISPLAY1".into(),
+                index: 1,
+                is_primary: true,
+                bounds: Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 },
+                work_area: Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 },
+                dpi_x: 96,
+                dpi_y: 96,
+                scale_factor: 1.0,
+            },
+            DisplayInfo {
+                id: "display-2".into(),
+                name: r"\\.\DISPLAY2".into(),
+                index: 2,
+                is_primary: false,
+                bounds: Rect { x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
+                work_area: Rect { x: -1920.0, y: 0.0, width: 1920.0, height: 1040.0 },
+                dpi_x: 144,
+                dpi_y: 144,
+                scale_factor: 1.5,
+            },
+        ];
+
+        let primary = filter_list_windows(vec![w1.clone(), w2.clone()], "waystone", Some("primary"), &displays);
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].title, "Main");
+
+        let d2 = filter_list_windows(vec![w1, w2], "waystone", Some("display-2"), &displays);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].title, "Secondary");
+    }
+
+    #[test]
+    fn is_chromium_window_matches_chromium_apps_only() {
+        assert!(is_chromium_window("chrome", "Chrome_WidgetWin_1"));
+        assert!(is_chromium_window("msedge", "Chrome_WidgetWin_1"));
+        assert!(is_chromium_window("anything", "Chrome_WidgetWin_1"));
+        assert!(is_chromium_window("brave", "CustomClass"));
+        assert!(!is_chromium_window("waystone", "SlintWindow"));
+        assert!(!is_chromium_window("notepad", "Notepad"));
+    }
+
+    #[test]
+    fn live_windows_list_displays_returns_primary_and_valid_bounds() {
+        let layout = list_displays().unwrap();
+        assert!(!layout.displays.is_empty());
+        assert!(layout.displays.iter().any(|d| d.is_primary));
+        assert!(layout.virtual_bounds.width > 0.0 && layout.virtual_bounds.height > 0.0);
+        for d in &layout.displays {
+            assert!(d.bounds.width > 0.0 && d.bounds.height > 0.0);
+            assert!(d.scale_factor > 0.0);
+        }
+    }
+}

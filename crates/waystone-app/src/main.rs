@@ -6,7 +6,7 @@ mod stdio_bridge;
 mod tray;
 mod updater;
 
-pub const CURRENT_RELEASE_VERSION: &str = "0.1.0-beta.12";
+pub const CURRENT_RELEASE_VERSION: &str = waystone_core::WAYSTONE_RELEASE_VERSION;
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -19,6 +19,12 @@ use waystone_skills::{
 
 fn main() -> Result<()> {
     install_panic_hook();
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("gui");
     let port_override = args

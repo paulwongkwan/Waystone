@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Version = "0.1.0-beta.12",
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
     [switch]$SkipBuild
 )
 
@@ -8,15 +10,26 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
+$TargetTriple = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { $null }
+
 if (-not $SkipBuild) {
-    Write-Host "Building Waystone release binary..."
-    cargo build --release
+    if ($TargetTriple) {
+        Write-Host "Building Waystone release binary ($TargetTriple)..."
+        cargo build --release --target $TargetTriple
+    } else {
+        Write-Host "Building Waystone release binary..."
+        cargo build --release
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed with exit code $LASTEXITCODE"
     }
 }
 
-$ExePath = Join-Path $RepoRoot "target\release\waystone.exe"
+$ExePath = if ($TargetTriple) {
+    Join-Path $RepoRoot "target\$TargetTriple\release\waystone.exe"
+} else {
+    Join-Path $RepoRoot "target\release\waystone.exe"
+}
 if (-not (Test-Path $ExePath)) {
     throw "Release binary not found at $ExePath"
 }
@@ -44,19 +57,19 @@ $DistDir = Join-Path $RepoRoot "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $IssPath = Join-Path $RepoRoot "installer\waystone.iss"
-Write-Host "Compiling installer with $IsccPath (Version=$Version)..."
-& $IsccPath "/DMyAppVersion=$Version" $IssPath
+Write-Host "Compiling installer with $IsccPath (Version=$Version, Arch=$Arch)..."
+& $IsccPath "/DMyAppVersion=$Version" "/DMyAppArch=$Arch" "/DMyAppExe=$ExePath" $IssPath
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC.exe failed with exit code $LASTEXITCODE"
 }
 
-$SetupName = "Waystone-$Version-x64-setup.exe"
+$SetupName = "Waystone-$Version-$Arch-setup.exe"
 $SetupPath = Join-Path $DistDir $SetupName
 if (-not (Test-Path $SetupPath)) {
     throw "Expected installer not created at $SetupPath"
 }
 
-$PortableName = "Waystone-$Version-x64-portable.zip"
+$PortableName = "Waystone-$Version-$Arch-portable.zip"
 $PortablePath = Join-Path $DistDir $PortableName
 if (Test-Path $PortablePath) {
     Remove-Item -Force $PortablePath

@@ -326,7 +326,9 @@ pub fn run_gui(
                         || r.description.to_lowercase().contains(&search);
                     let matches_kind = match kind.as_str() {
                         "Local (npx/uvx)" => {
-                            r.runtime_label == "Stdio (npx/uvx)" || r.runtime_label == "Stdio"
+                            r.runtime_label == "Stdio (npx/uvx)"
+                                || r.runtime_label == "Stdio"
+                                || r.runtime_label == "Built-in"
                         }
                         "Remote / OAuth" => r.runtime_label == "Remote",
                         "Custom" => r.custom,
@@ -1998,6 +2000,54 @@ pub fn run_gui(
 
     {
         let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_desktop_global_input(move |enabled| {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let zh_hk = is_zh_hk(&gw.config_snapshot().language);
+            let res = gw.update_config(|cfg| {
+                let entry = cfg.plugins.entry("desktop-pilot".to_string()).or_default();
+                entry.env.insert(
+                    "WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT".to_string(),
+                    if enabled { "1" } else { "0" }.to_string(),
+                );
+            });
+            match res {
+                Ok(_) => {
+                    w.set_selected_plugin_desktop_global_input(enabled);
+                    w.set_banner_is_error(false);
+                    w.set_status_banner(
+                        if zh_hk {
+                            if enabled {
+                                "已啟用 Desktop Pilot 全域實體滑鼠與快捷鍵（立即生效）"
+                            } else {
+                                "已停用 Desktop Pilot 全域實體滑鼠與快捷鍵（立即生效）"
+                            }
+                        } else if enabled {
+                            "Desktop Pilot Global Physical Input & Shortcuts enabled (active immediately)"
+                        } else {
+                            "Desktop Pilot Global Physical Input & Shortcuts disabled (active immediately)"
+                        }
+                        .into(),
+                    );
+                }
+                Err(e) => {
+                    w.set_selected_plugin_desktop_global_input(!enabled);
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(
+                        if zh_hk {
+                            format!("無法儲存 Desktop Pilot 設定：{e}")
+                        } else {
+                            format!("Failed to save Desktop Pilot setting: {e}")
+                        }
+                        .into(),
+                    );
+                }
+            }
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
         let rt = rt_handle.clone();
         let pending_cfg = Arc::clone(&pending_enable_plugin);
         let rp = refresh_plugins.clone();
@@ -3560,7 +3610,21 @@ fn open_plugin_config_drawer(
     w.set_selected_plugin_is_google_oauth(is_oauth && pid.starts_with("google-"));
     w.set_selected_plugin_auth_required_to_add(for_add);
     w.set_selected_plugin_google_json_input("".into());
+    let desktop_global_input = gw
+        .config_snapshot()
+        .plugins
+        .get("desktop-pilot")
+        .and_then(|p| p.env.get("WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true);
     w.set_selected_plugin_is_filesystem(pid == "filesystem");
+    w.set_selected_plugin_is_desktop_pilot(pid == "desktop-pilot");
+    w.set_selected_plugin_desktop_global_input(desktop_global_input);
     w.set_selected_plugin_oauth_client_id(existing_oauth_cid.into());
     w.set_selected_plugin_oauth_client_secret("".into());
     w.set_selected_plugin_secret_input("".into());

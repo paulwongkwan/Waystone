@@ -19,6 +19,7 @@ rand.workspace = true
 which.workspace = true
 tracing.workspace = true
 waystone-core = { path = "../waystone-core" }
+waystone-desktop = { path = "../waystone-desktop" }
 waystone-skills = { path = "../waystone-skills" }
 
 [target.'cfg(windows)'.dependencies]

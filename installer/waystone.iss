@@ -1,6 +1,12 @@
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0-beta.12"
 #endif
+#ifndef MyAppArch
+  #define MyAppArch "x64"
+#endif
+#ifndef MyAppExe
+  #define MyAppExe "..\target\release\waystone.exe"
+#endif
 
 [Setup]
 AppId={{8F6E2A5C-4D91-4B3C-A7E9-5F0218C9D4A1}
@@ -16,10 +22,15 @@ DefaultGroupName=Waystone
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+#if MyAppArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 OutputDir=..\dist
-OutputBaseFilename=Waystone-{#MyAppVersion}-x64-setup
+OutputBaseFilename=Waystone-{#MyAppVersion}-{#MyAppArch}-setup
 SetupIconFile=..\assets\waystone.ico
 UninstallDisplayIcon={app}\waystone.exe
 Compression=lzma2/max
@@ -37,7 +48,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "startup"; Description: "Start Waystone minimized to system tray on Windows sign-in"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\waystone.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.zh-HK.md"; DestDir: "{app}"; Flags: ignoreversion
 

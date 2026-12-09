@@ -17,7 +17,7 @@ reqwest.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-slint = { version = "1.14", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std"] }
+slint = { version = "1.14", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std", "accessibility"] }
 waystone-core = { path = "../waystone-core" }
 waystone-skills = { path = "../waystone-skills" }
 waystone-mcp = { path = "../waystone-mcp" }

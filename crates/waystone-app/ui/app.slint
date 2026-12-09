@@ -105,6 +105,10 @@ component NavItem inherits Rectangle {
 
     height: 38px;
     border-radius: 8px;
+    accessible-role: tab;
+    accessible-label: root.count-text != "" ? (root.label + " (" + root.count-text + ")") : root.label;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
     background: active
         ? (is-dark ? #1b2436 : #e2e8f0)
         : (touch.has-hover ? (is-dark ? #161d2b : #eef2f6) : transparent);
@@ -229,6 +233,7 @@ component PluginIcon inherits Rectangle {
             : plugin-id == "paypal" ? @image-url("../../../assets/plugin-icons/paypal.svg")
             : plugin-id == "square" ? @image-url("../../../assets/plugin-icons/square.svg")
             : plugin-id == "gflow" ? @image-url("../../../assets/plugin-icons/gflow.svg")
+            : plugin-id == "desktop-pilot" ? @image-url("../../../assets/plugin-icons/desktop-pilot.svg")
             : @image-url("../../../assets/plugin-icons/custom.svg");
     }
 }
@@ -242,6 +247,10 @@ component FilterChip inherits Rectangle {
     height: 28px;
     border-radius: 14px;
     border-width: 1px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
     border-color: selected
         ? #3b82f6
         : (chip-touch.has-hover ? (is-dark ? #475569 : #94a3b8) : (is-dark ? #263147 : #cbd5e1));
@@ -285,6 +294,10 @@ component SegmentedTransport inherits Rectangle {
 
         Rectangle {
             border-radius: 5px;
+            accessible-role: button;
+            accessible-label: "Streamable HTTP";
+            accessible-checked: transport == "http";
+            accessible-action-default => { root.select-transport("http"); }
             background: transport == "http"
                 ? (is-dark ? #2563eb : #2563eb)
                 : (http-touch.has-hover ? (is-dark ? #1a2335 : #e2e8f0) : transparent);
@@ -306,6 +319,10 @@ component SegmentedTransport inherits Rectangle {
 
         Rectangle {
             border-radius: 5px;
+            accessible-role: button;
+            accessible-label: "Stdio";
+            accessible-checked: transport == "stdio";
+            accessible-action-default => { root.select-transport("stdio"); }
             background: transport == "stdio"
                 ? (is-dark ? #2563eb : #2563eb)
                 : (stdio-touch.has-hover ? (is-dark ? #1a2335 : #e2e8f0) : transparent);
@@ -442,6 +459,8 @@ component PluginConfigDrawer inherits Rectangle {
     in property <bool> is-google-oauth: false;
     in property <bool> auth-required-to-add: false;
     in property <bool> is-filesystem;
+    in property <bool> is-desktop-pilot: false;
+    in-out property <bool> desktop-global-input: true;
     in-out property <string> oauth-client-id-input;
     in-out property <string> oauth-client-secret-input;
     in-out property <string> google-json-input;
@@ -469,6 +488,7 @@ component PluginConfigDrawer inherits Rectangle {
     callback add-oauth-account(string, string);
     callback close-clicked();
     callback open-url-clicked(string);
+    callback toggle-desktop-global-input(bool);
 
     property <bool> compact-config: root.window-width < 880px;
 
@@ -792,6 +812,24 @@ component PluginConfigDrawer inherits Rectangle {
                     min-width: 0px;
                     placeholder-text: (Tr.is-macos || Tr.is-linux) ? (Tr.zh-hk ? "例如 ~/Projects" : "e.g. ~/Projects") : (Tr.zh-hk ? "例如 C:\\Projects;D:\\Docs" : "e.g. C:\\Projects;D:\\Docs");
                     text <=> root.dirs-input;
+                }
+            }
+
+            if root.is-desktop-pilot : VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 4px;
+                Switch {
+                    checked <=> root.desktop-global-input;
+                    text: Tr.zh-hk ? "啟用全域實體滑鼠與快捷鍵" : "Global Physical Input & Shortcuts";
+                    toggled => { root.toggle-desktop-global-input(self.checked); }
+                }
+                Text {
+                    text: Tr.zh-hk
+                        ? "允許將視窗帶到最前、執行座標點擊及發送快捷鍵（如 Ctrl+L）。變更會立即生效，無須重新啟動。"
+                        : "Allows foreground window activation, coordinate/fallback clicks, and keyboard shortcuts (e.g. Ctrl+L). Takes effect immediately without restarting.";
+                    font-size: 11px;
+                    color: root.text-muted;
+                    wrap: word-wrap;
                 }
             }
 
@@ -1346,6 +1384,7 @@ component PluginAuthActions inherits VerticalLayout {
     callback start-plugin-oauth(string);
     callback sign-out-plugin-oauth(string);
     callback open-plugin-config(string);
+    callback toggle-desktop-global-input(bool);
 
     property <bool> split-oauth: root.ultra-compact && root.is-my-catalog && root.p.requires-oauth && root.p.oauth-signed-in;
 
@@ -1671,6 +1710,7 @@ component PluginServerCard inherits Rectangle {
     callback start-plugin-oauth(string);
     callback sign-out-plugin-oauth(string);
     callback open-plugin-config(string);
+    callback toggle-desktop-global-input(bool);
     callback refresh-plugin-tools(string);
     callback inspect-plugin-tools(string);
     callback open-skill-link(string);
@@ -1806,6 +1846,7 @@ component PluginServerCard inherits Rectangle {
                 if !root.is-my-catalog : Switch {
                     checked: p.enabled;
                     text: p.enabled ? (Tr.zh-hk ? "已加入" : "Added") : (Tr.zh-hk ? "加入" : "Add");
+                    accessible-label: p.name + " " + (p.enabled ? "Enabled" : "Add");
                     toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
                 }
                 if root.is-my-catalog : Rectangle {
@@ -1813,6 +1854,9 @@ component PluginServerCard inherits Rectangle {
                     height: 28px;
                     border-radius: 7px;
                     border-width: 1px;
+                    accessible-role: button;
+                    accessible-label: "Remove " + p.name;
+                    accessible-action-default => { root.toggle-plugin-enabled(p.id, false); }
                     border-color: dismiss-touch.has-hover ? root.err-fg : root.card-border;
                     background: dismiss-touch.has-hover ? root.err-bg : transparent;
                     Text {
@@ -2389,6 +2433,8 @@ export component WaystoneWindow inherits Window {
     in-out property <bool> selected-plugin-is-google-oauth: false;
     in-out property <bool> selected-plugin-auth-required-to-add: false;
     in-out property <bool> selected-plugin-is-filesystem: false;
+    in-out property <bool> selected-plugin-is-desktop-pilot: false;
+    in-out property <bool> selected-plugin-desktop-global-input: true;
     in-out property <string> selected-plugin-oauth-client-id: "";
     in-out property <string> selected-plugin-oauth-client-secret: "";
     in-out property <string> selected-plugin-google-json-input: "";
@@ -2524,6 +2570,7 @@ export component WaystoneWindow inherits Window {
     callback start-plugin-oauth(string);
     callback sign-out-plugin-oauth(string);
     callback open-plugin-config(string);
+    callback toggle-desktop-global-input(bool);
     callback save-plugin-config(string, string, string, string, string, string, string, bool);
     callback confirm-plugin-auth-add(string);
     callback configure-plugin-auth-add(string);
@@ -2919,6 +2966,9 @@ export component WaystoneWindow inherits Window {
                     is-google-oauth: root.selected-plugin-is-google-oauth;
                     auth-required-to-add: root.selected-plugin-auth-required-to-add;
                     is-filesystem: root.selected-plugin-is-filesystem;
+                    is-desktop-pilot: root.selected-plugin-is-desktop-pilot;
+                    desktop-global-input <=> root.selected-plugin-desktop-global-input;
+                    toggle-desktop-global-input(en) => { root.toggle-desktop-global-input(en); }
                     oauth-client-id-input <=> root.selected-plugin-oauth-client-id;
                     oauth-client-secret-input <=> root.selected-plugin-oauth-client-secret;
                     google-json-input <=> root.selected-plugin-google-json-input;
@@ -4007,6 +4057,9 @@ export component WaystoneWindow inherits Window {
                                     property <bool> is-selected: s.qualified-name == root.selected-skill-qname;
                                     border-radius: 9px;
                                     border-width: 1px;
+                                    accessible-role: button;
+                                    accessible-label: s.name;
+                                    accessible-action-default => { root.select-skill(s.qualified-name); }
                                     border-color: is-selected
                                         ? root.accent-blue
                                         : (skill-touch.has-hover ? (root.is-dark ? #3b4b6b : #94a3b8) : root.card-border);

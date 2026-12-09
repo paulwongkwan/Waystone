@@ -48,6 +48,43 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
+fn is_stop_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "the"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "to"
+            | "for"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "with"
+            | "and"
+            | "or"
+            | "not"
+            | "no"
+            | "none"
+            | "nothing"
+            | "match"
+            | "matches"
+            | "matching"
+            | "please"
+            | "can"
+            | "you"
+            | "this"
+            | "that"
+            | "it"
+            | "all"
+    )
+}
+
 /// Pure-Rust hybrid BM25 + exact/prefix boost + trigram similarity ranker.
 /// Ties are broken deterministically on `id ASC`.
 pub fn rank_documents(
@@ -71,6 +108,14 @@ pub fn rank_documents(
 
     let q_lower = trimmed.to_lowercase();
     let q_tokens = tokenize(trimmed);
+    let meaningful_tokens: Vec<&String> = {
+        let non_stop: Vec<&String> = q_tokens.iter().filter(|t| !is_stop_word(t)).collect();
+        if non_stop.is_empty() {
+            q_tokens.iter().collect()
+        } else {
+            non_stop
+        }
+    };
     let q_trigrams = trigrams(&q_lower);
     let n_docs = docs.len().max(1) as f64;
 
@@ -107,6 +152,7 @@ pub fn rank_documents(
         }
 
         let mut score = 0.0;
+        let mut matched_meaningful = 0usize;
         for qt in &q_tokens {
             let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
             if tf > 0.0 {
@@ -114,6 +160,9 @@ pub fn rank_documents(
                 let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
                 let bm25 = idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl))));
                 score += bm25;
+                if meaningful_tokens.iter().any(|m| m.as_str() == qt.as_str()) {
+                    matched_meaningful += 1;
+                }
             }
         }
 
@@ -127,6 +176,13 @@ pub fn rank_documents(
             score += 4.5;
         } else if desc_lower.contains(&q_lower) {
             score += 2.0;
+        } else {
+            for mt in &meaningful_tokens {
+                if name_lower.contains(mt.as_str()) || id_lower.contains(mt.as_str()) {
+                    matched_meaningful += 1;
+                    score += 0.75;
+                }
+            }
         }
 
         let sim = jaccard(&q_trigrams, &trigrams(&name_lower));
@@ -134,7 +190,8 @@ pub fn rank_documents(
             score += sim * 2.5;
         }
 
-        if score > 0.0 {
+        let has_strong_match = matched_meaningful > 0 || (sim > 0.25 && score >= 0.5);
+        if has_strong_match && score > 0.0 {
             hits.push(SearchHit {
                 id: d.id.to_string(),
                 score,
@@ -178,5 +235,14 @@ mod tests {
         let hits = rank_documents("git diff", &docs, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "git__git_diff");
+
+        let noise_docs = vec![SearchCandidate {
+            id: "gflow__gflow_character_create",
+            name: "gflow_character_create",
+            description: "Nothing is generated: spends no credits.",
+            tags: &[],
+        }];
+        let noise_hits = rank_documents("zzzzqqqq nothing matches", &noise_docs, 10);
+        assert!(noise_hits.is_empty(), "Expected 0 hits for nonsense query, got {noise_hits:?}");
     }
 }
