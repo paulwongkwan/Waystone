@@ -53,12 +53,12 @@ jobs:
         shell: pwsh
         run: |
           $expected = "${{ steps.meta.outputs.version }}"
-          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
-          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
-            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          $coreLib = Get-Content -Raw "crates/waystone-core/src/lib.rs"
+          if ($coreLib -notmatch 'pub const WAYSTONE_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "WAYSTONE_RELEASE_VERSION not found in crates/waystone-core/src/lib.rs"
           }
           if ($Matches[1] -ne $expected) {
-            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+            throw "Version mismatch: waystone-core/src/lib.rs has '$($Matches[1])' but tag is '$expected'"
           }
 
       - name: Verify Clippy & Tests
@@ -114,12 +114,12 @@ jobs:
         shell: pwsh
         run: |
           $expected = "${{ steps.meta.outputs.version }}"
-          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
-          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
-            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          $coreLib = Get-Content -Raw "crates/waystone-core/src/lib.rs"
+          if ($coreLib -notmatch 'pub const WAYSTONE_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "WAYSTONE_RELEASE_VERSION not found in crates/waystone-core/src/lib.rs"
           }
           if ($Matches[1] -ne $expected) {
-            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+            throw "Version mismatch: waystone-core/src/lib.rs has '$($Matches[1])' but tag is '$expected'"
           }
 
       - name: Verify Clippy & Tests
@@ -167,12 +167,12 @@ jobs:
         shell: pwsh
         run: |
           $expected = "${{ steps.meta.outputs.version }}"
-          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
-          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
-            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          $coreLib = Get-Content -Raw "crates/waystone-core/src/lib.rs"
+          if ($coreLib -notmatch 'pub const WAYSTONE_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "WAYSTONE_RELEASE_VERSION not found in crates/waystone-core/src/lib.rs"
           }
           if ($Matches[1] -ne $expected) {
-            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+            throw "Version mismatch: waystone-core/src/lib.rs has '$($Matches[1])' but tag is '$expected'"
           }
 
       - name: Verify Clippy & Tests
@@ -219,12 +219,12 @@ jobs:
         shell: pwsh
         run: |
           $expected = "${{ steps.meta.outputs.version }}"
-          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
-          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
-            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          $coreLib = Get-Content -Raw "crates/waystone-core/src/lib.rs"
+          if ($coreLib -notmatch 'pub const WAYSTONE_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "WAYSTONE_RELEASE_VERSION not found in crates/waystone-core/src/lib.rs"
           }
           if ($Matches[1] -ne $expected) {
-            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+            throw "Version mismatch: waystone-core/src/lib.rs has '$($Matches[1])' but tag is '$expected'"
           }
 
       - name: Verify Clippy & Tests
@@ -273,12 +273,12 @@ jobs:
         shell: pwsh
         run: |
           $expected = "${{ steps.meta.outputs.version }}"
-          $mainRs = Get-Content -Raw "crates/waystone-app/src/main.rs"
-          if ($mainRs -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
-            throw "CURRENT_RELEASE_VERSION not found in main.rs"
+          $coreLib = Get-Content -Raw "crates/waystone-core/src/lib.rs"
+          if ($coreLib -notmatch 'pub const WAYSTONE_RELEASE_VERSION: &str = "([^"]+)";') {
+            throw "WAYSTONE_RELEASE_VERSION not found in crates/waystone-core/src/lib.rs"
           }
           if ($Matches[1] -ne $expected) {
-            throw "Version mismatch: main.rs has '$($Matches[1])' but tag is '$expected'"
+            throw "Version mismatch: waystone-core/src/lib.rs has '$($Matches[1])' but tag is '$expected'"
           }
 
       - name: Verify Clippy & Tests
