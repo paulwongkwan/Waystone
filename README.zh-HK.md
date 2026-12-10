@@ -32,7 +32,7 @@ Waystone 為 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon）** �
 
 | 沒有閘道時的常見痛點 | 使用 Waystone MCP Gateway 後 |
 | :--- | :--- |
-| **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **按需探索（`search_tools` / `search_skills`）** — 用戶端只載入 6 個精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 混合搜尋即時取用真正需要的工具。 |
+| **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **按需探索（`search_tools` + `load_skill`）** — 用戶端只載入 5 個預設自動放行的精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 混合搜尋即時取用真正需要的工具與技能。 |
 | **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 28 個官方及內置 MCP 伺服器與自訂伺服器，一鍵連接多達 **19 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
 | **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
 | **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI**、**macOS 鑰匙圈 AES-256-GCM** 或 **Linux 密鑰服務 + AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
@@ -78,7 +78,7 @@ flowchart LR
     end
 
     subgraph GW["Waystone 閘道 (127.0.0.1:18964/mcp 及 stdio)"]
-        DISC["search_tools 及 search_skills<br/>(BM25 + SQLite FTS5 + list_changed SSE)"]
+        DISC["search_tools 及 load_skill<br/>(BM25 + SQLite FTS5 + list_changed SSE)"]
         SAFE["安全策略、互動審批彈窗<br/>工具測試場及即時日誌"]
         AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI / macOS 鑰匙圈保險庫"]
         PROJ["動態導引監控 (Skill / Rule)<br/>及全代理自動技能投影"]
@@ -401,7 +401,7 @@ Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位�
 
 ### MCP 閘道端點（`POST /mcp` 或 `stdio`）
 
-- **工具與技能 Meta-Tools**：`search_tools`、`call_tool`、`search_skills`、`get_skill`、`add_tool`、`remove_tool`
+- **工具與技能 Meta-Tools（5 個，預設自動放行）**：`search_tools` *（同時搜尋 MCP 工具與技能）*、`call_tool`、`load_skill`、`add_tool`、`remove_tool`
 - **技能協定通道**：`prompts/list`、`prompts/get`、`resources/list`、`resources/read`（支援附屬檔案）、`skills/list`、`skills/get`、`resources/directory/read`（`io.modelcontextprotocol/skills`）
 
 ### Skill Gateway REST API（`http://127.0.0.1:18964/api/skills...`）

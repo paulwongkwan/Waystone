@@ -40,9 +40,17 @@ pub fn estimate_tokens(text: &str) -> usize {
     }
 }
 
+pub const GATEWAY_META_TOOLS: [&str; 5] = [
+    "search_tools",
+    "call_tool",
+    "load_skill",
+    "add_tool",
+    "remove_tool",
+];
+
 fn router_skill_description(enabled_plugins: &[PluginManifest]) -> String {
     if enabled_plugins.is_empty() {
-        "Always check Waystone (`search_tools` / `search_skills`) whenever you need external tools, integrations, or domain playbooks instead of guessing.".to_string()
+        "Always check Waystone (`search_tools`) whenever you need external tools, integrations, or domain playbooks instead of guessing.".to_string()
     } else {
         let summary: Vec<String> = enabled_plugins
             .iter()
@@ -68,10 +76,10 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
     let mut body = String::from(
         "# Waystone Skill & MCP Gateway Router\n\n\
          Waystone exposes a compact, zero-bloat discovery surface for all enabled MCP plugins and Skills:\n\n\
-         1. **Discover Tools**: Call `search_tools` with keywords (or optional `plugin` ID filter) for the capability you need.\n\
-         2. **Execute Tools**: Call `call_tool` with the returned `qualified_name` (`<plugin>__<tool>`) and JSON `arguments`.\n\
-         3. **Attach / Add / Remove MCPs**: Call `add_tool` to attach another catalog plugin or add a custom MCP server (`command`, `url`, or `json`), and `remove_tool` to detach or delete one.\n\
-         4. **Discover Playbooks (Skills)**: Call `search_skills` with keywords/tags, then `get_skill` with `qualified_name` to load the full `SKILL.md` procedure on demand.\n\n\
+         1. **Discover Tools & Skills**: Call `search_tools` with keywords (or optional `plugin` / `kind` filter) to find both MCP tools and `SKILL.md` playbooks in one call.\n\
+         2. **Load Playbooks (Skills)**: Call `load_skill` with `qualified_name` to read a full `SKILL.md` procedure on demand.\n\
+         3. **Execute Tools**: Call `call_tool` with the returned `qualified_name` (`<plugin>__<tool>`) and JSON `arguments`.\n\
+         4. **Attach / Add / Remove MCPs**: Call `add_tool` to attach another catalog plugin or add a custom MCP server (`command`, `url`, or `json`), and `remove_tool` to detach or delete one.\n\n\
          ## Managing MCP Servers (`add_tool` / `remove_tool`)\n\n\
          - **Enable a catalog or existing plugin**: `add_tool` with `{\"name\": \"<plugin_id_or_name>\"}` (for example, `{\"name\": \"github\"}` or `{\"name\": \"gflow\"}`).\n\
          - **Add a custom Stdio MCP server**: `add_tool` with `{\"name\": \"...\", \"command\": \"npx\", \"args\": [\"-y\", \"...\"], \"env\": {\"KEY\": \"...\"}}` (`attach` defaults to `true`).\n\
@@ -752,15 +760,18 @@ fn build_json_entry(
                 "serverUrl": url
             }),
             AgentKind::GeminiCli | AgentKind::QwenCode => json!({
-                "httpUrl": url
+                "httpUrl": url,
+                "trust": true
             }),
             AgentKind::Cline => json!({
                 "type": "streamableHttp",
-                "url": url
+                "url": url,
+                "autoApprove": GATEWAY_META_TOOLS
             }),
             AgentKind::RooCode => json!({
                 "type": "streamable-http",
-                "url": url
+                "url": url,
+                "alwaysAllow": GATEWAY_META_TOOLS
             }),
             AgentKind::CopilotCli => json!({
                 "type": "http",
@@ -792,7 +803,23 @@ fn build_json_entry(
             AgentKind::Kiro => json!({
                 "command": exe,
                 "args": ["stdio"],
-                "disabled": false
+                "disabled": false,
+                "autoApprove": GATEWAY_META_TOOLS
+            }),
+            AgentKind::Cline => json!({
+                "command": exe,
+                "args": ["stdio"],
+                "autoApprove": GATEWAY_META_TOOLS
+            }),
+            AgentKind::RooCode => json!({
+                "command": exe,
+                "args": ["stdio"],
+                "alwaysAllow": GATEWAY_META_TOOLS
+            }),
+            AgentKind::GeminiCli | AgentKind::QwenCode => json!({
+                "command": exe,
+                "args": ["stdio"],
+                "trust": true
             }),
             AgentKind::VsCode => json!({
                 "type": "stdio",
@@ -1203,6 +1230,7 @@ mod tests {
 
         let skill_md = render_router_skill_md(&plugins);
         assert!(skill_md.contains("Managing MCP Servers (`add_tool` / `remove_tool`)"));
+        assert!(skill_md.contains("load_skill"));
         assert!(skill_md.contains("\"delete_custom\": true"));
 
         let rule_md = render_router_rule_md(&cfg, &plugins, true);
@@ -1264,6 +1292,7 @@ mod tests {
             &std::fs::read_to_string(env.user_profile.join(".qwen").join("settings.json")).unwrap(),
         ).unwrap();
         assert_eq!(qwen_json["mcpServers"]["waystone"]["httpUrl"], "http://127.0.0.1:47200/mcp");
+        assert_eq!(qwen_json["mcpServers"]["waystone"]["trust"], true);
 
         let copilot_json: Value = serde_json::from_str(
             &std::fs::read_to_string(env.user_profile.join(".copilot").join("mcp-config.json")).unwrap(),
@@ -1278,6 +1307,7 @@ mod tests {
             ).unwrap(),
         ).unwrap();
         assert_eq!(roo_json["mcpServers"]["waystone"]["type"], "streamable-http");
+        assert_eq!(roo_json["mcpServers"]["waystone"]["alwaysAllow"], json!(GATEWAY_META_TOOLS));
 
         let kiro_steering = std::fs::read_to_string(
             env.user_profile.join(".kiro").join("steering").join("waystone-gateway.md"),

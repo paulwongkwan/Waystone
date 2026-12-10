@@ -4719,10 +4719,9 @@ export component WaystoneWindow inherits Window {
                                         alignment: start;
                                         Badge { text: "search_tools"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         Badge { text: "call_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
+                                        Badge { text: "load_skill"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         Badge { text: "add_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         Badge { text: "remove_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
-                                        Badge { text: "search_skills"; bg: root.neutral-bg; fg: root.neutral-fg; }
-                                        Badge { text: "get_skill"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                     }
                                     if root.width < 900px : VerticalLayout {
                                         vertical-stretch: 0;
@@ -4733,15 +4732,14 @@ export component WaystoneWindow inherits Window {
                                             alignment: start;
                                             Badge { text: "search_tools"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                             Badge { text: "call_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
-                                            Badge { text: "add_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
+                                            Badge { text: "load_skill"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         }
                                         HorizontalLayout {
                                             vertical-stretch: 0;
                                             spacing: 6px;
                                             alignment: start;
+                                            Badge { text: "add_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                             Badge { text: "remove_tool"; bg: root.neutral-bg; fg: root.neutral-fg; }
-                                            Badge { text: "search_skills"; bg: root.neutral-bg; fg: root.neutral-fg; }
-                                            Badge { text: "get_skill"; bg: root.neutral-bg; fg: root.neutral-fg; }
                                         }
                                     }
 

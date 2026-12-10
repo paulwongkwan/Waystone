@@ -62,6 +62,8 @@ pub struct McpToolDef {
     pub description: Option<String>,
     #[serde(default = "default_schema")]
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
 }
 
 fn default_schema() -> Value {

@@ -32,7 +32,7 @@ An **MCP Gateway** is a single local proxy and control plane that sits between y
 
 | Challenge Without a Gateway | With Waystone MCP Gateway |
 | :--- | :--- |
-| **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **On-Demand Discovery (`search_tools` / `search_skills`)** — Clients see just 6 compact meta-tools backed by hybrid **BM25 + SQLite FTS5** search and load schemas only when needed. |
+| **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **On-Demand Discovery (`search_tools` + `load_skill`)** — Clients see just 5 compact, always-allowed meta-tools backed by hybrid **BM25 + SQLite FTS5** search and load schemas or playbooks only when needed. |
 | **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or dynamically via `add_tool`/`remove_tool`) and 1-click connect up to **19 AI clients** (with automatic `.waystone.bak` backups). |
 | **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
 | **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`), **macOS Keychain (AES-256-GCM)**, or **Linux Secret Service + AES-256-GCM**, alongside centralized OAuth 2.1 + PKCE sign-in. |
@@ -78,7 +78,7 @@ flowchart LR
     end
 
     subgraph GW["Waystone Gateway (127.0.0.1:18964/mcp & stdio)"]
-        DISC["search_tools & search_skills<br/>(BM25 + SQLite FTS5 + list_changed SSE)"]
+        DISC["search_tools & load_skill<br/>(BM25 + SQLite FTS5 + list_changed SSE)"]
         SAFE["Safety Policy, Approval Modal<br/>& Tool Playground / Logs"]
         AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI / macOS Keychain Vault"]
         PROJ["Guidance Monitor (Skill / Rule)<br/>& Auto Skill Projection"]
@@ -402,7 +402,7 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 
 ### MCP Gateway Endpoints (`POST /mcp` or `stdio`)
 
-- **Discovery & Execution Meta-Tools**: `search_tools`, `call_tool`, `search_skills`, `get_skill`, `add_tool`, `remove_tool`
+- **Discovery & Execution Meta-Tools (5, Always Allowed)**: `search_tools` *(discovers both MCP tools and Skills)*, `call_tool`, `load_skill`, `add_tool`, `remove_tool`
 - **Skill Channels**: `prompts/list`, `prompts/get`, `resources/list`, `resources/read` (including sidecar files), and `skills/list` / `skills/get` / `resources/directory/read` (`io.modelcontextprotocol/skills`)
 
 ### Skill Gateway REST API (`http://127.0.0.1:18964/api/skills...`)

@@ -824,10 +824,9 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         vec![
             "search_tools",
             "call_tool",
+            "load_skill",
             "add_tool",
             "remove_tool",
-            "search_skills",
-            "get_skill"
         ]
     );
 
@@ -994,19 +993,32 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // Folder skills start disabled by default; the user enables this one explicitly.
     gw.db().set_skill_available("mock-owner/sidecar-skill", true).unwrap();
     let s_all = agent
-        .meta_call("search_skills", json!({"limit": 5, "page": 1}))
+        .meta_call("search_tools", json!({"kind": "skills", "limit": 5, "page": 1}))
         .await;
     let s_all_json: Value =
         serde_json::from_str(s_all["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(s_all_json["total"].as_u64().unwrap() >= 1);
+    assert_eq!(s_all_json["kind"], "skills");
     assert_eq!(s_all_json["page"], 1);
     assert_eq!(s_all_json["page_size"], 5);
     assert!(s_all_json["has_more"].is_boolean());
 
+    let s_unified = agent
+        .meta_call("search_tools", json!({"query": "stripe", "kind": "all"}))
+        .await;
+    let s_unified_json: Value =
+        serde_json::from_str(s_unified["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(s_unified_json["kind"], "all");
+    assert!(s_unified_json["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["qualified_name"] == "stripe/stripe-best-practices"));
+
     let s_uncat = agent
         .meta_call(
-            "search_skills",
-            json!({"category": "__uncategorized__", "available_only": true, "limit": 5}),
+            "search_tools",
+            json!({"kind": "skills", "category": "__uncategorized__", "available_only": true, "limit": 5}),
         )
         .await;
     let s_uncat_json: Value =
@@ -1019,7 +1031,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
 
     let g_sidecar = agent
         .meta_call(
-            "get_skill",
+            "load_skill",
             json!({"qualifiedName": "mock-owner/sidecar-skill", "include_files": true}),
         )
         .await;
@@ -1032,7 +1044,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     );
 
     let g_missing = agent
-        .meta_call("get_skill", json!({"qualified_name": "missing/skill"}))
+        .meta_call("load_skill", json!({"qualified_name": "missing/skill"}))
         .await;
     assert_eq!(g_missing["isError"], true);
 

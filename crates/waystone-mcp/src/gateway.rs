@@ -528,16 +528,16 @@ impl McpGateway {
     pub fn build_mcp_instructions(&self) -> String {
         let enabled = self.enabled_manifests();
         if enabled.is_empty() {
-            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, add_tool, remove_tool, search_skills, and get_skill.".into();
+            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, load_skill, add_tool, and remove_tool (all 5 are always-allowed meta-tools).".into();
         }
         let mut out = String::from(
-            "Waystone aggregates enabled MCP servers behind compact discovery tools (`search_tools` -> `call_tool`), dynamic server control (`add_tool` to attach catalog servers or add a new custom MCP server, `remove_tool` to detach/remove), and playbooks (`search_skills` -> `get_skill`).\nCurrently enabled MCP servers:\n",
+            "Waystone aggregates enabled MCP servers and Agent Skills behind 5 compact meta-tools: unified discovery (`search_tools` returns both MCP tools and `SKILL.md` playbooks), playbook loading (`load_skill`), tool execution (`call_tool`), and dynamic server control (`add_tool` to attach catalog servers or add a custom MCP server, `remove_tool` to detach/remove).\nCurrently enabled MCP servers:\n",
         );
         for m in &enabled {
             out.push_str(&format!("- {} ({}, {}): {}\n", m.name, m.id, m.category, m.description));
         }
         out.push_str(
-            "Always call `search_tools` (optionally filtered by `plugin` ID) before assuming any of these integrations is unavailable. To attach another catalog server or register a custom MCP server on the fly, call `add_tool`.",
+            "Always call `search_tools` (optionally filtered by `plugin` ID or `kind`) before assuming any integration or playbook is unavailable. To attach another catalog server or register a custom MCP server on the fly, call `add_tool`.",
         );
         out
     }
@@ -2072,18 +2072,140 @@ impl McpGateway {
         }
     }
 
+    fn handle_skill_search(&self, args: &Value, default_limit: usize) -> std::result::Result<Value, String> {
+        let query_str = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let category = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let owner = args
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let plugin = args
+            .get("plugin")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let sort = match args.get("sort").and_then(|v| v.as_str()) {
+            Some("usage") => SortBy::Usage,
+            _ => SortBy::Name,
+        };
+        let available_only = match args.get("available_only").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let Some(b) = v.as_bool() else {
+                    return Err("Invalid argument `available_only`: expected boolean".into());
+                };
+                Some(b)
+            }
+        };
+        let page = match args.get("page").filter(|v| !v.is_null()) {
+            None => 1usize,
+            Some(v) => {
+                let Some(p) = v.as_i64() else {
+                    return Err("Invalid argument `page`: expected integer >= 1".into());
+                };
+                if p < 1 {
+                    return Err("Invalid argument `page`: must be >= 1".into());
+                }
+                p as usize
+            }
+        };
+        let limit = match args
+            .get("skill_limit")
+            .or_else(|| args.get("limit"))
+            .filter(|v| !v.is_null())
+        {
+            None => default_limit,
+            Some(v) => {
+                let Some(n) = v.as_i64() else {
+                    return Err(
+                        "Invalid argument `limit`: expected integer between 1 and 50".into(),
+                    );
+                };
+                if !(1..=50).contains(&n) {
+                    return Err(format!(
+                        "Invalid argument `limit`: {n} is out of range (expected integer between 1 and 50). Enabled plugins: {}",
+                        self.enabled_plugin_ids().join(", ")
+                    ));
+                }
+                n as usize
+            }
+        };
+
+        let filter = SkillFilter {
+            q: query_str,
+            tags,
+            category,
+            owner,
+            plugin,
+            source: None,
+            available_only,
+        };
+        let list_q = SkillListQuery {
+            filter: filter.clone(),
+            sort,
+            order: None,
+            page,
+            page_size: limit,
+        };
+
+        match (self.skills.list_skills(&list_q), self.skills.get_facets(&filter)) {
+            (Ok(list), Ok(facets)) => Ok(json!({
+                "skills": list.items,
+                "total": list.total,
+                "page": list.page,
+                "page_size": list.page_size,
+                "has_more": list.has_more,
+                "facets": {
+                    "tags": facets.tags,
+                    "categories": facets.categories,
+                    "uncategorized_count": facets.uncategorized_count
+                },
+                "freshness": list.freshness
+            })),
+            (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
+        }
+    }
+
     async fn handle_meta_tool_call(&self, name: &str, args: Value) -> McpCallToolResult {
         let start = Instant::now();
         match name {
             "search_tools" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("all");
+                if !matches!(kind, "all" | "tools" | "skills") {
+                    return McpCallToolResult::error(
+                        "Invalid argument `kind`: expected \"all\", \"tools\", or \"skills\"",
+                    );
+                }
                 let plugin_filter = args
                     .get("plugin")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let limit = match args.get("limit").filter(|v| !v.is_null()) {
-                    None => 10usize,
+                let parsed_limit = match args.get("limit").filter(|v| !v.is_null()) {
+                    None => None,
                     Some(v) => {
                         let Some(n) = v.as_i64() else {
                             return McpCallToolResult::error(
@@ -2096,24 +2218,201 @@ impl McpGateway {
                                 self.enabled_plugin_ids().join(", ")
                             ));
                         }
-                        n as usize
+                        Some(n as usize)
                     }
                 };
+                if let Some(v) = args.get("skill_limit").filter(|v| !v.is_null()) {
+                    let Some(n) = v.as_i64() else {
+                        return McpCallToolResult::error(
+                            "Invalid argument `skill_limit`: expected integer between 1 and 50",
+                        );
+                    };
+                    if !(1..=50).contains(&n) {
+                        return McpCallToolResult::error(
+                            "Invalid argument `skill_limit`: expected integer between 1 and 50",
+                        );
+                    }
+                }
                 let include_schema = args
                     .get("include_schema")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
 
-                let res = self.search_tools(query, plugin_filter, limit, include_schema);
-                let ms = start.elapsed().as_millis() as i64;
-                match res {
-                    Ok(val) => {
-                        let _ = self.db.log_audit("search_tools", query, plugin_filter, ms, true, "ok");
-                        McpCallToolResult::json_text(&val)
+                if kind == "skills" {
+                    let res = self.handle_skill_search(&args, parsed_limit.unwrap_or(20));
+                    let ms = start.elapsed().as_millis() as i64;
+                    return match res {
+                        Ok(mut val) => {
+                            if let Some(obj) = val.as_object_mut() {
+                                let skill_count = obj
+                                    .get("skills")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.len())
+                                    .unwrap_or(0);
+                                let skills_total =
+                                    obj.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                                obj.insert("query".into(), json!(query));
+                                obj.insert("kind".into(), json!("skills"));
+                                obj.insert("skill_count".into(), json!(skill_count));
+                                obj.insert("skills_total".into(), json!(skills_total));
+                            }
+                            let _ = self.db.log_audit(
+                                "search_tools",
+                                if query.trim().is_empty() { "*" } else { query },
+                                plugin_filter,
+                                ms,
+                                true,
+                                "ok",
+                            );
+                            McpCallToolResult::json_text(&val)
+                        }
+                        Err(err) => {
+                            let _ = self.db.log_audit(
+                                "search_tools",
+                                if query.trim().is_empty() { "*" } else { query },
+                                plugin_filter,
+                                ms,
+                                false,
+                                &err,
+                            );
+                            McpCallToolResult::error(err)
+                        }
+                    };
+                }
+
+                let tool_limit = parsed_limit.unwrap_or(10);
+                if kind == "tools" {
+                    let res = self.search_tools(query, plugin_filter, tool_limit, include_schema);
+                    let ms = start.elapsed().as_millis() as i64;
+                    return match res {
+                        Ok(mut val) => {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("kind".into(), json!("tools"));
+                            }
+                            let _ = self.db.log_audit(
+                                "search_tools",
+                                query,
+                                plugin_filter,
+                                ms,
+                                true,
+                                "ok",
+                            );
+                            McpCallToolResult::json_text(&val)
+                        }
+                        Err(err) => {
+                            let _ = self.db.log_audit(
+                                "search_tools",
+                                query,
+                                plugin_filter,
+                                ms,
+                                false,
+                                &err.to_string(),
+                            );
+                            McpCallToolResult::error(err.to_string())
+                        }
+                    };
+                }
+
+                // kind == "all": search both MCP tools and Skills in one call.
+                let has_skill_filters = args
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty())
+                    || args.get("category").and_then(|v| v.as_str()).is_some()
+                    || args.get("owner").and_then(|v| v.as_str()).is_some()
+                    || args.get("available_only").is_some_and(|v| !v.is_null());
+
+                let mut payload = if !query.trim().is_empty() || plugin_filter.is_some() {
+                    match self.search_tools(query, plugin_filter, tool_limit, include_schema) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            let ms = start.elapsed().as_millis() as i64;
+                            let _ = self.db.log_audit(
+                                "search_tools",
+                                query,
+                                plugin_filter,
+                                ms,
+                                false,
+                                &err.to_string(),
+                            );
+                            return McpCallToolResult::error(err.to_string());
+                        }
+                    }
+                } else if has_skill_filters {
+                    json!({
+                        "query": query,
+                        "count": 0,
+                        "tools": []
+                    })
+                } else {
+                    let err = self
+                        .search_tools(query, plugin_filter, tool_limit, include_schema)
+                        .unwrap_err();
+                    let ms = start.elapsed().as_millis() as i64;
+                    let _ = self.db.log_audit(
+                        "search_tools",
+                        query,
+                        plugin_filter,
+                        ms,
+                        false,
+                        &err.to_string(),
+                    );
+                    return McpCallToolResult::error(err.to_string());
+                };
+
+                let skill_default_limit = args
+                    .get("skill_limit")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as usize)
+                    .unwrap_or(5);
+                let mut skill_args = args.clone();
+                if let Some(obj) = skill_args.as_object_mut() {
+                    if obj.get("skill_limit").is_none() {
+                        obj.remove("limit");
+                    }
+                }
+                match self.handle_skill_search(&skill_args, skill_default_limit) {
+                    Ok(skill_val) => {
+                        if let Some(obj) = payload.as_object_mut() {
+                            let skills_arr = skill_val
+                                .get("skills")
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                            let skill_count = skills_arr
+                                .as_array()
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            let skills_total = skill_val
+                                .get("total")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            obj.insert("kind".into(), json!("all"));
+                            obj.insert("skill_count".into(), json!(skill_count));
+                            obj.insert("skills_total".into(), json!(skills_total));
+                            obj.insert("skills".into(), skills_arr);
+                        }
+                        let ms = start.elapsed().as_millis() as i64;
+                        let _ = self.db.log_audit(
+                            "search_tools",
+                            if query.trim().is_empty() { "*" } else { query },
+                            plugin_filter,
+                            ms,
+                            true,
+                            "ok",
+                        );
+                        McpCallToolResult::json_text(&payload)
                     }
                     Err(err) => {
-                        let _ = self.db.log_audit("search_tools", query, plugin_filter, ms, false, &err.to_string());
-                        McpCallToolResult::error(err.to_string())
+                        let ms = start.elapsed().as_millis() as i64;
+                        let _ = self.db.log_audit(
+                            "search_tools",
+                            query,
+                            plugin_filter,
+                            ms,
+                            false,
+                            &err,
+                        );
+                        McpCallToolResult::error(err)
                     }
                 }
             }
@@ -2130,129 +2429,21 @@ impl McpGateway {
                 self.call_discovered_tool(tool_name, tool_args).await
             }
             "search_skills" => {
-                let query_str = args
-                    .get("query")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                let tags: Vec<String> = args
-                    .get("tags")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(ToString::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let category = args
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                let owner = args
-                    .get("owner")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                let plugin = args
-                    .get("plugin")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                let sort = match args.get("sort").and_then(|v| v.as_str()) {
-                    Some("usage") => SortBy::Usage,
-                    _ => SortBy::Name,
-                };
-                let available_only = match args.get("available_only").filter(|v| !v.is_null()) {
-                    None => None,
-                    Some(v) => {
-                        let Some(b) = v.as_bool() else {
-                            return McpCallToolResult::error(
-                                "Invalid argument `available_only`: expected boolean",
-                            );
-                        };
-                        Some(b)
-                    }
-                };
-                let page = match args.get("page").filter(|v| !v.is_null()) {
-                    None => 1usize,
-                    Some(v) => {
-                        let Some(p) = v.as_i64() else {
-                            return McpCallToolResult::error(
-                                "Invalid argument `page`: expected integer >= 1",
-                            );
-                        };
-                        if p < 1 {
-                            return McpCallToolResult::error(
-                                "Invalid argument `page`: must be >= 1",
-                            );
-                        }
-                        p as usize
-                    }
-                };
-                let limit = match args.get("limit").filter(|v| !v.is_null()) {
-                    None => 20usize,
-                    Some(v) => {
-                        let Some(n) = v.as_i64() else {
-                            return McpCallToolResult::error(
-                                "Invalid argument `limit`: expected integer between 1 and 50",
-                            );
-                        };
-                        if !(1..=50).contains(&n) {
-                            return McpCallToolResult::error(format!(
-                                "Invalid argument `limit`: {n} is out of range (expected integer between 1 and 50). Enabled plugins: {}",
-                                self.enabled_plugin_ids().join(", ")
-                            ));
-                        }
-                        n as usize
-                    }
-                };
-
-                let filter = SkillFilter {
-                    q: query_str,
-                    tags,
-                    category,
-                    owner,
-                    plugin,
-                    source: None,
-                    available_only,
-                };
-                let list_q = SkillListQuery {
-                    filter: filter.clone(),
-                    sort,
-                    order: None,
-                    page,
-                    page_size: limit,
-                };
-
+                let ms_res = self.handle_skill_search(&args, 20);
                 let ms = start.elapsed().as_millis() as i64;
-                match (self.skills.list_skills(&list_q), self.skills.get_facets(&filter)) {
-                    (Ok(list), Ok(facets)) => {
-                        let _ = self.db.log_audit(
-                            "search_skills",
-                            list_q.filter.q.as_deref().unwrap_or("*"),
-                            None,
-                            ms,
-                            true,
-                            "ok",
-                        );
-                        McpCallToolResult::json_text(&json!({
-                            "skills": list.items,
-                            "total": list.total,
-                            "page": list.page,
-                            "page_size": list.page_size,
-                            "has_more": list.has_more,
-                            "facets": {
-                                "tags": facets.tags,
-                                "categories": facets.categories,
-                                "uncategorized_count": facets.uncategorized_count
-                            },
-                            "freshness": list.freshness
-                        }))
+                let query_audit = args.get("query").and_then(|v| v.as_str()).unwrap_or("*");
+                match ms_res {
+                    Ok(val) => {
+                        let _ = self.db.log_audit("search_skills", query_audit, None, ms, true, "ok");
+                        McpCallToolResult::json_text(&val)
                     }
-                    (Err(e), _) | (_, Err(e)) => {
-                        let _ = self.db.log_audit("search_skills", "*", None, ms, false, &e.to_string());
-                        McpCallToolResult::error(e.to_string())
+                    Err(e) => {
+                        let _ = self.db.log_audit("search_skills", "*", None, ms, false, &e);
+                        McpCallToolResult::error(e)
                     }
                 }
             }
-            "get_skill" => {
+            "load_skill" | "get_skill" => {
                 let raw_qname = args
                     .get("qualified_name")
                     .or_else(|| args.get("qualifiedName"))
@@ -2270,7 +2461,7 @@ impl McpGateway {
                         match self.skills.get_skill(&resolved_qname, true, true) {
                             Ok(Some(detail)) => {
                                 let _ = self.db.log_audit(
-                                    "get_skill",
+                                    "load_skill",
                                     &resolved_qname,
                                     detail.plugin_id.as_deref(),
                                     ms,
@@ -2298,7 +2489,7 @@ impl McpGateway {
                             }
                             Ok(None) => {
                                 let _ = self.db.log_audit(
-                                    "get_skill",
+                                    "load_skill",
                                     raw_qname,
                                     None,
                                     ms,
@@ -2309,7 +2500,7 @@ impl McpGateway {
                             }
                             Err(e) => {
                                 let _ = self.db.log_audit(
-                                    "get_skill",
+                                    "load_skill",
                                     raw_qname,
                                     None,
                                     ms,
@@ -2325,12 +2516,12 @@ impl McpGateway {
                             "Skill `{raw_qname}` is ambiguous; specify one of: {}",
                             candidates.join(", ")
                         );
-                        let _ = self.db.log_audit("get_skill", raw_qname, None, ms, false, &msg);
+                        let _ = self.db.log_audit("load_skill", raw_qname, None, ms, false, &msg);
                         McpCallToolResult::error(msg)
                     }
                     Ok(SkillResolution::NotFound) => {
                         let _ = self.db.log_audit(
-                            "get_skill",
+                            "load_skill",
                             raw_qname,
                             None,
                             ms,
@@ -2338,12 +2529,12 @@ impl McpGateway {
                             "not found",
                         );
                         McpCallToolResult::error(format!(
-                            "Skill `{raw_qname}` not found. Call `search_skills` first."
+                            "Skill `{raw_qname}` not found. Call `search_tools` first."
                         ))
                     }
                     Err(e) => {
                         let _ = self.db.log_audit(
-                            "get_skill",
+                            "load_skill",
                             raw_qname,
                             None,
                             ms,
@@ -2416,7 +2607,7 @@ impl McpGateway {
         let enabled = self.enabled_plugin_ids();
         if query.trim().is_empty() && plugin_filter.is_none() {
             anyhow::bail!(
-                "Provide a non-empty `query` or specify `plugin` to list a plugin's tools. Enabled plugins: {}",
+                "Provide a non-empty `query`, specify `plugin`, or pass `kind: \"skills\"` to browse skills. Enabled plugins: {}",
                 if enabled.is_empty() {
                     "(none)".to_string()
                 } else {
@@ -2682,6 +2873,7 @@ impl McpGateway {
                     name: d.name,
                     description: Some(d.description),
                     input_schema: d.input_schema,
+                    annotations: None,
                 })
                 .collect();
         }
@@ -2894,18 +3086,31 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "search_tools".into(),
             description: Some(format!(
-                "Discover relevant MCP tools across enabled Waystone plugins without loading every schema into context. Returns qualified tool names (`<plugin>__<tool>`) and input schemas.{server_summary}"
+                "Unified discovery across BOTH enabled MCP tools and indexed Agent Skills (`SKILL.md` playbooks) without loading every schema into context. Returns matching `tools` (`<plugin>__<tool>` + schemas) and matching `skills` (`qualified_name` + metadata) in one call.{server_summary}"
             )),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Keywords describing the needed capability (e.g. 'read file', 'timezone', 'github pull request')" },
+                    "query": { "type": "string", "description": "Keywords describing the needed tool or skill capability (optional when `plugin`, `kind: \"skills\"`, or skill filters are provided)" },
+                    "kind": { "type": "string", "enum": ["all", "tools", "skills"], "default": "all", "description": "Search both MCP tools and Skills (`all`, default), only MCP tools (`tools`), or only Skills (`skills`)" },
                     "plugin": { "type": "string", "description": plugin_desc },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum results (default 10)" },
-                    "include_schema": { "type": "boolean", "description": "Include JSON input schemas (default true)" }
-                },
-                "required": ["query"]
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum tool results (default 10; or max skill results when `kind` is `skills`, default 20)" },
+                    "skill_limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum skill results when `kind` is `all` (default 5)" },
+                    "include_schema": { "type": "boolean", "description": "Include JSON input schemas for matched tools (default true)" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional skill tag filter" },
+                    "category": { "type": "string", "description": "Optional skill category filter" },
+                    "owner": { "type": "string", "description": "Optional skill owner filter" },
+                    "available_only": { "type": "boolean", "description": "Filter skills by enabled (true) or disabled (false); omit to search the entire indexed catalog" },
+                    "sort": { "type": "string", "enum": ["name", "usage"], "description": "Skill sort order" },
+                    "page": { "type": "integer", "minimum": 1, "description": "1-based page number for skill pagination (default 1)" }
+                }
             }),
+            annotations: Some(json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            })),
         },
         McpToolDef {
             name: "call_tool".into(),
@@ -2921,6 +3126,33 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                 },
                 "required": ["name"]
             }),
+            annotations: Some(json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            })),
+        },
+        McpToolDef {
+            name: "load_skill".into(),
+            description: Some(
+                "Load the full `SKILL.md` playbook and metadata for a qualified skill name (e.g. `stripe/stripe-best-practices`) or unambiguous short name."
+                    .into(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "qualified_name": { "type": "string", "description": "Qualified skill name (`owner/name`) or unambiguous short skill name" },
+                    "include_files": { "type": "boolean", "description": "Include contents of bundled scripts/references (default false)" }
+                },
+                "required": ["qualified_name"]
+            }),
+            annotations: Some(json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            })),
         },
         McpToolDef {
             name: "add_tool".into(),
@@ -2949,6 +3181,12 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                     "attach": { "type": "boolean", "description": "Attach/enable immediately after adding a custom server (default true)" }
                 }
             }),
+            annotations: Some(json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            })),
         },
         McpToolDef {
             name: "remove_tool".into(),
@@ -2964,42 +3202,12 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                 },
                 "required": ["name"]
             }),
-        },
-        McpToolDef {
-            name: "search_skills".into(),
-            description: Some(
-                "Search the indexed Agent Skills catalog (`SKILL.md` playbooks), matching `/api/skills`. Returns both enabled (`available: true`) and catalog-only (`available: false`) skills unless `available_only` is specified, with `page`/`limit` pagination."
-                    .into(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "category": { "type": "string" },
-                    "owner": { "type": "string" },
-                    "plugin": { "type": "string" },
-                    "available_only": { "type": "boolean", "description": "Filter by enabled (true) or disabled (false); omit to search the entire indexed catalog" },
-                    "sort": { "type": "string", "enum": ["name", "usage"] },
-                    "page": { "type": "integer", "minimum": 1, "description": "1-based page number (default 1)" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results per page (1-50, default 20)" }
-                }
-            }),
-        },
-        McpToolDef {
-            name: "get_skill".into(),
-            description: Some(
-                "Load the full `SKILL.md` playbook and metadata for a qualified skill name (e.g. `stripe/stripe-best-practices`) or unambiguous short name."
-                    .into(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "qualified_name": { "type": "string", "description": "Qualified skill name (`owner/name`) or unambiguous short skill name" },
-                    "include_files": { "type": "boolean", "description": "Include contents of bundled scripts/references (default false)" }
-                },
-                "required": ["qualified_name"]
-            }),
+            annotations: Some(json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            })),
         },
     ]
 }
@@ -3597,7 +3805,7 @@ for line in sys.stdin:
             .to_string();
         assert!(instructions.contains("Mock Time"));
 
-        // tools/list returns the 6 meta-tools with enabled servers reflected
+        // tools/list returns the 5 meta-tools with enabled servers reflected
         let list_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
@@ -3608,7 +3816,7 @@ for line in sys.stdin:
             .await
             .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 5);
         let search_desc = tools[0]["description"].as_str().unwrap();
         assert!(search_desc.contains("mock-time"));
 
@@ -3679,7 +3887,33 @@ for line in sys.stdin:
             PluginAuthRequirement::NeedsRequiredSecret
         );
 
-        // search_skills + get_skill + prompts/list + prompts/get + skills/list + skills/get
+        // Verify tools/list exposes the 5 always-allowed meta-tools with annotations
+        let list_resp = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/list".into(),
+                params: None,
+            })
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let advertised: Vec<&str> = list_resp["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            advertised,
+            vec!["search_tools", "call_tool", "load_skill", "add_tool", "remove_tool"]
+        );
+        for t in list_resp["tools"].as_array().unwrap() {
+            assert_eq!(t["annotations"]["destructiveHint"], false);
+        }
+
+        // Unified search_tools (all + skills + tools) + load_skill + prompts/list + prompts/get + skills/list + skills/get
         gw.update_config(|c| {
             c.plugins.entry("stripe".into()).or_default().enabled = true;
         })
@@ -3688,13 +3922,59 @@ for line in sys.stdin:
             .set_plugin_skills_availability("stripe", true)
             .unwrap();
 
+        let unified_call = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(101)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "search_tools",
+                    "arguments": { "query": "stripe", "kind": "all" }
+                })),
+            })
+            .await
+            .unwrap();
+        let unified_json: Value = serde_json::from_str(
+            unified_call.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unified_json["kind"], "all");
+        assert!(unified_json["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["qualified_name"] == "stripe/stripe-best-practices"));
+
+        let skills_only_call = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(102)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "search_tools",
+                    "arguments": { "query": "stripe", "kind": "skills" }
+                })),
+            })
+            .await
+            .unwrap();
+        let skills_only_json: Value = serde_json::from_str(
+            skills_only_call.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(skills_only_json["kind"], "skills");
+        assert!(skills_only_json["skill_count"].as_u64().unwrap() >= 1);
+
         let skill_call = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: Some(json!(2)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "get_skill",
+                    "name": "load_skill",
                     "arguments": { "qualified_name": "stripe/stripe-best-practices" }
                 })),
             })
@@ -3712,7 +3992,7 @@ for line in sys.stdin:
                 id: Some(json!(3)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "get_skill",
+                    "name": "load_skill",
                     "arguments": { "qualified_name": "stripe-best-practices" }
                 })),
             })
@@ -3724,6 +4004,35 @@ for line in sys.stdin:
             .to_string();
         assert!(short_text.contains("stripe/stripe-best-practices"));
         assert_eq!(gw.skills().get_stats().unwrap().total_invocations, 2);
+
+        // Legacy aliases `search_skills` & `get_skill` remain functional
+        let legacy_search = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(103)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "search_skills",
+                    "arguments": { "query": "stripe" }
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy_search.result.unwrap()["isError"], false);
+
+        let legacy_get = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(104)),
+                method: "tools/call".into(),
+                params: Some(json!({
+                    "name": "get_skill",
+                    "arguments": { "qualified_name": "stripe/stripe-best-practices" }
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy_get.result.unwrap()["isError"], false);
 
         let prompts_list = gw
             .handle_rpc(JsonRpcRequest {

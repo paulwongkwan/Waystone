@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(get_info.status(), StatusCode::OK);
         let info_bytes = get_info.into_body().collect().await.unwrap().to_bytes();
         let info_json: serde_json::Value = serde_json::from_slice(&info_bytes).unwrap();
-        assert_eq!(info_json["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(info_json["tools"].as_array().unwrap().len(), 5);
 
         // 4b. Origin CSRF protection: allow localhost, reject non-localhost Origin with 403
         let bad_origin = app
