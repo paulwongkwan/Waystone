@@ -994,6 +994,11 @@ pub async fn execute_tool(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                ));
+            }
             let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
                 Ok(cs) => cs,
                 Err(e) => return DesktopToolResult::from_error(&e),
@@ -1102,6 +1107,11 @@ pub async fn execute_tool(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                ));
+            }
             let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
                 Ok(cs) => cs,
                 Err(e) => return DesktopToolResult::from_error(&e),

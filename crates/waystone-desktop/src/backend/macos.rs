@@ -658,6 +658,7 @@ pub fn get_app_state(
         updated_at: Instant::now(),
     });
 
+    let visited_nodes = elements.len();
     Ok(AppSnapshot {
         app_name: win.class_name.clone(),
         pid: win.pid,
@@ -673,7 +674,7 @@ pub fn get_app_state(
         truncated: false,
         truncated_by_nodes: false,
         truncated_by_depth: false,
-        visited_nodes: elements.len(),
+        visited_nodes,
         note: if notes.is_empty() {
             None
         } else {
