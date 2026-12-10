@@ -11,10 +11,10 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
-$mainRsPath = Join-Path $RepoRoot "crates/waystone-app/src/main.rs"
-$mainRsRaw = [System.IO.File]::ReadAllText($mainRsPath)
-if ($mainRsRaw -notmatch 'pub const CURRENT_RELEASE_VERSION: &str = "([^"]+)";') {
-    throw "Could not find CURRENT_RELEASE_VERSION in $mainRsPath"
+$versionRsPath = Join-Path $RepoRoot "crates/waystone-core/src/lib.rs"
+$versionRsRaw = [System.IO.File]::ReadAllText($versionRsPath)
+if ($versionRsRaw -notmatch 'pub const WAYSTONE_RELEASE_VERSION: &str = "([^"]+)";') {
+    throw "Could not find WAYSTONE_RELEASE_VERSION in $versionRsPath"
 }
 $currentVersion = $Matches[1]
 
@@ -65,9 +65,9 @@ function Update-TextFile {
     Write-Host "  Updated $RelativePath -> $Version"
 }
 
-Update-TextFile -RelativePath "crates/waystone-app/src/main.rs" `
-    -Pattern 'pub const CURRENT_RELEASE_VERSION: &str = "[^"]+";' `
-    -Replacement "pub const CURRENT_RELEASE_VERSION: &str = `"$Version`";"
+Update-TextFile -RelativePath "crates/waystone-core/src/lib.rs" `
+    -Pattern 'pub const WAYSTONE_RELEASE_VERSION: &str = "[^"]+";' `
+    -Replacement "pub const WAYSTONE_RELEASE_VERSION: &str = `"$Version`";"
 
 Update-TextFile -RelativePath "crates/waystone-app/ui/app.slint" `
     -Pattern 'in-out property <string> app-version: "[^"]+";' `

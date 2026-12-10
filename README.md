@@ -9,19 +9,19 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v0.1.0--beta.9-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9)
-[![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
+[![Release](https://img.shields.io/badge/release-v0.1.0--beta.13-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13)
+[![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
-[![Linux](https://img.shields.io/badge/Linux-x86__64%20AppImage%20%7C%20.deb-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
+[![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
-[![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-26%20Servers-10B981?style=for-the-badge)](#-26-official-mcp-servers-with-official-icons)
+[![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-28%20Servers-10B981?style=for-the-badge)](#-28-official--built-in-mcp-servers-with-official-icons)
 [![AI Clients](https://img.shields.io/badge/AI%20Clients-19%20Supported-0EA5E9?style=for-the-badge)](#-2-connect-your-ai-clients-clients-tab)
 [![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-5-skills-catalog-skills-tab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
 </div>
 
-Waystone gives **Windows**, **macOS (Apple Silicon)**, and **Linux (`x86_64`)** AI coding agents a single, lightweight control plane for **Model Context Protocol (MCP) tools** and **Agent Skills (`SKILL.md`)** without flooding your agent's context window or keeping dozens of idle background processes running.
+Waystone gives **Windows (`x64` & `ARM64`)**, **macOS (Apple Silicon)**, and **Linux (`x86_64` & `aarch64` ARM64)** AI coding agents a single, lightweight control plane for **Model Context Protocol (MCP) tools**, **Native Computer Use (Desktop Pilot)**, and **Agent Skills (`SKILL.md`)** without flooding your agent's context window or keeping dozens of idle background processes running.
 
 ---
 
@@ -32,7 +32,7 @@ An **MCP Gateway** is a single local proxy and control plane that sits between y
 | Challenge Without a Gateway | With Waystone MCP Gateway |
 | :--- | :--- |
 | **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **On-Demand Discovery (`search_tools` / `search_skills`)** — Clients see just 6 compact meta-tools backed by hybrid **BM25 + SQLite FTS5** search and load schemas only when needed. |
-| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 26+ official MCP servers + custom servers once in Waystone and 1-click connect up to **19 AI clients** (with automatic `.waystone.bak` backups). |
+| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or dynamically via `mcp-add`/`mcp-remove`) and 1-click connect up to **19 AI clients** (with automatic `.waystone.bak` backups). |
 | **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
 | **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`), **macOS Keychain (AES-256-GCM)**, or **Linux Secret Service + AES-256-GCM**, alongside centralized OAuth 2.1 + PKCE sign-in. |
 | **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Playground & Logs** — Toggle **Safe Mode (Read-Only)**, disable or flag individual tools for **Interactive Human Approval**, test inputs in the **Tool Playground**, and inspect live `stderr` + SQLite audit logs. |
@@ -82,8 +82,9 @@ flowchart LR
         PROJ["Guidance Monitor (Skill / Rule)<br/>& Auto Skill Projection"]
     end
 
-    subgraph Servers["26 Official MCP Servers + 36 External Skills"]
-        ST["Lazy npx / uvx Stdio (5)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB"]
+    subgraph Servers["28 Official & Built-In MCP Servers + 36 External Skills"]
+        DP["Built-In Computer Use (1)<br/>Desktop Pilot (16 multi-monitor UI & screen tools)"]
+        ST["Lazy npx / uvx Stdio (6)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB · gflow"]
         OA["Remote HTTP & OAuth 2.1 (12)<br/>Docs · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
     end
@@ -98,12 +99,15 @@ flowchart LR
 ## ✨ Highlights
 
 - 🖥️ **Adaptive Native Cross-Platform Desktop UI & Tray / Menu Bar** *(Slint Software Renderer)*:
-  - Pure Rust native binary for **Windows (x64)**, **macOS (Apple Silicon arm64)**, and **Linux (`x86_64`)** — ~15–28 MB RAM with window open, ~4–8 MB minimized.
+  - Pure Rust native binary for **Windows (`x64` & `ARM64`)**, **macOS (Apple Silicon `arm64`)**, and **Linux (`x86_64` & `aarch64` ARM64)** — ~15–28 MB RAM with window open, ~4–8 MB minimized.
   - Fully adaptive layouts across compact (`800×600`), default, and wide windows with shrink-to-fit Inspector drawers, responsive server cards/badges, quick dismiss (`×`) on **My Catalog**, bilingual UI (**English** & **繁體中文（香港）**), **Dark / Light** themes, **Minimize to System Tray / Menu Bar**, and **Start on Login**.
-- 🧩 **26 Curated Official MCP Servers (Zero Docker)**:
-  - **5 lazy-spawned `npx` / `uvx` stdio servers** (Windows Job Object / Unix PGID supervision, neutral `npx` working directory, and direct Windows `node.exe` + bundled `npx-cli.js` invocation with sanitized `PATH` to bypass broken/stale npm shims), **3 public no-auth Docs HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **7 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace `/mcp/v1` remote servers** with clickable **Source** links and real-time MCP `list_changed` SSE / stdio notifications.
-- 🛡️ **Per-Tool Safety Gate, Interactive Form Elicitation & Approval Modal, Playground & Live Logs**:
-  - Enable **Safe Mode (Read-Only)** per server to block write/destructive calls, pause individual tools, handle **MCP Stateless HTTP Form Elicitation (`2026-07-28`)** & desktop **Human-in-the-Loop Approval** with live JSON previews, test any tool in the **Tool Playground**, and read live `stderr` logs.
+- 🖱️ **Built-In Desktop Pilot (Native Computer Use, 16 Tools, Zero Extra RAM)**:
+  - Runs in-process inside Waystone with zero child processes (`list_displays`, `capture_screen`, `list_apps`, `list_windows`, `get_app_state`, `query_elements`, `wait_for_state`, `click`, `perform_secondary_action`, `scroll`, `drag`, `type_text`, `press_key`, `set_value`, `focus_window`, `move_window`).
+  - Full **multi-monitor & mixed-DPI awareness** (`PerMonitorV2`, physical screen pixels, negative-origin displays, `capture_screen` per-display or full virtual desktop, exact `move_window` across scaling boundaries), Chromium cold-start accessibility warm-up, `window_id` targeting across title changes, Read-Only Safe Mode compatibility, and a live **Global Physical Input & Shortcuts** toggle.
+- 🧩 **28 Curated Official & Built-In MCP Servers (Zero Docker)**:
+  - **1 built-in native Computer Use plugin** (`Desktop Pilot`), **6 lazy-spawned `npx` / `uvx` / CLI stdio servers** (including **Google Flow (`gflow`)**, Windows Job Object / Unix PGID supervision, neutral `npx` working directory, and direct Windows `node.exe` + bundled `npx-cli.js` invocation), **3 public no-auth Docs HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **7 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace `/mcp/v1` remote servers** with real-time MCP `list_changed` SSE / stdio notifications and dynamic `mcp-add` / `mcp-remove` support.
+- 🛡️ **Per-Tool Safety Gate, Auto-Allowed Elicitation, Playground & Live Logs**:
+  - Enable **Safe Mode (Read-Only)** per server to block write/destructive calls, pause individual tools, auto-allow **MCP Stateless HTTP Form Elicitation (`2026-07-28`)** prompts seamlessly, test any tool in the **Tool Playground**, and read live `stderr` logs.
 - 🔐 **Auth-Before-Enable Gating, Multi-Account OAuth & Encrypted Vault**:
   - Prevents enabling unauthenticated OAuth or secret-required servers until signed in or configured.
   - Supports multi-account Chrome OAuth 2.1 + PKCE `S256` switching and encrypts all tokens/secrets in `secrets.bin` via **Windows DPAPI** on Windows or **macOS Keychain + AES-256-GCM** on macOS.
@@ -117,9 +121,15 @@ flowchart LR
 
 ---
 
-## 🧩 26 Official MCP Servers (With Official Icons)
+## 🧩 28 Official & Built-In MCP Servers (With Official Icons)
 
-### Local `npx` / `uvx` Stdio Servers (5) — Lazy-Spawned & Idle-Reaped
+### Built-In Native Server (1) — Zero Extra Processes
+
+| Icon | Server | Runtime | Notes |
+| :---: | :--- | :--- | :--- |
+| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | Built-in Rust (`waystone-desktop`) | 16 Computer Use tools: multi-monitor `list_displays`, `capture_screen`, `move_window`, UIA tree inspection, adaptive screenshots, clicks, drag, scroll, typing, and shortcuts |
+
+### Local `npx` / `uvx` / CLI Stdio Servers (6) — Lazy-Spawned & Idle-Reaped
 
 | Icon | Server | Runtime | Notes |
 | :---: | :--- | :--- | :--- |
@@ -128,6 +138,7 @@ flowchart LR
 | <img src="assets/plugin-icons/git.svg" width="22" height="22" alt="Git" /> | **Git** (`git`) | `uvx mcp-server-git` | Repository status, commit logs, diffs & branches |
 | <img src="assets/plugin-icons/firebase.svg" width="22" height="22" alt="Firebase" /> | **Firebase** (`firebase`) | `npx -y firebase-tools@latest mcp` | Firestore, Auth, Realtime DB, Hosting, Security Rules & Crashlytics (+ all 15 official `firebase/agent-skills`) |
 | <img src="assets/plugin-icons/mongodb-atlas.svg" width="22" height="22" alt="MongoDB Atlas" /> | **MongoDB Atlas** (`mongodb-atlas`) | `npx mongodb-mcp-server@latest` | Collections, schemas & queries (`MDB_MCP_CONNECTION_STRING` required) |
+| <img src="assets/plugin-icons/gflow.svg" width="22" height="22" alt="Google Flow" /> | **Google Flow (gflow)** (`gflow`) | `gflow mcp run` | Google Flow AI video/image generation CLI MCP server |
 
 ### Public No-Auth Remote HTTP Servers (3)
 
@@ -171,14 +182,14 @@ flowchart LR
 
 ## 📦 Installation
 
-### Windows 10 / 11 (x64)
+### Windows 10 / 11 (`x64` & `ARM64`)
 
-1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.9-x64-setup.exe`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
-2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.9-x64-portable.zip`**, extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.13-x64-setup.exe`** (or **`Waystone-0.1.0-beta.13-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.13-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 
 ### macOS (Apple Silicon `arm64`, macOS 13+)
 
-1. Download **`Waystone-0.1.0-beta.9-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9).
+1. Download **`Waystone-0.1.0-beta.13-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13).
 2. Open the `.dmg` and drag **`Waystone.app`** into **Applications**.
 3. **First-launch Gatekeeper note *(ad-hoc signed build)***: Because this open-source build is ad-hoc signed without a paid Apple Developer ID certificate, macOS Gatekeeper may quarantine the downloaded app on first launch. Run in Terminal:
    ```bash
@@ -186,18 +197,18 @@ flowchart LR
    ```
    *(Or **Right-click → Open** on `Waystone.app`.)*
 
-### Linux (`x86_64`, X11 & Wayland)
+### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
-1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.9-linux-x86_64.AppImage`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9), then run:
+1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.13-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13), then run:
    ```bash
-   chmod +x Waystone-0.1.0-beta.9-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.9-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.13-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.13-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.9-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.13-linux-amd64.deb
    ```
-3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.9-linux-x86_64.tar.gz`**, extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.13-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
 ### Build from Source (Windows, macOS & Linux)
 
@@ -206,23 +217,24 @@ flowchart LR
 - Optional Windows installer packaging: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`)
 
 ```powershell
-# Windows
+# Windows (x64 or arm64)
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.9"
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.13" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.13" -Arch arm64
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.9
+./scripts/build-macos-dmg.sh 0.1.0-beta.13
 ```
 
 ```bash
-# Linux (x86_64)
+# Linux (x86_64 or aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.9
+bash scripts/build-linux.sh 0.1.0-beta.13
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*

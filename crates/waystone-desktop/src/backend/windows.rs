@@ -60,10 +60,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, WindowFromPoint, ASFW_ANY,
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, GUITHREADINFO, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST,
     MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_RESTORE, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use crate::backend::{
@@ -615,27 +615,54 @@ fn rank_matched_window(w: &RawWindow, tier: u8) -> (u8, u8, u8, u8, i64) {
     (tier, fg, top, titled, area)
 }
 
-fn resolve_target_window(query: &str, window_id: Option<i64>) -> Result<RawWindow, DesktopError> {
-    let all = enum_visible_windows();
-    let matching: Vec<(u8, RawWindow)> = all
-        .into_iter()
-        .filter_map(|w| match_app_tier(&w, query).map(|tier| (tier, w)))
-        .collect();
-    if matching.is_empty() {
-        return Err(DesktopError::app_not_found(format!(
-            "No running visible window matched `{query}`. Call `list_apps` to see running desktop apps."
+fn resolve_target_window_in(
+    all: Vec<RawWindow>,
+    query: &str,
+    window_id: Option<i64>,
+) -> Result<RawWindow, DesktopError> {
+    let q = query.trim();
+    if let Some(wid) = window_id {
+        if let Some(found) = all.iter().find(|w| hwnd_to_i64(w.hwnd) == wid).cloned() {
+            if q.is_empty() || match_app_tier(&found, q).is_some() {
+                return Ok(found);
+            }
+            let explicit_other_pid = q.parse::<u32>().ok().is_some_and(|p| p != found.pid);
+            let explicit_other_exe = all.iter().any(|w| {
+                hwnd_to_i64(w.hwnd) != wid
+                    && w.pid != found.pid
+                    && match_app_tier(w, q).is_some_and(|t| t >= 3)
+            });
+            if explicit_other_pid || explicit_other_exe {
+                return Err(DesktopError::stale(format!(
+                    "Window ID {wid} belongs to `{}` (\"{}\"), not `{q}`",
+                    found.exe_stem, found.title
+                )));
+            }
+            return Ok(found);
+        }
+        let label = if q.is_empty() {
+            wid.to_string()
+        } else {
+            q.to_string()
+        };
+        return Err(DesktopError::stale(format!(
+            "Window ID {wid} is no longer open or does not belong to `{label}`"
         )));
     }
 
-    if let Some(wid) = window_id {
-        if let Some((_, found)) = matching
-            .into_iter()
-            .find(|(_, w)| hwnd_to_i64(w.hwnd) == wid)
-        {
-            return Ok(found);
-        }
-        return Err(DesktopError::stale(format!(
-            "Window ID {wid} is no longer open or does not belong to `{query}`"
+    let matching: Vec<(u8, RawWindow)> = all
+        .into_iter()
+        .filter_map(|w| match_app_tier(&w, q).map(|tier| (tier, w)))
+        .collect();
+    if matching.is_empty() {
+        let ql = q.to_ascii_lowercase();
+        let screen_hint = if ql == "screen" || ql == "desktop" || ql.starts_with("display-") {
+            " To capture a display monitor or the full virtual desktop, call `capture_screen`."
+        } else {
+            ""
+        };
+        return Err(DesktopError::app_not_found(format!(
+            "No running visible window matched `{query}`. Call `list_apps` to see running desktop apps.{screen_hint}"
         )));
     }
 
@@ -646,6 +673,11 @@ fn resolve_target_window(query: &str, window_id: Option<i64>) -> Result<RawWindo
         .max_by(|(ta, a), (tb, b)| rank_matched_window(a, *ta).cmp(&rank_matched_window(b, *tb)))
         .unwrap();
     Ok(best)
+}
+
+fn resolve_target_window(query: &str, window_id: Option<i64>) -> Result<RawWindow, DesktopError> {
+    let all = enum_visible_windows();
+    resolve_target_window_in(all, query, window_id)
 }
 
 fn is_normal_app_window(w: &RawWindow) -> bool {
@@ -800,16 +832,145 @@ fn filter_list_windows(
         .collect()
 }
 
-pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>, DesktopError> {
-    let all = enum_visible_windows();
-    let displays: Vec<DisplayInfo> = enum_displays_raw().into_iter().map(|(_, d)| d).collect();
-    let list = filter_list_windows(all, app, display, &displays);
-    if list.is_empty() {
+fn list_windows_in(
+    all: Vec<RawWindow>,
+    app: &str,
+    display: Option<&str>,
+    displays: &[DisplayInfo],
+) -> Result<Vec<WindowInfo>, DesktopError> {
+    let target_did = if let Some(d_raw) = display.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(did) = resolve_display_id(displays, d_raw) else {
+            let avail: Vec<&str> = displays.iter().map(|d| d.id.as_str()).collect();
+            return Err(DesktopError::invalid_args(format!(
+                "Unknown display `{d_raw}`. Available displays: {}",
+                avail.join(", ")
+            )));
+        };
+        Some(did.to_string())
+    } else {
+        None
+    };
+
+    let app_wins = filter_list_windows(all, app, None, displays);
+    if app_wins.is_empty() {
         return Err(DesktopError::app_not_found(format!(
             "No visible windows found for `{app}`"
         )));
     }
-    Ok(list)
+    if let Some(did) = target_did {
+        Ok(app_wins
+            .into_iter()
+            .filter(|w| w.display_id.as_deref() == Some(did.as_str()))
+            .collect())
+    } else {
+        Ok(app_wins)
+    }
+}
+
+pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>, DesktopError> {
+    let all = enum_visible_windows();
+    let displays: Vec<DisplayInfo> = enum_displays_raw().into_iter().map(|(_, d)| d).collect();
+    list_windows_in(all, app, display, &displays)
+}
+
+pub fn capture_screen(
+    params: &crate::backend::CaptureScreenParams,
+) -> Result<crate::backend::ScreenCapture, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let layout = list_displays()?;
+    let target_display = params
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (display_id, bounds, scale_factor) = match target_display {
+        None => ("all".to_string(), layout.virtual_bounds, 1.0),
+        Some(d) if matches!(d.to_ascii_lowercase().as_str(), "all" | "virtual" | "desktop") => {
+            ("all".to_string(), layout.virtual_bounds, 1.0)
+        }
+        Some(d) => {
+            let Some(did) = resolve_display_id(&layout.displays, d) else {
+                let avail: Vec<&str> = layout.displays.iter().map(|di| di.id.as_str()).collect();
+                return Err(DesktopError::invalid_args(format!(
+                    "Unknown display `{d}`. Available displays: {}, or omit / pass \"all\" for full virtual desktop.",
+                    avail.join(", ")
+                )));
+            };
+            let info = layout
+                .displays
+                .iter()
+                .find(|di| di.id == did)
+                .unwrap();
+            (info.id.clone(), info.bounds, info.scale_factor)
+        }
+    };
+
+    let cap_x = bounds.x.round() as i32;
+    let cap_y = bounds.y.round() as i32;
+    let cap_w = (bounds.width.round() as i32).clamp(1, 16384) as u32;
+    let cap_h = (bounds.height.round() as i32).clamp(1, 16384) as u32;
+
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+    if screen_dc.0.is_invalid() {
+        return Err(DesktopError::state_unavailable("GetDC(NULL) failed"));
+    }
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+    if mem_dc.0.is_invalid() {
+        return Err(DesktopError::state_unavailable("CreateCompatibleDC failed"));
+    }
+    let (hbmp, bits_ptr) =
+        create_top_down_dib(mem_dc.0, cap_w, cap_h).map_err(DesktopError::state_unavailable)?;
+    let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let blt_ok = unsafe {
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            cap_w as i32,
+            cap_h as i32,
+            screen_dc.0,
+            cap_x,
+            cap_y,
+            SRCCOPY,
+        )
+    };
+    if blt_ok.is_err() {
+        unsafe { SelectObject(mem_dc.0, old_obj) };
+        return Err(DesktopError::state_unavailable(
+            "BitBlt desktop capture failed (workstation may be locked or on the secure desktop)",
+        ));
+    }
+    let byte_len = (cap_w as usize) * (cap_h as usize) * 4;
+    let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
+    unsafe { SelectObject(mem_dc.0, old_obj) };
+
+    let (screenshot_base64, image_meta) = capture_to_encoded_image(
+        bgra,
+        cap_w,
+        cap_h,
+        params.max_image_edge,
+        params.image_format,
+        params.max_image_bytes,
+        params.region,
+    )
+    .map_err(|e| {
+        if params.region.is_some() {
+            DesktopError::invalid_args(e.to_string())
+        } else {
+            DesktopError::state_unavailable(e.to_string())
+        }
+    })?;
+
+    Ok(crate::backend::ScreenCapture {
+        display_id,
+        bounds,
+        scale_factor,
+        displays: layout.displays,
+        image_meta,
+        screenshot_base64,
+    })
 }
 
 fn control_type_name(id: i32) -> &'static str {
@@ -2563,6 +2724,144 @@ fn try_collapse_parent_combobox(
     })
 }
 
+fn resolve_fresh_coord_context(
+    win: &RawWindow,
+    coord_space: crate::model::CoordSpace,
+    session: &SessionStore,
+) -> Result<(Rect, Option<ImageMeta>), DesktopError> {
+    let wid = hwnd_to_i64(win.hwnd);
+    let fresh_bounds = get_hwnd_rect(win.hwnd).unwrap_or(win.bounds);
+    let cached = session.get_by_window_id(wid);
+    let img_meta = match cached {
+        Some(ref c) => {
+            let size_changed = (c.window_bounds.width - fresh_bounds.width).abs() > 2.0
+                || (c.window_bounds.height - fresh_bounds.height).abs() > 2.0;
+            let pos_changed = (c.window_bounds.x - fresh_bounds.x).abs() > 2.0
+                || (c.window_bounds.y - fresh_bounds.y).abs() > 2.0;
+            if coord_space == crate::model::CoordSpace::Screenshot && size_changed {
+                return Err(DesktopError::stale(
+                    "Window size changed since last screenshot; call `get_app_state` with `include_screenshot=true` again.",
+                ));
+            }
+            if pos_changed || size_changed {
+                session.update_window_bounds(wid, fresh_bounds);
+            }
+            if size_changed {
+                None
+            } else {
+                c.image_meta.clone()
+            }
+        }
+        None => None,
+    };
+    Ok((fresh_bounds, img_meta))
+}
+
+pub fn move_window(
+    params: &crate::backend::MoveWindowParams,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+    let win = resolve_target_window(&params.app, params.window_id)?;
+    let hwnd = win.hwnd;
+    let wid = hwnd_to_i64(hwnd);
+    assert_input_allowed_for_pid(win.pid)?;
+    assert_window_responds(hwnd, &params.app)?;
+
+    let layout = list_displays()?;
+    let (tx, ty) = if let Some(d_raw) = params.display.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(did) = resolve_display_id(&layout.displays, d_raw) else {
+            let avail: Vec<&str> = layout.displays.iter().map(|d| d.id.as_str()).collect();
+            return Err(DesktopError::invalid_args(format!(
+                "Unknown display `{d_raw}`. Available displays: {}",
+                avail.join(", ")
+            )));
+        };
+        let d = layout.displays.iter().find(|di| di.id == did).unwrap();
+        (
+            d.work_area.x.round() as i32 + params.x,
+            d.work_area.y.round() as i32 + params.y,
+        )
+    } else {
+        (params.x, params.y)
+    };
+
+    let vb = layout.virtual_bounds;
+    if tx < (vb.x.round() as i32 - 400)
+        || ty < (vb.y.round() as i32 - 400)
+        || tx > ((vb.x + vb.width).round() as i32 + 200)
+        || ty > ((vb.y + vb.height).round() as i32 + 200)
+    {
+        return Err(DesktopError::invalid_args(format!(
+            "Target position ({tx}, {ty}) is far outside virtual desktop bounds (x:{:.0}, y:{:.0}, w:{:.0}, h:{:.0})",
+            vb.x, vb.y, vb.width, vb.height
+        )));
+    }
+
+    if unsafe { IsIconic(hwnd) }.as_bool() || unsafe { IsZoomed(hwnd) }.as_bool() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let cur = get_hwnd_rect(hwnd).unwrap_or(win.bounds);
+    let tw = params.width.unwrap_or_else(|| cur.width.round() as i32).max(120);
+    let th = params.height.unwrap_or_else(|| cur.height.round() as i32).max(80);
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    if params.width.is_none() && params.height.is_none() {
+        flags |= SWP_NOSIZE;
+    }
+
+    let ok = unsafe { SetWindowPos(hwnd, HWND::default(), tx, ty, tw, th, flags) };
+    if ok.is_err() {
+        return Err(DesktopError::action_failed(format!(
+            "SetWindowPos failed for window [{wid}]"
+        )));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+
+    // Across mixed-DPI monitors, WM_DPICHANGED may resize/reposition the window during the first move;
+    // issue a second SetWindowPos pass if origin or requested size drifted.
+    let mid = get_hwnd_rect(hwnd).unwrap_or(cur);
+    let pos_drift = (mid.x - tx as f64).abs() > 2.0 || (mid.y - ty as f64).abs() > 2.0;
+    let size_drift = (params.width.is_some() && (mid.width - tw as f64).abs() > 4.0)
+        || (params.height.is_some() && (mid.height - th as f64).abs() > 4.0);
+    if pos_drift || size_drift {
+        let mut flags2 = SWP_NOZORDER | SWP_NOACTIVATE;
+        if params.width.is_none() && params.height.is_none() {
+            flags2 |= SWP_NOSIZE;
+        }
+        let _ = unsafe { SetWindowPos(hwnd, HWND::default(), tx, ty, tw, th, flags2) };
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let after = get_hwnd_rect(hwnd).unwrap_or(mid);
+    session.update_window_bounds(wid, after);
+    let err_x = (after.x - tx as f64).abs();
+    let err_y = (after.y - ty as f64).abs();
+    if err_x > 10.0 || err_y > 10.0 {
+        return Err(DesktopError::action_failed(format!(
+            "move_window landed at ({:.0}, {:.0}) instead of ({tx}, {ty}) (bounds {:.0}x{:.0})",
+            after.x, after.y, after.width, after.height
+        )));
+    }
+
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredVerified,
+        via: "set_window_pos".into(),
+        message: format!(
+            "Moved window [{wid}] to ({:.0}, {:.0}, {:.0}x{:.0}).",
+            after.x, after.y, after.width, after.height
+        ),
+        window_id: wid,
+        pre_action_tree_hash: None,
+        allow_hash_verification: false,
+        settle_after_action: false,
+    })
+}
+
 pub fn click(
     params: &ClickParams,
     cfg: &DesktopConfig,
@@ -2770,12 +3069,7 @@ pub fn click(
     let win_hwnd = win.hwnd;
     let wid = hwnd_to_i64(win_hwnd);
     let pid = win.pid;
-    let cached = session.get_by_window_id(wid);
-    let (bounds, img_meta) = if let Some(ref c) = cached {
-        (c.window_bounds, c.image_meta.as_ref())
-    } else {
-        (win.bounds, None)
-    };
+    let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(win_hwnd, &params.app)?;
 
@@ -2785,7 +3079,7 @@ pub fn click(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta,
+        img_meta.as_ref(),
     )?;
     let sxi = sx.round() as i32;
     let syi = sy.round() as i32;
@@ -3027,7 +3321,8 @@ pub fn scroll(
             .bounds
             .map(|b| b.center())
             .unwrap_or_else(|| cached.window_bounds.center());
-        post_wheel(hwnd, sx.round() as i32, sy.round() as i32, &dir, params.pages)?;
+        let delta = compute_scroll_wheel_delta(params.pages, cached.window_bounds, 1.0, &dir);
+        post_wheel(hwnd, sx.round() as i32, sy.round() as i32, &dir, delta)?;
         return Ok(ActionReceipt {
             delivery: DeliveryStatus::DeliveredUnverified,
             via: "app_post_wheel".into(),
@@ -3048,12 +3343,7 @@ pub fn scroll(
     let hwnd = win.hwnd;
     let wid = hwnd_to_i64(hwnd);
     let pid = win.pid;
-    let cached = session.get_by_window_id(wid);
-    let (bounds, img_meta) = if let Some(ref c) = cached {
-        (c.window_bounds, c.image_meta.as_ref())
-    } else {
-        (win.bounds, None)
-    };
+    let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     let (sx, sy) = resolve_point_to_screen(
         x,
@@ -3061,10 +3351,11 @@ pub fn scroll(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta,
+        img_meta.as_ref(),
     )?;
     let sxi = sx.round() as i32;
     let syi = sy.round() as i32;
+    let delta = compute_scroll_wheel_delta(params.pages, bounds, win.scale_factor.unwrap_or(1.0), &dir);
 
     if cfg.allow_global_input {
         if verify_global_point(hwnd, bounds, sxi, syi).is_err() {
@@ -3073,7 +3364,6 @@ pub fn scroll(
         if verify_global_point(hwnd, bounds, sxi, syi).is_ok() {
             let pre_hash = capture_live_tree_hash(hwnd, bounds);
             let (ax, ay) = screen_to_virtual_abs(sxi, syi);
-            let delta = ((WHEEL_DELTA as f64) * params.pages.abs().clamp(0.1, 10.0)).round() as i32;
             let (flag, signed_delta) = match dir.as_str() {
                 "up" => (MOUSEEVENTF_WHEEL, delta),
                 "down" => (MOUSEEVENTF_WHEEL, -delta),
@@ -3122,7 +3412,7 @@ pub fn scroll(
     }
 
     let pre_hash = capture_live_tree_hash(hwnd, bounds);
-    post_wheel(hwnd, sxi, syi, &dir, params.pages)?;
+    post_wheel(hwnd, sxi, syi, &dir, delta)?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "app_post_wheel".into(),
@@ -3134,13 +3424,38 @@ pub fn scroll(
     })
 }
 
-fn post_wheel(hwnd: HWND, sx: i32, sy: i32, dir: &str, pages: f64) -> Result<(), DesktopError> {
-    let delta = ((WHEEL_DELTA as f64) * pages.abs().clamp(0.1, 10.0)).round() as i16;
+fn compute_scroll_wheel_delta(
+    pages: f64,
+    window_bounds: Rect,
+    scale_factor: f64,
+    dir: &str,
+) -> i32 {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let notches_per_page = match dir {
+        "left" | "right" => {
+            let viewport_css_px = (window_bounds.width / sf).max(240.0);
+            ((viewport_css_px * 0.75) / 100.0).clamp(3.0, 12.0)
+        }
+        _ => {
+            let viewport_css_px = ((window_bounds.height / sf) - 120.0).max(240.0);
+            ((viewport_css_px * 0.85) / 100.0).clamp(3.0, 12.0)
+        }
+    };
+    let total_notches = (pages.abs().clamp(0.05, 10.0) * notches_per_page).clamp(0.5, 30.0);
+    ((WHEEL_DELTA as f64) * total_notches).round() as i32
+}
+
+fn post_wheel(hwnd: HWND, sx: i32, sy: i32, dir: &str, delta: i32) -> Result<(), DesktopError> {
+    let delta_i16 = delta.clamp(1, i16::MAX as i32) as i16;
     let (msg, signed_delta) = match dir {
-        "up" => (WM_MOUSEWHEEL, delta),
-        "down" => (WM_MOUSEWHEEL, -delta),
-        "right" => (WM_MOUSEHWHEEL, delta),
-        _ => (WM_MOUSEHWHEEL, -delta),
+        "up" => (WM_MOUSEWHEEL, delta_i16),
+        "down" => (WM_MOUSEWHEEL, -delta_i16),
+        "right" => (WM_MOUSEHWHEEL, delta_i16),
+        _ => (WM_MOUSEHWHEEL, -delta_i16),
     };
     let wparam = WPARAM((signed_delta as u16 as usize) << 16);
     let lparam = LPARAM(((sy & 0xFFFF) << 16 | (sx & 0xFFFF)) as isize);
@@ -3161,12 +3476,7 @@ pub fn drag(
     let hwnd = win.hwnd;
     let wid = hwnd_to_i64(hwnd);
     let pid = win.pid;
-    let cached = session.get_by_window_id(wid);
-    let (bounds, img_meta) = if let Some(ref c) = cached {
-        (c.window_bounds, c.image_meta.as_ref())
-    } else {
-        (win.bounds, None)
-    };
+    let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(hwnd, &params.app)?;
 
@@ -3176,7 +3486,7 @@ pub fn drag(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta,
+        img_meta.as_ref(),
     )?;
     let (tx, ty) = resolve_point_to_screen(
         params.to_x,
@@ -3184,7 +3494,7 @@ pub fn drag(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta,
+        img_meta.as_ref(),
     )?;
     let fxi = fx.round() as i32;
     let fyi = fy.round() as i32;
@@ -3196,6 +3506,25 @@ pub fn drag(
             let _ = activate_window(hwnd);
         }
         verify_global_point(hwnd, bounds, fxi, fyi)?;
+        let before_rect = get_hwnd_rect(hwnd).unwrap_or(bounds);
+        const WM_NCHITTEST_MSG: u32 = 0x0084;
+        let mut hit_res = 0usize;
+        let hit_lp = LPARAM(((fyi & 0xFFFF) << 16 | (fxi & 0xFFFF)) as isize);
+        let _ = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NCHITTEST_MSG,
+                WPARAM(0),
+                hit_lp,
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut hit_res),
+            )
+        };
+        let in_top_44px =
+            fyi >= before_rect.y.round() as i32 && (fyi - before_rect.y.round() as i32) <= 44;
+        let is_titlebar_drag = hit_res == 2 || in_top_44px;
+
         let pre_hash = capture_live_tree_hash(hwnd, bounds);
         let uia_opt = create_uia_and_cache().ok();
         let pre_selection = uia_opt
@@ -3223,17 +3552,56 @@ pub fn drag(
         send_mouse(ax0, ay0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
         std::thread::sleep(Duration::from_millis(20));
         send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
-        std::thread::sleep(Duration::from_millis(25));
-        let steps = 8;
+        std::thread::sleep(Duration::from_millis(35));
+        let steps = 12;
         for s in 1..=steps {
             let t = s as f64 / steps as f64;
             let cx = (ax0 as f64 + (ax1 - ax0) as f64 * t).round() as i32;
             let cy = (ay0 as f64 + (ay1 - ay0) as f64 * t).round() as i32;
             send_mouse(cx, cy, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(15));
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(25));
         send_mouse(0, 0, MOUSEEVENTF_LEFTUP);
+        std::thread::sleep(Duration::from_millis(80));
+
+        let after_rect = get_hwnd_rect(hwnd).unwrap_or(before_rect);
+        let moved_x = after_rect.x - before_rect.x;
+        let moved_y = after_rect.y - before_rect.y;
+        let window_moved = moved_x.abs() > 2.0 || moved_y.abs() > 2.0;
+        if window_moved {
+            session.update_window_bounds(wid, after_rect);
+        }
+
+        if is_titlebar_drag {
+            if !window_moved {
+                return Err(DesktopError::action_failed(
+                    "Window drag did not move the window (no-op); retry after focusing or use `move_window` for exact placement.",
+                ));
+            }
+            let exp_dx = (txi - fxi) as f64;
+            let exp_dy = (tyi - fyi) as f64;
+            let err_x = (moved_x - exp_dx).abs();
+            let err_y = (moved_y - exp_dy).abs();
+            if err_x > 12.0 || err_y > 12.0 {
+                return Err(DesktopError::action_failed(format!(
+                    "Window drag landed off target by ({err_x:.0},{err_y:.0}) px (expected delta ({exp_dx:.0},{exp_dy:.0}), actual ({moved_x:.0},{moved_y:.0}), new bounds ({:.0},{:.0},{:.0}x{:.0})); use `move_window` for exact placement across mixed-DPI monitors.",
+                    after_rect.x, after_rect.y, after_rect.width, after_rect.height
+                )));
+            }
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredVerified,
+                via: "global".into(),
+                message: format!(
+                    "Dragged window [{wid}] to ({:.0},{:.0},{:.0}x{:.0}) via global pointer path.",
+                    after_rect.x, after_rect.y, after_rect.width, after_rect.height
+                ),
+                window_id: wid,
+                pre_action_tree_hash: pre_hash,
+                allow_hash_verification: true,
+                settle_after_action: false,
+            });
+        }
 
         let mut selection_changed = false;
         for _ in 0..3 {
@@ -3248,7 +3616,7 @@ pub fn drag(
         }
 
         return Ok(ActionReceipt {
-            delivery: if selection_changed {
+            delivery: if selection_changed || window_moved {
                 DeliveryStatus::DeliveredVerified
             } else {
                 DeliveryStatus::DeliveredUnverified
@@ -4190,6 +4558,112 @@ mod tests {
     }
 
     #[test]
+    fn resolve_target_window_handles_stale_title_and_wrong_pid_mismatch() {
+        let mut w_chrome = mk_win(200, "chrome", "MM Clicked A - Google Chrome", true);
+        w_chrome.hwnd = HWND(1838412usize as *mut c_void);
+        let mut w_notepad = mk_win(300, "notepad", "Untitled - Notepad", false);
+        w_notepad.hwnd = HWND(999001usize as *mut c_void);
+
+        // Stale window title with valid window_id still resolves the window directly.
+        let found = resolve_target_window_in(
+            vec![w_chrome.clone(), w_notepad.clone()],
+            "MM Test",
+            Some(1838412),
+        )
+        .unwrap();
+        assert_eq!(hwnd_to_i64(found.hwnd), 1838412);
+
+        // Empty app string with valid window_id resolves directly.
+        let found_empty = resolve_target_window_in(
+            vec![w_chrome.clone(), w_notepad.clone()],
+            "",
+            Some(1838412),
+        )
+        .unwrap();
+        assert_eq!(hwnd_to_i64(found_empty.hwnd), 1838412);
+
+        // Explicitly naming a different running app or PID rejects mismatched window_id.
+        let err_exe = resolve_target_window_in(
+            vec![w_chrome.clone(), w_notepad.clone()],
+            "notepad",
+            Some(1838412),
+        )
+        .unwrap_err();
+        assert_eq!(err_exe.code, crate::model::ErrorCode::Stale);
+
+        let err_pid = resolve_target_window_in(
+            vec![w_chrome, w_notepad],
+            "300",
+            Some(1838412),
+        )
+        .unwrap_err();
+        assert_eq!(err_pid.code, crate::model::ErrorCode::Stale);
+    }
+
+    #[test]
+    fn list_windows_distinguishes_unknown_display_from_empty_display() {
+        let mut w = mk_win(200, "chrome", "MM Test", true);
+        w.display_id = Some("display-2".into());
+        let displays = vec![
+            DisplayInfo {
+                id: "display-1".into(),
+                name: r"\\.\DISPLAY1".into(),
+                index: 1,
+                is_primary: true,
+                bounds: Rect { x: 0.0, y: 0.0, width: 3840.0, height: 2160.0 },
+                work_area: Rect { x: 0.0, y: 0.0, width: 3840.0, height: 2088.0 },
+                dpi_x: 144,
+                dpi_y: 144,
+                scale_factor: 1.5,
+            },
+            DisplayInfo {
+                id: "display-2".into(),
+                name: r"\\.\DISPLAY2".into(),
+                index: 2,
+                is_primary: false,
+                bounds: Rect { x: 3840.0, y: -82.0, width: 1920.0, height: 1080.0 },
+                work_area: Rect { x: 3840.0, y: -82.0, width: 1920.0, height: 1032.0 },
+                dpi_x: 96,
+                dpi_y: 96,
+                scale_factor: 1.0,
+            },
+        ];
+
+        // Running app with no windows on valid display-1 returns empty Ok(vec![]).
+        let empty = list_windows_in(vec![w.clone()], "chrome", Some("display-1"), &displays).unwrap();
+        assert!(empty.is_empty());
+
+        // Unknown display returns InvalidArgs.
+        let bad_disp = list_windows_in(vec![w.clone()], "chrome", Some("display-9"), &displays).unwrap_err();
+        assert_eq!(bad_disp.code, crate::model::ErrorCode::InvalidArgs);
+
+        // Unknown app returns AppNotFound.
+        let no_app = list_windows_in(vec![w], "no-such-app", Some("display-1"), &displays).unwrap_err();
+        assert_eq!(no_app.code, crate::model::ErrorCode::AppNotFound);
+    }
+
+    #[test]
+    fn compute_scroll_wheel_delta_scales_to_viewport_page() {
+        // 1500x1200 @ 150% -> ~680 CSS px viewport -> ~5.78 notches -> ~694 delta
+        let d_hi = compute_scroll_wheel_delta(
+            1.0,
+            Rect { x: 0.0, y: 0.0, width: 1500.0, height: 1200.0 },
+            1.5,
+            "down",
+        );
+        assert!(d_hi > 400 && d_hi < 1200, "unexpected delta {d_hi}");
+
+        // 1000x800 @ 100% -> 680 CSS px viewport -> ~694 delta
+        let d_std = compute_scroll_wheel_delta(
+            1.0,
+            Rect { x: 3840.0, y: 0.0, width: 1000.0, height: 800.0 },
+            1.0,
+            "down",
+        );
+        assert_eq!(d_hi, d_std);
+    }
+
+    #[test]
     fn live_windows_list_displays_returns_primary_and_valid_bounds() {
         let layout = list_displays().unwrap();
         assert!(!layout.displays.is_empty());
@@ -4198,6 +4672,24 @@ mod tests {
         for d in &layout.displays {
             assert!(d.bounds.width > 0.0 && d.bounds.height > 0.0);
             assert!(d.scale_factor > 0.0);
+        }
+
+        let cap_res = capture_screen(&crate::backend::CaptureScreenParams {
+            display: Some("primary".into()),
+            max_image_edge: 512,
+            image_format: ImageFormat::Jpeg,
+            max_image_bytes: 110_000,
+            region: None,
+        });
+        match cap_res {
+            Ok(cap) => {
+                assert!(!cap.screenshot_base64.is_empty());
+                assert!(cap.image_meta.width <= 512 && cap.image_meta.height <= 512);
+            }
+            Err(e) if unsafe { GetForegroundWindow().0.is_null() } => {
+                assert_eq!(e.code, crate::model::ErrorCode::StateUnavailable);
+            }
+            Err(e) => panic!("capture_screen failed on unlocked desktop: {e:?}"),
         }
     }
 }

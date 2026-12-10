@@ -9,19 +9,19 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.9-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9)
-[![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.13-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13)
+[![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
-[![Linux](https://img.shields.io/badge/Linux-x86__64%20AppImage%20%7C%20.deb-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
+[![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
-[![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-26%20個伺服器-10B981?style=for-the-badge)](#-26-個官方-mcp-伺服器目錄官方圖示總覽)
+[![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-28%20個伺服器-10B981?style=for-the-badge)](#-28-個官方及內置-mcp-伺服器目錄官方圖示總覽)
 [![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2019%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
 [![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-5-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
 </div>
 
-Waystone 為 **Windows**、**macOS（Apple Silicon）** 與 **Linux（`x86_64`）** 的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具** 及 **Agent Skills (`SKILL.md`)** 統一閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。
+Waystone 為 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon）** 與 **Linux（`x86_64` 與 `aarch64` ARM64）** 的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具**、**原生桌面電腦操作（Desktop Pilot）** 及 **Agent Skills (`SKILL.md`)** 統一閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。
 
 ---
 
@@ -82,8 +82,9 @@ flowchart LR
         PROJ["動態導引監控 (Skill / Rule)<br/>及全代理自動技能投影"]
     end
 
-    subgraph Servers["26 個官方 MCP 伺服器 + 36 項外部官方技能"]
-        ST["延遲啟動 npx / uvx Stdio (5)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB"]
+    subgraph Servers["28 個官方及內置 MCP 伺服器 + 36 項外部官方技能"]
+        DP["內置電腦操作 (1)<br/>Desktop Pilot（16 項多螢幕桌面自動化及截圖工具）"]
+        ST["延遲啟動 npx / uvx Stdio (6)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB · gflow"]
         OA["遠端 HTTP 與 OAuth 2.1 (12)<br/>文件 · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
     end
@@ -98,10 +99,13 @@ flowchart LR
 ## ✨ 核心特色
 
 - 🖥️ **自適應原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
-  - 同一套 Rust 程式碼編譯原生支援 **Windows（x64）**、**macOS（Apple Silicon arm64）** 及 **Linux（`x86_64`）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
+  - 同一套 Rust 程式碼編譯原生支援 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon `arm64`）** 及 **Linux（`x86_64` 與 `aarch64` ARM64）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
   - 全面適配精簡（`800×600`）、預設與寬螢幕視窗（檢查器抽屜自動貼合內容高度、卡片／標籤自動換行、「我的目錄」一鍵 `×` 移除）、**繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**及 **開機自動啟動**。
-- 🧩 **26 個精選官方 MCP 伺服器目錄（免 Docker）**：
-  - **5 個延遲啟動 `npx` / `uvx` stdio 伺服器**（Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄，並於 Windows 直接透過 `node.exe` 執行內置 `npx-cli.js` 及清理 `PATH` 引號，徹底解決 Firebase MCP 及舊版全域 npm shim 問題）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，並透過 Streamable HTTP SSE 與 stdio 即時推送 MCP `list_changed` 通知。
+- 🖱️ **內置 Desktop Pilot（原生 Computer Use 電腦操作，16 項工具，零額外記憶體）**：
+  - 直接在 Waystone 處理程序內原生執行，毋須額外啟動 Node.js／Python 子程序（`list_displays`、`capture_screen`、`list_apps`、`list_windows`、`get_app_state`、`query_elements`、`wait_for_state`、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`、`set_value`、`focus_window`、`move_window`）。
+  - 完整支援 **多螢幕與混合 DPI 縮放**（`PerMonitorV2` 實體像素座標、負座標延伸螢幕、`capture_screen` 單螢幕／全桌面截圖、`move_window` 跨螢幕精準定位）、Chrome 冷啟動無障礙樹預熱、`window_id` 跨標題變更鎖定、唯讀模式（Safe Mode）相容及全域實體輸入即時開關。
+- 🧩 **28 個精選官方及內置 MCP 伺服器目錄（免 Docker）**：
+  - **1 個內置原生電腦操作外掛**（`Desktop Pilot`）、**6 個延遲啟動 `npx` / `uvx` / CLI stdio 伺服器**（包含 **Google Flow (`gflow`)**、Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，支援 `mcp-add`／`mcp-remove` 動態增刪與即時 MCP `list_changed` 通知。
 - 🛡️ **每工具安全審查、互動表單授權彈窗、測試場與即時日誌**：
   - 可為任何伺服器開啟 **唯讀模式（Safe Mode）** 封鎖寫入操作、逐一開關工具、支援 **MCP 無狀態 HTTP 表單授權（`2026-07-28`）** 及高風險工具 **人工審批彈窗確認**（附參數 JSON 預覽），並透過 **工具測試場（Playground）** 測試工具與檢視 `stderr` 即時日誌。
 - 🔐 **啟用前驗證把關、多帳戶 OAuth 與加密保險庫**：
@@ -117,9 +121,15 @@ flowchart LR
 
 ---
 
-## 🧩 26 個官方 MCP 伺服器目錄（官方圖示總覽）
+## 🧩 28 個官方及內置 MCP 伺服器目錄（官方圖示總覽）
 
-### 本機 `npx` / `uvx` Stdio 伺服器（5 個）— 按需啟動、閒置自動回收
+### 內置原生伺服器（1 個）— 零額外子程序
+
+| 圖示 | 伺服器名稱 | 執行方式 | 說明 |
+| :---: | :--- | :--- | :--- |
+| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | 內置 Rust（`waystone-desktop`） | 16 項電腦操作工具：多螢幕 `list_displays`、`capture_screen`、`move_window`、無障礙樹檢視、自適應截圖、點擊、拖曳、捲動、輸入及快捷鍵 |
+
+### 本機 `npx` / `uvx` / CLI Stdio 伺服器（6 個）— 按需啟動、閒置自動回收
 
 | 圖示 | 伺服器名稱 | 執行指令 | 說明 |
 | :---: | :--- | :--- | :--- |
@@ -128,6 +138,7 @@ flowchart LR
 | <img src="assets/plugin-icons/git.svg" width="22" height="22" alt="Git" /> | **Git** (`git`) | `uvx mcp-server-git` | 儲存庫狀態、Commit 歷史、Diff 與分支操作 |
 | <img src="assets/plugin-icons/firebase.svg" width="22" height="22" alt="Firebase" /> | **Firebase** (`firebase`) | `npx -y firebase-tools@latest mcp` | Firestore、Auth、Realtime DB、Hosting、安全規則與 Crashlytics（內附全部 15 項官方 `firebase/agent-skills`） |
 | <img src="assets/plugin-icons/mongodb-atlas.svg" width="22" height="22" alt="MongoDB Atlas" /> | **MongoDB Atlas** (`mongodb-atlas`) | `npx mongodb-mcp-server@latest` | 集合、Schema 與查詢（須填寫 `MDB_MCP_CONNECTION_STRING`） |
+| <img src="assets/plugin-icons/gflow.svg" width="22" height="22" alt="Google Flow" /> | **Google Flow (gflow)** (`gflow`) | `gflow mcp run` | Google Flow AI 影片／影像生成 CLI MCP 伺服器 |
 
 ### 免驗證遠端文件 HTTP 伺服器（3 個）
 
@@ -171,14 +182,14 @@ flowchart LR
 
 ## 📦 安裝方式
 
-### Windows 10 / 11（x64）
+### Windows 10 / 11（`x64` 與 `ARM64`）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9) 下載 **`Waystone-0.1.0-beta.9-x64-setup.exe`**。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.9-x64-portable.zip`**，解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13) 下載 **`Waystone-0.1.0-beta.13-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.13-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.13-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
 ### macOS（Apple Silicon `arm64`，macOS 13+）
 
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9) 下載 **`Waystone-0.1.0-beta.9-macos-arm64.dmg`**。
+1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13) 下載 **`Waystone-0.1.0-beta.13-macos-arm64.dmg`**。
 2. 開啟 `.dmg` 並將 **`Waystone.app`** 拖曳至 **應用程式（Applications）** 資料夾。
 3. **首次啟動 Gatekeeper 說明 *（Ad-hoc 簽章版本）***：由於此開源版本採用 Ad-hoc 簽章（無付費 Apple Developer ID 憑證），首次開啟若遭 macOS 攔截，請於終端機執行一次：
    ```bash
@@ -186,18 +197,18 @@ flowchart LR
    ```
    *（或在 `Waystone.app` 上按 **右鍵 → 打開（Open）**。）*
 
-### Linux（`x86_64`，支援 X11 與 Wayland）
+### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
-1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.9) 下載 **`Waystone-0.1.0-beta.9-linux-x86_64.AppImage`**，然後執行：
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.13) 下載 **`Waystone-0.1.0-beta.13-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
    ```bash
-   chmod +x Waystone-0.1.0-beta.9-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.9-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.13-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.13-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.9-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.13-linux-amd64.deb
    ```
-3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.9-linux-x86_64.tar.gz`** 解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.13-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
 ### 從原始碼建置（Windows、macOS 與 Linux）
 
@@ -206,23 +217,24 @@ flowchart LR
 - 選用（編譯 Windows `.exe` 安裝檔）：[Inno Setup 6](https://jrsoftware.org/isinfo.php)（`ISCC.exe`）
 
 ```powershell
-# Windows
+# Windows (x64 或 arm64)
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.9"
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.13" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.13" -Arch arm64
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.9
+./scripts/build-macos-dmg.sh 0.1.0-beta.13
 ```
 
 ```bash
-# Linux (x86_64)
+# Linux (x86_64 或 aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.9
+bash scripts/build-linux.sh 0.1.0-beta.13
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*

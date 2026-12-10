@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_EDGE};
 use crate::model::{
-    ActionReceipt, AppInfo, AppSnapshot, CoordSpace, DesktopError, DisplayLayout, ElementRecord,
-    Rect, ReturnStateMode, TextLimit, WindowInfo,
+    ActionReceipt, AppInfo, AppSnapshot, CoordSpace, DesktopError, DisplayInfo, DisplayLayout,
+    ElementRecord, ImageMeta, Rect, ReturnStateMode, TextLimit, WindowInfo,
 };
 use crate::session::SessionStore;
 
@@ -83,6 +83,36 @@ pub struct GetStateParams {
 pub struct FocusWindowParams {
     pub app: String,
     pub window_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureScreenParams {
+    pub display: Option<String>,
+    pub max_image_edge: u32,
+    pub image_format: ImageFormat,
+    pub max_image_bytes: usize,
+    pub region: Option<Rect>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenCapture {
+    pub display_id: String,
+    pub bounds: Rect,
+    pub scale_factor: f64,
+    pub displays: Vec<DisplayInfo>,
+    pub image_meta: ImageMeta,
+    pub screenshot_base64: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MoveWindowParams {
+    pub app: String,
+    pub window_id: Option<i64>,
+    pub x: i32,
+    pub y: i32,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub display: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -412,6 +442,41 @@ pub fn focus_window(
     return macos::focus_window(params, session);
     #[cfg(target_os = "linux")]
     return linux::focus_window(params, session);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (params, session);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn capture_screen(params: &CaptureScreenParams) -> Result<ScreenCapture, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::capture_screen(params);
+    #[cfg(target_os = "macos")]
+    return macos::capture_screen(params);
+    #[cfg(target_os = "linux")]
+    return linux::capture_screen(params);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = params;
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn move_window(
+    params: &MoveWindowParams,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::move_window(params, session);
+    #[cfg(target_os = "macos")]
+    return macos::move_window(params, session);
+    #[cfg(target_os = "linux")]
+    return linux::move_window(params, session);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (params, session);

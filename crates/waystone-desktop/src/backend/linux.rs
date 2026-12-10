@@ -460,3 +460,20 @@ pub fn focus_window(
         settle_after_action: false,
     })
 }
+
+pub fn capture_screen(
+    _params: &crate::backend::CaptureScreenParams,
+) -> Result<crate::backend::ScreenCapture, DesktopError> {
+    Err(DesktopError::not_supported(
+        "capture_screen is not yet implemented on Linux",
+    ))
+}
+
+pub fn move_window(
+    _params: &crate::backend::MoveWindowParams,
+    _session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    Err(DesktopError::not_supported(
+        "move_window is not yet implemented on Linux",
+    ))
+}

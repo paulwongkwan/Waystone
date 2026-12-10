@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    self, ClickParams, DesktopConfig, DragParams, FocusWindowParams, GetStateParams,
-    PressKeyParams, QueryParams, ScrollParams, SecondaryActionParams, SetValueParams,
-    TypeTextParams,
+    self, CaptureScreenParams, ClickParams, DesktopConfig, DragParams, FocusWindowParams,
+    GetStateParams, MoveWindowParams, PressKeyParams, QueryParams, ScrollParams,
+    SecondaryActionParams, SetValueParams, TypeTextParams,
 };
 use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_BYTES};
 use crate::model::{
@@ -18,10 +18,36 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
     vec![
         DesktopToolDef {
             name: "list_displays".into(),
-            description: "Desktop monitor/display tool: list all active physical displays/screens on this computer (display id, primary status, virtual desktop bounds, work area, DPI, and scale_factor) plus overall virtual_bounds for multi-monitor window & app coordinates.".into(),
+            description: "Desktop monitor/display tool: list all active physical displays/screens on this computer (display id, primary status, virtual desktop bounds, work area, DPI, and scale_factor) plus overall virtual_bounds. All screen coordinates and bounds are physical pixels on the virtual desktop (which may include negative x/y), NOT logical DIPs.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        DesktopToolDef {
+            name: "capture_screen".into(),
+            description: "Desktop screen capture tool: capture a screenshot of a specific physical display (e.g. \"display-1\", \"display-2\", \"primary\") or the entire multi-monitor virtual desktop (\"all\" / omitted), returning display bounds, scale_factor, and physical-pixel metadata.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "display": { "type": "string", "description": "Display id (e.g. display-1, display-2), 1-based index, \"primary\", monitor device name, or \"all\"/omitted for the full virtual desktop" },
+                    "max_image_edge": { "type": "integer", "minimum": 256, "description": "Max screenshot long edge in pixels (default 1280)" },
+                    "image_format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Screenshot encoding format (default jpeg)" },
+                    "max_image_bytes": { "type": "integer", "minimum": 16384, "maximum": 2000000, "description": "Adaptive raw image byte budget (default 110000)" },
+                    "region": {
+                        "type": "object",
+                        "description": "Optional crop rectangle in physical pixels relative to the captured display/virtual-desktop origin",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number", "minimum": 24 },
+                            "height": { "type": "number", "minimum": 24 }
+                        },
+                        "required": ["x", "y", "width", "height"],
+                        "additionalProperties": false
+                    }
+                },
                 "additionalProperties": false
             }),
         },
@@ -36,7 +62,7 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "list_windows".into(),
-            description: "List an app's visible top-level and owned popup windows as JSON with window_id, title, bounds, display_id, scale_factor, and focus state.".into(),
+            description: "List an app's visible top-level and owned popup windows as JSON with window_id, title, physical-pixel bounds, display_id, scale_factor, and focus state. Returns empty `windows: []` when the app is running but has no windows on the requested display, or `[InvalidArgs]` for an unknown display.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -49,12 +75,12 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "get_app_state".into(),
-            description: "Inspect a running desktop app window: returns an indexed UI accessibility tree and/or an adaptive JPEG screenshot (or PNG) with scale metadata. Call this before element-targeted actions (note: viewport-virtualized apps such as Chrome renumber indices after scrolling or navigation).".into(),
+            description: "Inspect a running desktop app window (by `app` and/or `window_id`): returns an indexed UI accessibility tree and/or an adaptive JPEG/PNG screenshot with scale metadata. For full-desktop or per-display screenshots, use `capture_screen`. Call this before element-targeted actions (Chrome renumbers indices after scrolling or navigation).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, Taskbar, or PID" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows" },
+                    "app": { "type": "string", "description": "App name, window title, Taskbar, or PID (optional when `window_id` is provided)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows (works even after the window title changes)" },
                     "include_ax": { "type": "boolean", "default": true, "description": "Include accessibility tree, focus, and selection" },
                     "include_screenshot": { "type": "boolean", "default": false, "description": "Capture and return a resized JPEG/PNG screen capture (default false to keep responses compact)" },
                     "text_limit": {
@@ -82,7 +108,6 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
                         "additionalProperties": false
                     }
                 },
-                "required": ["app"],
                 "additionalProperties": false
             }),
         },
@@ -92,7 +117,7 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "text": { "type": "string", "description": "Match element name or value" },
                     "role": { "type": "string", "description": "Control role (e.g. Button, Edit, MenuItem, CheckBox)" },
@@ -100,7 +125,6 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
                     "exact": { "type": "boolean", "default": false, "description": "Require exact text match instead of substring" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Max matches to return (default 20)" }
                 },
-                "required": ["app"],
                 "additionalProperties": false
             }),
         },
@@ -110,7 +134,7 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id" },
                     "wait_for_text": { "type": "string", "description": "Substring to wait for in the accessibility tree" },
                     "wait_for_role": { "type": "string", "description": "Role name to wait for" },
@@ -118,30 +142,28 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
                     "settle_ms": { "type": "integer", "minimum": 50, "description": "Steady-tree settle window in ms when no text/role filter is given (default 150)" },
                     "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Max wait duration in ms (default 5000)" }
                 },
-                "required": ["app"],
                 "additionalProperties": false
             }),
         },
         DesktopToolDef {
             name: "click".into(),
-            description: "Desktop mouse click tool: click a UI element by element_index/element_id, or click coordinates (x, y) in window-local pixels by default (use coord_space=\"screenshot\" or \"screen\" if needed). Uses accessibility patterns first, then global pointer (enabled by default; toggle in Desktop Pilot Configure).".into(),
+            description: "Desktop mouse click tool: click a UI element by element_index/element_id, or click coordinates (x, y) in window-local pixels by default (coord_space=\"screen\" uses physical virtual-desktop pixels, which may include negative x/y, NOT DIPs; coord_space=\"screenshot\" uses image pixels). Auto-refreshes live window bounds before coordinate clicks.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows (works even after title changes)" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
                     "x": { "type": "number", "description": "X pixel coordinate (window-local by default; see coord_space)" },
                     "y": { "type": "number", "description": "Y pixel coordinate (window-local by default; see coord_space)" },
-                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for (x, y): window (default, window-local px), screenshot (scaled/cropped image px), or screen (desktop px)" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for (x, y): window (default, window-local physical px), screenshot (scaled/cropped image px), or screen (physical virtual-desktop px, may be negative, NOT DIPs)" },
                     "screenshot_id": { "type": "string", "description": "Screenshot ID from get_app_state (required for coord_space=\"screenshot\" after a region crop)" },
                     "click_count": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Number of clicks (default 1)" },
                     "mouse_button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default left)" },
                     "click_method": { "type": "string", "enum": ["auto", "accessibility", "app_post", "global"], "description": "Click delivery method (default auto)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh: ax (default), full (AX + screenshot), or none" }
                 },
-                "required": ["app"],
                 "additionalProperties": false
             }),
         },
@@ -151,56 +173,56 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
                     "action": { "type": "string", "enum": ["invoke", "toggle", "select", "expand", "collapse", "focus", "increment", "decrement"], "description": "Accessibility action name" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
-                "required": ["app", "action"],
+                "required": ["action"],
                 "additionalProperties": false
             }),
         },
         DesktopToolDef {
             name: "scroll".into(),
-            description: "Desktop mouse wheel tool: scroll a window UI element or coordinate (window-local pixels by default) up, down, left, or right by pages (> 0). Note: viewport-virtualized apps such as Chrome renumber element indices after scrolling.".into(),
+            description: "Desktop mouse wheel tool: scroll a window UI element or coordinate (window-local pixels by default; coord_space=\"screen\" uses physical virtual-desktop pixels, NOT DIPs) up, down, left, or right by `pages` (~1 viewport page per unit; use 0.25 for small scrolls).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Target element index" },
                     "x": { "type": "number", "description": "X pixel coordinate (window-local by default; if element target omitted)" },
                     "y": { "type": "number", "description": "Y pixel coordinate (window-local by default; if element target omitted)" },
-                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for (x, y): window (default), screenshot, or screen" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for (x, y): window (default), screenshot, or screen (physical virtual-desktop px, NOT DIPs)" },
                     "screenshot_id": { "type": "string", "description": "Screenshot ID from get_app_state (required for coord_space=\"screenshot\" after a region crop)" },
-                    "pages": { "type": "number", "exclusiveMinimum": 0, "description": "Pages to scroll (> 0, fractional supported, default 1)" },
+                    "pages": { "type": "number", "exclusiveMinimum": 0, "description": "Viewport pages to scroll (> 0, fractional supported, default 1)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
-                "required": ["app", "direction"],
+                "required": ["direction"],
                 "additionalProperties": false
             }),
         },
         DesktopToolDef {
             name: "drag".into(),
-            description: "Desktop mouse drag tool: drag from (from_x, from_y) to (to_x, to_y) in window-local pixels by default (or coord_space=\"screenshot\"/\"screen\") using global pointer (enabled by default; toggle in Desktop Pilot Configure).".into(),
+            description: "Desktop mouse drag tool: drag from (from_x, from_y) to (to_x, to_y) in window-local pixels by default (coord_space=\"screen\" uses physical virtual-desktop pixels, which may be negative, NOT DIPs). Verifies title-bar window drags and updates cached window bounds automatically; for exact multi-monitor window placement, prefer `move_window`.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
                     "from_x": { "type": "number" },
                     "from_y": { "type": "number" },
                     "to_x": { "type": "number" },
                     "to_y": { "type": "number" },
-                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for drag endpoints: window (default), screenshot, or screen" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for drag endpoints: window (default), screenshot, or screen (physical virtual-desktop px, NOT DIPs)" },
                     "screenshot_id": { "type": "string", "description": "Screenshot ID from get_app_state (required for coord_space=\"screenshot\" after a region crop)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
-                "required": ["app", "from_x", "from_y", "to_x", "to_y"],
+                "required": ["from_x", "from_y", "to_x", "to_y"],
                 "additionalProperties": false
             }),
         },
@@ -210,7 +232,7 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
                     "text": { "type": "string", "minLength": 1, "description": "Non-empty literal text to type" },
                     "element_id": { "type": "string", "description": "Element ID to focus before typing (observation-scoped; falls back to element_index if both are provided)" },
@@ -218,7 +240,7 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
                     "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
-                "required": ["app", "text"],
+                "required": ["text"],
                 "additionalProperties": false
             }),
         },
@@ -228,13 +250,13 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
                     "key": { "type": "string", "description": "Key or key-combination (xdotool or friendly syntax)" },
                     "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto: WM_KEYDOWN/WM_KEYUP for single keys, global SendInput for modifier chords; pass `global` for global SendInput on single keys)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
-                "required": ["app", "key"],
+                "required": ["key"],
                 "additionalProperties": false
             }),
         },
@@ -244,14 +266,14 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
                     "value": { "type": "string", "description": "Value to assign" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
-                "required": ["app", "value"],
+                "required": ["value"],
                 "additionalProperties": false
             }),
         },
@@ -261,11 +283,29 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, executable, window title, or PID" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"] }
                 },
-                "required": ["app"],
+                "additionalProperties": false
+            }),
+        },
+        DesktopToolDef {
+            name: "move_window".into(),
+            description: "Exact window placement and optional resize in physical screen pixels on the virtual desktop (or relative to a `display` work area). Handles mixed-DPI monitor transitions and updates cached window bounds immediately.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
+                    "x": { "type": "integer", "description": "Target X in physical pixels (virtual desktop origin, or relative to `display` work area when `display` is set)" },
+                    "y": { "type": "integer", "description": "Target Y in physical pixels (virtual desktop origin, or relative to `display` work area when `display` is set)" },
+                    "width": { "type": "integer", "minimum": 120, "description": "Optional target window width in physical pixels" },
+                    "height": { "type": "integer", "minimum": 80, "description": "Optional target window height in physical pixels" },
+                    "display": { "type": "string", "description": "Optional target display id (e.g. display-2, primary); when set, (x, y) is offset from that display's work_area origin" },
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                },
+                "required": ["x", "y"],
                 "additionalProperties": false
             }),
         },
@@ -279,6 +319,17 @@ fn req_str(args: &Value, key: &str) -> Result<String, DesktopError> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .ok_or_else(|| DesktopError::invalid_args(format!("Missing required argument `{key}`")))
+}
+
+fn req_app_or_window(args: &Value) -> Result<(String, Option<i64>), DesktopError> {
+    let app = opt_str(args, "app").unwrap_or_default();
+    let window_id = opt_i64(args, "window_id")?;
+    if app.is_empty() && window_id.is_none() {
+        return Err(DesktopError::invalid_args(
+            "Provide `app` or `window_id`",
+        ));
+    }
+    Ok((app, window_id))
 }
 
 fn opt_str(args: &Value, key: &str) -> Option<String> {
@@ -539,8 +590,85 @@ pub async fn execute_tool(
             let res = tokio::task::spawn_blocking(backend::list_displays).await;
             match res {
                 Ok(Ok(layout)) => {
-                    let body = serde_json::to_string_pretty(&layout).unwrap_or_else(|_| "{}".into());
+                    let body = serde_json::to_string_pretty(&json!({
+                        "coordinate_space": "physical_screen_pixels",
+                        "coordinate_note": "All display bounds, work_area, virtual_bounds, and coord_space=\"screen\" coordinates are physical pixels on the virtual desktop (which may include negative x/y on monitors left of or above the primary display), NOT logical DIPs.",
+                        "virtual_bounds": layout.virtual_bounds,
+                        "displays": layout.displays,
+                    }))
+                    .unwrap_or_else(|_| "{}".into());
                     DesktopToolResult::ok_text(body)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "capture_screen" => {
+            let display = opt_str(&args, "display");
+            let max_image_edge = args
+                .get("max_image_edge")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as u32).clamp(256, 4096))
+                .unwrap_or(cfg.default_max_image_edge);
+            let image_format = match ImageFormat::parse(opt_str(&args, "image_format").as_deref()) {
+                Ok(f) => f,
+                Err(e) => return DesktopToolResult::from_error(&DesktopError::invalid_args(e.to_string())),
+            };
+            let max_image_bytes = args
+                .get("max_image_bytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(16_384, 2_000_000))
+                .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+            let region = if let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) {
+                let (Some(x), Some(y), Some(w), Some(h)) = (
+                    reg_val.get("x").and_then(|v| v.as_f64()),
+                    reg_val.get("y").and_then(|v| v.as_f64()),
+                    reg_val.get("width").and_then(|v| v.as_f64()),
+                    reg_val.get("height").and_then(|v| v.as_f64()),
+                ) else {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` requires finite numeric `x`, `y`, `width`, and `height`",
+                    ));
+                };
+                if w < 24.0 || h < 24.0 {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` width and height must be >= 24",
+                    ));
+                }
+                Some(Rect { x, y, width: w, height: h })
+            } else {
+                None
+            };
+            let params = CaptureScreenParams {
+                display,
+                max_image_edge,
+                image_format,
+                max_image_bytes,
+                region,
+            };
+            match tokio::task::spawn_blocking(move || backend::capture_screen(&params)).await {
+                Ok(Ok(cap)) => {
+                    let meta_text = serde_json::to_string_pretty(&json!({
+                        "display_id": cap.display_id,
+                        "coordinate_space": "physical_screen_pixels",
+                        "coordinate_note": "Bounds and screen coordinates are physical pixels on the virtual desktop (may include negative x/y), NOT logical DIPs.",
+                        "bounds": cap.bounds,
+                        "scale_factor": cap.scale_factor,
+                        "image": cap.image_meta,
+                        "displays": cap.displays,
+                    }))
+                    .unwrap_or_else(|_| "{}".into());
+                    DesktopToolResult {
+                        content: vec![
+                            DesktopContent::Text(meta_text),
+                            DesktopContent::Image {
+                                data: cap.screenshot_base64,
+                                mime_type: cap.image_meta.mime_type,
+                            },
+                        ],
+                        is_error: false,
+                        structured_content: None,
+                    }
                 }
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
@@ -564,11 +692,25 @@ pub async fn execute_tool(
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
             let display = opt_str(&args, "display");
+            let display_copy = display.clone();
+            let app_copy = app.clone();
             let res = tokio::task::spawn_blocking(move || backend::list_windows(&app, display.as_deref())).await;
             match res {
                 Ok(Ok(windows)) => {
-                    let body = serde_json::to_string_pretty(&json!({ "windows": windows }))
-                        .unwrap_or_else(|_| "{}".into());
+                    let val = if windows.is_empty() {
+                        if let Some(d) = display_copy {
+                            json!({
+                                "windows": windows,
+                                "display": d,
+                                "note": format!("`{app_copy}` has no visible windows on `{d}`.")
+                            })
+                        } else {
+                            json!({ "windows": windows })
+                        }
+                    } else {
+                        json!({ "windows": windows })
+                    };
+                    let body = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
                     DesktopToolResult::ok_text(body)
                 }
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
@@ -576,11 +718,7 @@ pub async fn execute_tool(
             }
         }
         "get_app_state" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -684,11 +822,7 @@ pub async fn execute_tool(
             }
         }
         "query_elements" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -756,11 +890,7 @@ pub async fn execute_tool(
             }
         }
         "wait_for_state" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -847,11 +977,7 @@ pub async fn execute_tool(
             }
         }
         "click" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -915,11 +1041,7 @@ pub async fn execute_tool(
             }
         }
         "perform_secondary_action" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -959,11 +1081,7 @@ pub async fn execute_tool(
             }
         }
         "scroll" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -1027,11 +1145,7 @@ pub async fn execute_tool(
             }
         }
         "drag" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -1076,11 +1190,7 @@ pub async fn execute_tool(
             }
         }
         "type_text" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -1124,11 +1234,7 @@ pub async fn execute_tool(
             }
         }
         "press_key" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -1159,11 +1265,7 @@ pub async fn execute_tool(
             }
         }
         "set_value" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -1204,11 +1306,7 @@ pub async fn execute_tool(
             }
         }
         "focus_window" => {
-            let app = match req_str(&args, "app") {
-                Ok(a) => a,
-                Err(e) => return DesktopToolResult::from_error(&e),
-            };
-            let window_id = match opt_i64(&args, "window_id") {
+            let (app, window_id) = match req_app_or_window(&args) {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -1227,6 +1325,53 @@ pub async fn execute_tool(
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
         }
+        "move_window" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let Some(x) = args.get("x").and_then(|v| v.as_i64()) else {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Missing required integer `x`",
+                ));
+            };
+            let Some(y) = args.get("y").and_then(|v| v.as_i64()) else {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Missing required integer `y`",
+                ));
+            };
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_i64())
+                .map(|w| w.max(120) as i32);
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_i64())
+                .map(|h| h.max(80) as i32);
+            let display = opt_str(&args, "display");
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let params = MoveWindowParams {
+                app: app.clone(),
+                window_id,
+                x: x as i32,
+                y: y as i32,
+                width,
+                height,
+                display,
+            };
+            let s2 = Arc::clone(&session);
+            match tokio::task::spawn_blocking(move || backend::move_window(&params, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
         other => DesktopToolResult::from_error(&DesktopError::not_supported(format!(
             "Unknown Desktop Pilot tool `{other}`"
         ))),
@@ -1238,9 +1383,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_14_tools_have_strict_object_schemas_and_global_default_on() {
+    fn all_16_tools_have_strict_object_schemas_and_global_default_on() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 16);
         for d in defs {
             assert_eq!(d.input_schema["type"], "object");
             assert_eq!(d.input_schema["additionalProperties"], false);
@@ -1391,7 +1536,25 @@ mod tests {
             panic!("Expected text output");
         };
         let d_parsed: Value = serde_json::from_str(d_txt).unwrap();
+        assert_eq!(d_parsed["coordinate_space"], "physical_screen_pixels");
+        assert!(d_parsed["coordinate_note"].as_str().unwrap().contains("negative"));
         assert!(!d_parsed["displays"].as_array().unwrap().is_empty());
         assert!(d_parsed["virtual_bounds"]["width"].as_f64().unwrap() > 0.0);
+
+        let cap_res = execute_tool(
+            "capture_screen",
+            json!({"display": "primary", "max_image_edge": 512}),
+            DesktopConfig::default(),
+            Arc::new(SessionStore::new()),
+        )
+        .await;
+        if cap_res.is_error {
+            assert_eq!(
+                cap_res.structured_content.as_ref().and_then(|v| v["code"].as_str()),
+                Some("STATE_UNAVAILABLE")
+            );
+        } else {
+            assert_eq!(cap_res.content.len(), 2);
+        }
     }
 }

@@ -188,6 +188,21 @@ impl SessionStore {
         Self::enforce_cap_locked(&mut inner);
     }
 
+    pub fn update_window_bounds(&self, window_id: i64, new_bounds: Rect) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut inner, now);
+        if let Some(entry) = inner.by_window.get_mut(&window_id) {
+            let size_changed = (entry.window_bounds.width - new_bounds.width).abs() > 2.0
+                || (entry.window_bounds.height - new_bounds.height).abs() > 2.0;
+            entry.window_bounds = new_bounds;
+            entry.updated_at = now;
+            if size_changed {
+                entry.image_meta = None;
+            }
+        }
+    }
+
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.by_window.clear();

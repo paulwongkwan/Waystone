@@ -4503,13 +4503,13 @@ for line in sys.stdin:
             .await;
         assert!(disabled_call.is_error);
 
-        // Enable desktop-pilot -> 14 tools indexed immediately in SQLite.
+        // Enable desktop-pilot -> 16 tools indexed immediately in SQLite.
         gw.set_plugin_enabled("desktop-pilot", true).await.unwrap();
         let indexed = gw
             .db()
             .count_tools_for_plugins(&["desktop-pilot".into()])
             .unwrap();
-        assert_eq!(indexed, 14);
+        assert_eq!(indexed, 16);
 
         // search_tools discovers desktop-pilot tools with schema.
         let search_click = gw.search_tools("desktop click", None, 10, true).unwrap();
@@ -4527,15 +4527,15 @@ for line in sys.stdin:
             .iter()
             .any(|t| t["qualified_name"] == "desktop-pilot__list_apps"));
 
-        // P9: `tool` query and broad desktop query surface all 14 desktop-pilot tools.
+        // P9: `tool` query and broad desktop query surface all 16 desktop-pilot tools.
         let search_tool_kw = gw
             .search_tools("tool", Some("desktop-pilot"), 50, false)
             .unwrap();
-        assert_eq!(search_tool_kw["count"], 14);
+        assert_eq!(search_tool_kw["count"], 16);
         let search_broad = gw
             .search_tools("mouse keyboard window screen app", Some("desktop-pilot"), 50, false)
             .unwrap();
-        assert_eq!(search_broad["count"], 14);
+        assert_eq!(search_broad["count"], 16);
 
         // P8: nonsense query returns 0 hits; empty query without plugin fails cleanly.
         let search_noise = gw
@@ -4585,6 +4585,7 @@ for line in sys.stdin:
             "type_text",
             "set_value",
             "focus_window",
+            "move_window",
         ] {
             let reason = gw.is_tool_blocked("desktop-pilot", action);
             assert!(
@@ -4594,6 +4595,7 @@ for line in sys.stdin:
         }
         for obs in [
             "list_displays",
+            "capture_screen",
             "list_apps",
             "list_windows",
             "get_app_state",
