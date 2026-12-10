@@ -506,6 +506,12 @@ impl McpGateway {
             custom.custom = true;
             list.push(custom);
         }
+        list.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+        });
         list
     }
 
@@ -5092,5 +5098,26 @@ for line in sys.stdin:
             .call_discovered_tool("desktop-pilot__list_apps", json!({}))
             .await;
         assert!(after_disable.is_error);
+    }
+
+    #[tokio::test]
+    async fn plugin_states_returns_builtin_and_custom_plugins_sorted_alphabetically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
+        let mut cfg = AppConfig::default();
+        let (custom_a, _) = write_mock_tool_plugin(dir.path(), "alpha-custom", "alpha Custom", false);
+        let (custom_z, _) = write_mock_tool_plugin(dir.path(), "zeta-custom", "Zeta Custom", false);
+        cfg.custom_plugins.push(custom_z);
+        cfg.custom_plugins.push(custom_a);
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        let states = gw.plugin_states().await;
+        let names: Vec<String> = states.iter().map(|s| s.manifest.name.clone()).collect();
+        let mut expected = names.clone();
+        expected.sort_by_key(|a| a.to_lowercase());
+        assert_eq!(names, expected);
+        assert!(names.contains(&"alpha Custom".to_string()));
+        assert!(names.contains(&"Zeta Custom".to_string()));
     }
 }

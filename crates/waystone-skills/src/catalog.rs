@@ -192,13 +192,13 @@ impl SkillCatalog {
         });
 
         let order_sql = match (query.sort, effective_order) {
-            (SortBy::Name, SortOrder::Asc) => "s.name_lower ASC, s.qualified_name ASC",
-            (SortBy::Name, SortOrder::Desc) => "s.name_lower DESC, s.qualified_name ASC",
+            (SortBy::Name, SortOrder::Asc) => "s.name_lower ASC, LOWER(s.qualified_name) ASC",
+            (SortBy::Name, SortOrder::Desc) => "s.name_lower DESC, LOWER(s.qualified_name) ASC",
             (SortBy::Usage, SortOrder::Desc) => {
-                "s.usage_count DESC, s.name_lower ASC, s.qualified_name ASC"
+                "s.usage_count DESC, s.name_lower ASC, LOWER(s.qualified_name) ASC"
             }
             (SortBy::Usage, SortOrder::Asc) => {
-                "s.usage_count ASC, s.name_lower ASC, s.qualified_name ASC"
+                "s.usage_count ASC, s.name_lower ASC, LOWER(s.qualified_name) ASC"
             }
         };
 

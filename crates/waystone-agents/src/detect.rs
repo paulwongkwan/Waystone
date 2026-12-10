@@ -77,6 +77,46 @@ pub(crate) struct AgentSpec {
     pub router_rule_target: Option<RouterRuleTarget>,
 }
 
+/// Resolves Freebuff's single active global user knowledge file (`~/.AGENTS.md`
+/// priority 1, `~/.CLAUDE.md` priority 2 fallback, case-insensitive).
+/// If `~/.CLAUDE.md` already exists without `~/.AGENTS.md`, we target it so
+/// Waystone does not create `~/.AGENTS.md` and shadow the user's file.
+fn resolve_freebuff_rule_path(home: &Path) -> PathBuf {
+    let mut agents_match: Option<(bool, PathBuf)> = None;
+    let mut claude_match: Option<(bool, PathBuf)> = None;
+
+    if let Ok(entries) = std::fs::read_dir(home) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix('.') else {
+                continue;
+            };
+            if rest.eq_ignore_ascii_case("AGENTS.md") {
+                let exact = name == ".AGENTS.md";
+                if agents_match.as_ref().is_none_or(|(was_exact, _)| !*was_exact && exact) {
+                    agents_match = Some((exact, path));
+                }
+            } else if rest.eq_ignore_ascii_case("CLAUDE.md") {
+                let exact = name == ".CLAUDE.md";
+                if claude_match.as_ref().is_none_or(|(was_exact, _)| !*was_exact && exact) {
+                    claude_match = Some((exact, path));
+                }
+            }
+        }
+    }
+
+    agents_match
+        .map(|(_, p)| p)
+        .or_else(|| claude_match.map(|(_, p)| p))
+        .unwrap_or_else(|| home.join(".AGENTS.md"))
+}
+
 pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
     match kind {
         AgentKind::ClaudeCode => AgentSpec {
@@ -373,32 +413,34 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("skills")
                     .join("waystone-gateway"),
             ),
-            router_rule_target: None,
+            router_rule_target: Some(RouterRuleTarget::FencedSection {
+                path: resolve_freebuff_rule_path(&env.user_profile),
+            }),
         },
     }
 }
 
 pub fn all_agent_kinds() -> &'static [AgentKind] {
     &[
-        AgentKind::ClaudeCode,
-        AgentKind::ClaudeDesktop,
-        AgentKind::VsCode,
-        AgentKind::Cursor,
-        AgentKind::Windsurf,
-        AgentKind::GeminiCli,
-        AgentKind::Antigravity,
-        AgentKind::Codex,
-        AgentKind::Cline,
-        AgentKind::Zed,
-        AgentKind::OpenCode,
-        AgentKind::QwenCode,
-        AgentKind::CopilotCli,
-        AgentKind::RooCode,
-        AgentKind::Kiro,
-        AgentKind::Amp,
-        AgentKind::LmStudio,
-        AgentKind::FreebuffCli,
-        AgentKind::FreebuffDesktop,
+        AgentKind::Amp,             // "Amp (Sourcegraph)"
+        AgentKind::Antigravity,     // "Antigravity"
+        AgentKind::ClaudeCode,      // "Claude Code (CLI)"
+        AgentKind::ClaudeDesktop,   // "Claude Desktop"
+        AgentKind::Cline,           // "Cline (VS Code)"
+        AgentKind::Cursor,          // "Cursor"
+        AgentKind::FreebuffCli,     // "Freebuff CLI"
+        AgentKind::FreebuffDesktop, // "Freebuff Desktop"
+        AgentKind::GeminiCli,       // "Gemini CLI"
+        AgentKind::CopilotCli,      // "GitHub Copilot CLI"
+        AgentKind::Kiro,            // "Kiro (AWS)"
+        AgentKind::LmStudio,        // "LM Studio"
+        AgentKind::Codex,           // "OpenAI Codex CLI"
+        AgentKind::OpenCode,        // "OpenCode"
+        AgentKind::QwenCode,        // "Qwen Code (CLI)"
+        AgentKind::RooCode,         // "Roo Code (VS Code)"
+        AgentKind::VsCode,          // "VS Code (Copilot MCP)"
+        AgentKind::Windsurf,        // "Windsurf"
+        AgentKind::Zed,             // "Zed"
     ]
 }
 
@@ -411,10 +453,17 @@ pub fn detect_all_agents_with_env(
     env: &WindowsEnvDirs,
     check_path: bool,
 ) -> Vec<AgentStatus> {
-    all_agent_kinds()
+    let mut statuses: Vec<AgentStatus> = all_agent_kinds()
         .iter()
         .map(|&kind| detect_one(kind, config, env, check_path))
-        .collect()
+        .collect();
+    statuses.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+    });
+    statuses
 }
 
 fn detect_one(
@@ -758,4 +807,27 @@ pub(crate) fn detect_connected_transport(
         }
     }
     Some(AgentTransport::Http)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_all_agents_returns_all_clients_sorted_alphabetically() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = WindowsEnvDirs {
+            user_profile: dir.path().join("home"),
+            app_data: dir.path().join("roaming"),
+            local_app_data: dir.path().join("local"),
+        };
+        let cfg = AppConfig::default();
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+
+        assert_eq!(statuses.len(), 19);
+        let names: Vec<String> = statuses.iter().map(|s| s.display_name.clone()).collect();
+        let mut expected = names.clone();
+        expected.sort_by_key(|n| n.to_lowercase());
+        assert_eq!(names, expected);
+    }
 }

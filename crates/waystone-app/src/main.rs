@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod gui;
+mod logging;
 mod platform;
 mod stdio_bridge;
 mod tray;
@@ -64,13 +65,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let daily_logger = logging::init_logging(logging::logs_dir());
+    if let Some(ref logger) = daily_logger {
+        tracing::info!(
+            "Waystone v{} starting (mode={}, port={}, log={})",
+            CURRENT_RELEASE_VERSION,
+            mode,
+            port,
+            logger.current_log_path().display()
+        );
+    }
 
     let db = Database::open_default()?;
     let vault = SecretVault::open_default()?;
@@ -165,8 +169,19 @@ fn main() -> Result<()> {
         .build()?;
 
     let gw_srv = Arc::clone(&gateway);
+    let log_rotator = daily_logger.clone();
     let handles = rt.block_on(async move {
         gw_srv.spawn_idle_reaper();
+        if let Some(logger) = log_rotator {
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(300));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    logger.rotate_if_needed();
+                }
+            });
+        }
         {
             let gw_warm = Arc::clone(&gw_srv);
             tokio::spawn(async move { gw_warm.warm_keep_warm_plugins().await });
@@ -300,6 +315,20 @@ fn install_panic_hook() {
                 let thread = std::thread::current();
                 let name = thread.name().unwrap_or("unnamed");
                 let _ = writeln!(f, "[{ts}] thread={name} {info}");
+            }
+            let daily_dir = logging::logs_dir();
+            let _ = std::fs::create_dir_all(&daily_dir);
+            let daily_path = daily_dir.join(logging::log_file_name(chrono::Local::now().date_naive()));
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&daily_path)
+            {
+                use std::io::Write;
+                let ts = chrono::Utc::now().to_rfc3339();
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("unnamed");
+                let _ = writeln!(f, "[{ts}] PANIC thread={name} {info}");
             }
         }
         default_hook(info);

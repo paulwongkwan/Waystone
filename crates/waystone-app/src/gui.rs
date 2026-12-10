@@ -313,10 +313,16 @@ pub fn run_gui(
                 }
             };
 
+            let cmp_plugin = |a: &PluginRow, b: &PluginRow| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+            };
             let all_rows: Vec<PluginRow> = states.into_iter().map(to_row).collect();
             let mut active_rows: Vec<PluginRow> =
                 all_rows.iter().filter(|r| r.enabled).cloned().collect();
-            active_rows.sort_by_key(|r| !r.custom);
+            active_rows.sort_by(cmp_plugin);
             let mut filtered_rows: Vec<PluginRow> = all_rows
                 .into_iter()
                 .filter(|r| {
@@ -337,7 +343,7 @@ pub fn run_gui(
                     matches_search && matches_kind
                 })
                 .collect();
-            filtered_rows.sort_by_key(|r| !r.custom);
+            filtered_rows.sort_by(cmp_plugin);
 
             w.set_active_plugins(ModelRc::new(VecModel::from(active_rows)));
             w.set_plugins(ModelRc::new(VecModel::from(filtered_rows)));
@@ -445,8 +451,11 @@ pub fn run_gui(
                 } else {
                     vec!["All Categories".into(), "Uncategorized".into()]
                 };
-                for c in all_facets.categories {
-                    cats.push(c.name.into());
+                let mut cat_names: Vec<String> =
+                    all_facets.categories.into_iter().map(|c| c.name).collect();
+                cat_names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+                for name in cat_names {
+                    cats.push(name.into());
                 }
                 w.set_skill_categories(ModelRc::new(VecModel::from(cats)));
 
@@ -455,8 +464,12 @@ pub fn run_gui(
                 } else {
                     vec!["All Owners".into()]
                 };
-                for o in all_facets.owners {
-                    owners.push(o.name.into());
+                let mut owner_names: Vec<String> =
+                    all_facets.owners.into_iter().map(|o| o.name).collect();
+                owner_names
+                    .sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+                for name in owner_names {
+                    owners.push(name.into());
                 }
                 w.set_skill_owners(ModelRc::new(VecModel::from(owners)));
             }

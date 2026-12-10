@@ -380,6 +380,7 @@ Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位�
 | `secrets.bin` | 經加密儲存的 OAuth Token、Client Secret、PAT 與環境變數金鑰（Windows 使用 **DPAPI**；macOS 使用 **鑰匙圈 + AES-256-GCM**；Linux 使用 **密鑰服務 + AES-256-GCM**） |
 | `plugins/` | 官方外部 `SKILL.md` 本機快取 |
 | `linked-skills/` | 透過連結匯入的自訂技能及附屬檔案 |
+| `logs/YYYY_MM_DD.log` | 當日除錯日誌（例如 `logs/2026_12_10.log`）；前幾日的舊日誌會於啟動及換日後自動刪除 |
 | `data_dir.txt` *(位於預設資料目錄)* | 於 **設定** 頁面自訂資料目錄時寫入的路徑指標檔 |
 
 你亦可隨時於 **設定** 頁面更改資料目錄，或透過 `WAYSTONE_DATA_DIR` 環境變數覆寫。

@@ -381,6 +381,7 @@ By default, all mutable state lives in **`%APPDATA%\Waystone\`** on Windows, **`
 | `secrets.bin` | Encrypted OAuth tokens, client secrets, PATs, and server environment variables (**Windows DPAPI** on Windows; **macOS Keychain + AES-256-GCM** on macOS; **Linux Secret Service + AES-256-GCM** on Linux) |
 | `plugins/` | Cached external `SKILL.md` snapshots per catalog server |
 | `linked-skills/` | Synced custom skill repositories and sidecar files |
+| `logs/YYYY_MM_DD.log` | Same-day debug log (e.g. `logs/2026_12_10.log`); previous days' log files are automatically deleted |
 | `data_dir.txt` *(in default app data dir)* | Pointer file created when you choose a custom Data Directory in the **Settings** tab |
 
 You can change the Data Directory in **Settings**, or override it per-process with the `WAYSTONE_DATA_DIR` environment variable.

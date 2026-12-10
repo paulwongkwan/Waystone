@@ -1409,8 +1409,9 @@ mod tests {
             assert!(st.connected, "{kind:?} should report connected");
             assert_eq!(st.transport, AgentTransport::Http);
             assert!(st.router_skill_supported);
-            assert!(!st.router_rule_supported);
+            assert!(st.router_rule_supported);
             assert!(st.router_skill_installed);
+            assert!(!st.router_rule_installed);
         }
 
         // 5. Switch to Stdio via FreebuffDesktop -> strict schema (only command + args)
@@ -1581,5 +1582,152 @@ mod tests {
         let actions = heal_connected_agents_with_env(&cfg, &[], exe, &env);
         assert!(actions.is_empty());
         assert!(!std::fs::read_to_string(&cfg_path).unwrap().contains("waystone"));
+    }
+
+    #[test]
+    fn freebuff_global_rule_uses_dot_agents_md_and_respects_existing_dot_claude_md() {
+        let exe = Path::new(r"C:\Tools\waystone.exe");
+        let enabled = vec![sample_plugin("google-gmail", "Gmail", "Workspace", "Gmail MCP")];
+        let cfg = AppConfig {
+            agent_guidance_mode: AgentGuidanceMode::SkillAndRule,
+            ..Default::default()
+        };
+
+        // 1. Fresh $HOME + SkillAndRule -> creates ~/.AGENTS.md with fenced Waystone rule;
+        //    disconnect removes ~/.AGENTS.md cleanly.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = test_env(dir.path());
+            let agents_md = env.user_profile.join(".AGENTS.md");
+            connect_agent_with_env(
+                AgentKind::FreebuffCli,
+                exe,
+                47200,
+                AgentTransport::Http,
+                &cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+
+            let content = std::fs::read_to_string(&agents_md).unwrap();
+            assert!(content.contains(WAYSTONE_RULE_START));
+            assert!(content.contains(WAYSTONE_RULE_END));
+
+            let statuses = detect_all_agents_with_env(&cfg, &env, false);
+            for kind in [AgentKind::FreebuffCli, AgentKind::FreebuffDesktop] {
+                let st = statuses.iter().find(|s| s.kind == kind).unwrap();
+                assert!(st.router_rule_supported);
+                assert!(st.router_rule_installed);
+            }
+
+            disconnect_agent_with_env(AgentKind::FreebuffCli, &env).unwrap();
+            assert!(!agents_md.exists());
+        }
+
+        // 2. Existing ~/.CLAUDE.md (without ~/.AGENTS.md) -> injects into ~/.CLAUDE.md,
+        //    does not create ~/.AGENTS.md, and disconnect preserves user's content.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = test_env(dir.path());
+            let claude_md = env.user_profile.join(".CLAUDE.md");
+            let agents_md = env.user_profile.join(".AGENTS.md");
+            std::fs::write(&claude_md, "# User Global Rules\nKeep diffs small.\n").unwrap();
+
+            connect_agent_with_env(
+                AgentKind::FreebuffDesktop,
+                exe,
+                47200,
+                AgentTransport::Http,
+                &cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+
+            assert!(!agents_md.exists());
+            let updated = std::fs::read_to_string(&claude_md).unwrap();
+            assert!(updated.contains("# User Global Rules"));
+            assert!(updated.contains(WAYSTONE_RULE_START));
+            assert!(updated.contains(WAYSTONE_RULE_END));
+
+            disconnect_agent_with_env(AgentKind::FreebuffDesktop, &env).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&claude_md).unwrap(),
+                "# User Global Rules\nKeep diffs small.\n"
+            );
+        }
+
+        // 3. Existing ~/.AGENTS.md AND ~/.CLAUDE.md -> writes into ~/.AGENTS.md and leaves ~/.CLAUDE.md untouched.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = test_env(dir.path());
+            let agents_md = env.user_profile.join(".AGENTS.md");
+            let claude_md = env.user_profile.join(".CLAUDE.md");
+            std::fs::write(&agents_md, "# Primary Agents Rules\n").unwrap();
+            std::fs::write(&claude_md, "# Fallback Claude Rules\n").unwrap();
+
+            connect_agent_with_env(
+                AgentKind::FreebuffCli,
+                exe,
+                47200,
+                AgentTransport::Http,
+                &cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+
+            let agents_updated = std::fs::read_to_string(&agents_md).unwrap();
+            assert!(agents_updated.contains("# Primary Agents Rules"));
+            assert!(agents_updated.contains(WAYSTONE_RULE_START));
+            assert_eq!(
+                std::fs::read_to_string(&claude_md).unwrap(),
+                "# Fallback Claude Rules\n"
+            );
+        }
+
+        // 4. Mixed modes (FreebuffCli = SkillAndRule, FreebuffDesktop = SkillOnly) ->
+        //    shared rule file stays intact and repeat sync is idempotent.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = test_env(dir.path());
+            let agents_md = env.user_profile.join(".AGENTS.md");
+            let mut mixed_cfg = cfg.clone();
+            mixed_cfg.agent_prefs.insert(
+                "freebuff-cli".into(),
+                waystone_core::AgentPreference {
+                    guidance_mode: Some(AgentGuidanceMode::SkillAndRule),
+                    ..Default::default()
+                },
+            );
+            mixed_cfg.agent_prefs.insert(
+                "freebuff-desktop".into(),
+                waystone_core::AgentPreference {
+                    guidance_mode: Some(AgentGuidanceMode::SkillOnly),
+                    ..Default::default()
+                },
+            );
+
+            connect_agent_with_env(
+                AgentKind::FreebuffCli,
+                exe,
+                47200,
+                AgentTransport::Http,
+                &mixed_cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+            let _ = sync_connected_agent_routers_with_report_env(&mixed_cfg, &enabled, &env).unwrap();
+            assert!(agents_md.is_file());
+            assert!(std::fs::read_to_string(&agents_md)
+                .unwrap()
+                .contains(WAYSTONE_RULE_START));
+
+            let second_sync =
+                sync_connected_agent_routers_with_report_env(&mixed_cfg, &enabled, &env).unwrap();
+            assert_eq!(second_sync.changed_agents, 0);
+        }
     }
 }
