@@ -15,8 +15,9 @@
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-28%20個伺服器-10B981?style=for-the-badge)](#-28-個官方及內置-mcp-伺服器目錄官方圖示總覽)
+[![Desktop Pilot](https://img.shields.io/badge/電腦操作-Desktop%20Pilot%20(16%20項工具)-EC4899?style=for-the-badge)](#-desktop-pilot--內置原生電腦操作computer-use)
 [![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2019%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
-[![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-5-技能目錄技能庫分頁)
+[![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-6-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
 </div>
@@ -32,10 +33,11 @@ Waystone 為 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon）** �
 | 沒有閘道時的常見痛點 | 使用 Waystone MCP Gateway 後 |
 | :--- | :--- |
 | **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **按需探索（`search_tools` / `search_skills`）** — 用戶端只載入 6 個精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 混合搜尋即時取用真正需要的工具。 |
-| **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 26+ 個官方與自訂 MCP 伺服器，一鍵連接多達 **19 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
+| **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 28 個官方及內置 MCP 伺服器與自訂伺服器，一鍵連接多達 **19 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
 | **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
 | **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI**、**macOS 鑰匙圈 AES-256-GCM** 或 **Linux 密鑰服務 + AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
 | **缺乏執行把關與除錯視角** — AI 代理直接調用寫入／刪除工具卻無人工審查或紀錄。 | **安全審查閘道、測試場與即時日誌** — 支援 **唯讀模式（Safe Mode）**、個別工具停用、高風險工具 **互動式人工審批彈窗**、**工具測試場（Playground）** 及 `stderr` 即時日誌。 |
+| **傳統桌面自動化笨重易錯** — 另開 Python/Docker 電腦操作服務動輒佔用數百 MB 記憶體，且純靠截圖盲點在跨 DPI 螢幕容易失準。 | **內置 Desktop Pilot（原生 Computer Use）** — 16 項零額外記憶體 Rust 原生工具，結合系統無障礙樹、自適應截圖、多螢幕 `PerMonitorV2` 實體像素座標及回讀驗證。 |
 
 ---
 
@@ -105,19 +107,70 @@ flowchart LR
   - 直接在 Waystone 處理程序內原生執行，毋須額外啟動 Node.js／Python 子程序（`list_displays`、`capture_screen`、`list_apps`、`list_windows`、`get_app_state`、`query_elements`、`wait_for_state`、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`、`set_value`、`focus_window`、`move_window`）。
   - 完整支援 **多螢幕與混合 DPI 縮放**（`PerMonitorV2` 實體像素座標、負座標延伸螢幕、`capture_screen` 單螢幕／全桌面截圖、`move_window` 跨螢幕精準定位）、Chrome 冷啟動無障礙樹預熱、`window_id` 跨標題變更鎖定、唯讀模式（Safe Mode）相容及全域實體輸入即時開關。
 - 🧩 **28 個精選官方及內置 MCP 伺服器目錄（免 Docker）**：
-  - **1 個內置原生電腦操作外掛**（`Desktop Pilot`）、**6 個延遲啟動 `npx` / `uvx` / CLI stdio 伺服器**（包含 **Google Flow (`gflow`)**、Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，支援 `mcp-add`／`mcp-remove` 動態增刪與即時 MCP `list_changed` 通知。
+  - **1 個內置原生電腦操作外掛**（`Desktop Pilot`）、**6 個延遲啟動 `npx` / `uvx` / CLI stdio 伺服器**（包含 **Google Flow (`gflow`)**、Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，支援 `add_tool`／`remove_tool` 動態增刪與即時 MCP `list_changed` 通知。
 - 🛡️ **每工具安全審查、互動表單授權彈窗、測試場與即時日誌**：
   - 可為任何伺服器開啟 **唯讀模式（Safe Mode）** 封鎖寫入操作、逐一開關工具、支援 **MCP 無狀態 HTTP 表單授權（`2026-07-28`）** 及高風險工具 **人工審批彈窗確認**（附參數 JSON 預覽），並透過 **工具測試場（Playground）** 測試工具與檢視 `stderr` 即時日誌。
 - 🔐 **啟用前驗證把關、多帳戶 OAuth 與加密保險庫**：
   - 必須先完成登入／設定才會正式啟用需認證的伺服器，支援多帳戶標籤切換與一鍵重新連線。
   - 所有 Token 與金鑰均以 **Windows DPAPI**（`CryptProtectData`）、**macOS 鑰匙圈（AES-256-GCM）** 或 **Linux 密鑰服務 + AES-256-GCM** 加密儲存於 `secrets.bin`。
 - 🔄 **內建 SHA-256 驗證自動更新器**：
-  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（`-x64-setup.exe`、`-macos-arm64.dmg` 或 `-linux-x86_64.AppImage` / `-linux-amd64.deb`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝（Windows 安裝程式升級時會自動強制結束背景執行中的 `waystone.exe`）。
+  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（Windows `-x64-setup.exe` / `-arm64-setup.exe`、macOS `-macos-arm64.dmg`，或 Linux `-linux-x86_64.AppImage` / `-linux-aarch64.AppImage` / `.deb`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝（Windows 安裝程式升級時會自動強制結束背景執行中的 `waystone.exe`）。
 - 📚 **36 項已驗證外部官方技能（全代理自動投影）**：
   - 內建來自官方上游儲存庫的 **36 項 `SKILL.md`**（完整收錄全部 **15 項官方 Firebase Agent Skills**），並支援 `owner/repo`、GitHub / GitLab、Raw `SKILL.md` 或 JSON 目錄連結匯入（附即時進度條）。
   - 透過 MCP `prompts/*`、`resources/*`、`io.modelcontextprotocol/skills` 與 REST API（`/api/skills/...`）暴露技能，切換 **已啟用／已停用** 時會自動投影或移除至電腦上所有支援的 AI 代理技能目錄。
 - 🔌 **一鍵連接 19 款 AI 用戶端與動態導引模式**：
   - 自動偵測 **19 款 Windows / macOS AI 開發工具**並原子化寫入設定（先備份 `.waystone.bak`），同時支援為每款用戶端獨立選擇 **`無` / `技能` / `技能 + 規則`** 動態導引模式（附即時 Token 預估與背景漂移自動修復，且不會混入技能庫列表）。
+
+---
+
+## 🖱️ Desktop Pilot — 內置原生電腦操作（Computer Use）
+
+**Desktop Pilot**（`desktop-pilot`，由 `waystone-desktop` 驅動）是 Waystone 內置的原生 Computer Use MCP 伺服器，直接在 Waystone 處理程序內執行，**零額外子程序、零額外記憶體負擔**；所有已連接的 AI 用戶端皆可透過 `search_tools` → `call_tool` 呼叫全部 **16 項工具**。
+
+### 核心能力
+
+- **無障礙樹優先 + 自適應視覺截圖**：預設只讀取原生 UI 無障礙樹（`include_screenshot=false`）以大幅節省 Token，僅在需要視覺確認時回傳按 `max_image_bytes` 自適應壓縮的 JPEG/PNG 截圖及縮放／偏移中繼資料。
+- **原生多螢幕與混合 DPI 縮放支援**：全面支援 `PerMonitorV2` DPI 感知，採用虛擬桌面實體像素座標（支援負座標延伸螢幕），提供 `list_displays`、單螢幕或全桌面 `capture_screen`，以及支援跨縮放邊界兩段式修正的 `move_window`。
+- **可靠目標鎖定與操作後驗證**：支援 `window_id` 直接鎖定視窗（即使視窗標題變更仍有效）、Chrome/Chromium 冷啟動無障礙樹自動預熱、ComboBox 下拉選單自動收合、`type_text` / `set_value` / 標題列 `drag` 回讀驗證，以及連續操作時自動更新視窗邊界快取。
+- **安全與輸入控制**：完整相容 **唯讀模式（Safe Mode）**（僅放行 7 項觀測工具，封鎖全部 9 項輸入與視窗操作工具），並可在 Desktop Pilot 檢查器抽屜即時切換 **允許全域實體輸入與快捷鍵**（預設開啟；關閉後僅允許背景安全的無障礙與視窗訊息操作）。
+
+### 全部 16 項工具一覽
+
+| 工具名稱 | 分類 | 唯讀模式 | 說明 |
+| :--- | :--- | :---: | :--- |
+| `list_displays` | 觀測與多螢幕 | 允許 | 列出所有啟用中的實體螢幕（邊界、工作區域、DPI、`scale_factor`、主螢幕旗標）及整體 `virtual_bounds` |
+| `capture_screen` | 觀測與多螢幕 | 允許 | 擷取指定螢幕（如 `display-1`、`primary`）或整個多螢幕虛擬桌面的截圖與中繼資料 |
+| `list_apps` | 觀測與多螢幕 | 允許 | 列出執行中的桌面 GUI 應用程式（名稱、PID、執行檔、視窗數、焦點狀態及工作列項目） |
+| `list_windows` | 觀測與多螢幕 | 允許 | 列出指定應用的可見頂層與彈出視窗，含 `window_id`、標題、實體邊界、`display_id` 與 `scale_factor`（支援 `display` 篩選） |
+| `get_app_state` | 觀測與多螢幕 | 允許 | 取得視窗的帶索引 UI 無障礙樹及／或自適應 JPEG/PNG 截圖與縮放中繼資料 |
+| `query_elements` | 觀測與多螢幕 | 允許 | 依 `text`、`role` 或 `automation_id` 搜尋視窗無障礙元件，毋須輸出整棵元件樹 |
+| `wait_for_state` | 觀測與多螢幕 | 允許 | 純無障礙輪詢視窗狀態，直到目標文字／角色出現、消失或 UI 樹穩定 |
+| `click` | 輸入與視窗控制 | 封鎖 | 依 `element_index` / `element_id` 或座標（`window`、`screen` 或 `screenshot` 座標空間）點擊元件 |
+| `perform_secondary_action` | 輸入與視窗控制 | 封鎖 | 執行無障礙次要動作（`invoke`、`toggle`、`select`、`expand`、`collapse`、`focus`、`increment`、`decrement`） |
+| `scroll` | 輸入與視窗控制 | 封鎖 | 依視窗頁面比例 `pages`（支援小數）向上、下、左、右捲動元件或座標 |
+| `drag` | 輸入與視窗控制 | 封鎖 | 從 `(from_x, from_y)` 拖曳至 `(to_x, to_y)`，並驗證標題列拖曳後的視窗移動結果 |
+| `type_text` | 輸入與視窗控制 | 封鎖 | 向焦點控制項或目標元件輸入 Unicode 文字，並進行回讀驗證 |
+| `press_key` | 輸入與視窗控制 | 封鎖 | 按下單鍵或組合快捷鍵（如 `Return`、`Tab`、`Escape`、`Ctrl+A`、`Ctrl+L`、`F5`） |
+| `set_value` | 輸入與視窗控制 | 封鎖 | 透過 UIA `ValuePattern` / `RangeValuePattern` 設定並驗證元件數值（傳入 `""` 可清空） |
+| `focus_window` | 輸入與視窗控制 | 封鎖 | 若視窗已最小化則還原，並將目標視窗帶到前景取得焦點 |
+| `move_window` | 輸入與視窗控制 | 封鎖 | 以實體螢幕像素（或相對於 `display` 工作區域）精準移動並調整視窗大小，支援跨混合 DPI 螢幕 |
+
+### 座標空間與典型代理工作流程
+
+- **三種座標空間**：
+  - `window` *（預設）*：相對於目標視窗左上角的視窗局部實體像素。
+  - `screen`：虛擬桌面實體像素（延伸螢幕可能包含負數 `x`/`y`，**並非**邏輯 DIP）。
+  - `screenshot`：截圖影像上的像素座標（區域裁切後點擊須帶入 `get_app_state` 回傳的 `screenshot_id`）。
+- **典型三步驟循環**：
+  1. 呼叫 `list_apps` / `list_windows`（或 `list_displays` / `capture_screen`）取得目標 `window_id` 或螢幕資訊。
+  2. 呼叫 `get_app_state` / `query_elements` 讀取即時無障礙樹與元件控制代碼。
+  3. 呼叫 `click`、`type_text`、`set_value`、`scroll` 或 `move_window` 執行操作並驗證最新狀態。
+
+### 平台支援說明
+
+- **Windows（`x64` 與 `ARM64`）**：原生 UI Automation (UIA) + Win32 + `PerMonitorV2` 多螢幕與 GDI/BitBlt 截圖。
+- **macOS（Apple Silicon `arm64`）**：Accessibility（`AXUIElement`）+ `CGEvent` — 請於 **系統設定 → 私隱與安全性** 授權 Waystone **輔助使用** 與 **螢幕錄影** 權限。
+- **Linux（`x86_64` 與 `aarch64` ARM64）**：支援 X11 與 Wayland 環境的原生桌面操作後端。
 
 ---
 
@@ -176,7 +229,7 @@ flowchart LR
 | <img src="assets/plugin-icons/google-tasks.svg" width="22" height="22" alt="Google Tasks" /> | **Google Tasks** (`google-tasks`) | 管理待辦清單、到期日與工作項目 | `tasksmcp.googleapis.com/mcp/v1` |
 | <img src="assets/plugin-icons/google-people.svg" width="22" height="22" alt="Google People" /> | **Google People** (`google-people`) | 查閱組織聯絡人與個人檔案（唯讀） | `people.googleapis.com/mcp/v1` |
 
-*另可透過 **+ 新增自訂伺服器** 自由新增任意數量的自訂 Stdio / Streamable HTTP MCP 伺服器（單一表單或貼上 `mcpServers` JSON），支援刪除按鈕，並於 AI 代理呼叫 `mcp-add` / `mcp-remove` 時即時更新介面目錄。*
+*另可透過 **+ 新增自訂伺服器** 自由新增任意數量的自訂 Stdio / Streamable HTTP MCP 伺服器（單一表單或貼上 `mcpServers` JSON），支援刪除按鈕，並於 AI 代理呼叫 `add_tool` / `remove_tool` 時即時更新介面目錄。*
 
 ---
 
@@ -294,7 +347,13 @@ Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位�
   - 在 **測試場（Playground）** 預填範例 JSON 直接試跑工具，並於 **日誌（Logs）** 檢視伺服器即時 `stderr` 輸出。
 - **自訂 MCP 伺服器**：點擊 **+ 新增自訂伺服器**，可填寫單一 Stdio/HTTP 設定或直接貼上 `mcpServers` / `servers` / `context_servers` JSON。
 
-### 4. 🔐 Google Workspace MCP 設定（透過 Chrome 登入）
+### 4. 🖱️ 使用 Desktop Pilot（內置電腦操作）
+
+1. 開啟 **伺服器目錄**，將 **Desktop Pilot** 的 **啟用** 開關切為開啟即可（純內置外掛，毋須額外安裝任何執行環境）。
+2. *（選用）* 點開 Desktop Pilot 檢查器抽屜，可按需切換 **唯讀模式（Safe Mode）**（僅允許觀測），或切換 **允許全域實體輸入與快捷鍵**（預設開啟）。
+3. 直接指示任何已連接的 AI 用戶端檢視或操作桌面視窗 — 用戶端會透過 `search_tools`（`plugin: "desktop-pilot"`）探索工具並經 `call_tool` 執行。
+
+### 5. 🔐 Google Workspace MCP 設定（透過 Chrome 登入）
 
 所有 **9 個 Google Workspace 伺服器**（`/mcp/v1`）已預設透過 Waystone 的 PKCE OAuth 中繼服務實現開箱即用，並支援 **無狀態 HTTP 表單授權（`2026-07-28`）** *（Token 僅加密儲存於本機，毋須填寫 Client Secret）*：
 
@@ -302,7 +361,7 @@ Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位�
 2. 於 Chrome 確認授權權限 *（若在完整 Google 應用程式審查通過前使用測試模式，請點「進階 → 前往 Waystone（不安全）」繼續）*。
 3. *（選用自訂 GCP 專案）* 開啟 **帳戶與設定** 即可覆寫為你自己的 Google Cloud OAuth 2.0 Client ID 與 Client Secret（或直接貼上 `client_secret_*.json`，9 個 Workspace 伺服器共用）。
 
-### 5. 📚 技能目錄（**技能庫** 分頁）
+### 6. 📚 技能目錄（**技能庫** 分頁）
 
 - **官方外部技能**：內置 **36 個來自各官方上游 GitHub 儲存庫的 `SKILL.md`**，完整收錄 **15 項官方 Firebase Agent Skills**（`extension-to-functions-codebase`、`firebase-ai-logic-basics`、`firebase-analytics`、`firebase-app-hosting-basics`、`firebase-auth-basics`、`firebase-basics`、`firebase-crashlytics`、`firebase-data-connect`、`firebase-firestore`、`firebase-hosting-basics`、`firebase-remote-config-basics`、`firebase-security-rules-auditor`、`firebase-ssr`、`firestore-rules-creation`、`xcode-project-setup`），以及 Cloudflare、GitHub、Playwright、Anthropic、Stripe、Google Workspace、Figma、MongoDB、Chrome DevTools、Atlassian 與 Gemini API。
 - **以連結新增自訂技能**：輸入 `owner/repo`、GitHub / GitLab tree/blob/raw 網址或 JSON 技能目錄網址，即時顯示匯入與更新進度。
@@ -312,13 +371,13 @@ Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位�
 
 ## ⚙️ 設定與資料儲存位置
 
-預設所有設定與快取均儲存於 Windows 的 **`%APPDATA%\Waystone\`** 或 macOS 的 **`~/Library/Application Support/Waystone/`**：
+預設所有設定與快取均儲存於 Windows 的 **`%APPDATA%\Waystone\`**、macOS 的 **`~/Library/Application Support/Waystone/`** 或 Linux 的 **`~/.config/Waystone/`**（`$XDG_CONFIG_HOME/Waystone/`）：
 
 | 檔案／資料夾 | 用途 |
 | :--- | :--- |
 | `config.toml` | 閘道連接埠（`18964`）、語言（`en` / `zh-HK`）、主題、系統匣／選單列及開機啟動選項、工具審批策略、已啟用伺服器、技能連結與監看資料夾 |
 | `waystone.db` | SQLite FTS5 資料庫，儲存 MCP 工具目錄、技能內容與索引、投影紀錄及閘道調用日誌 |
-| `secrets.bin` | 經加密儲存的 OAuth Token、Client Secret、PAT 與環境變數金鑰（Windows 使用 **DPAPI**；macOS 使用 **鑰匙圈 + AES-256-GCM**） |
+| `secrets.bin` | 經加密儲存的 OAuth Token、Client Secret、PAT 與環境變數金鑰（Windows 使用 **DPAPI**；macOS 使用 **鑰匙圈 + AES-256-GCM**；Linux 使用 **密鑰服務 + AES-256-GCM**） |
 | `plugins/` | 官方外部 `SKILL.md` 本機快取 |
 | `linked-skills/` | 透過連結匯入的自訂技能及附屬檔案 |
 | `data_dir.txt` *(位於預設資料目錄)* | 於 **設定** 頁面自訂資料目錄時寫入的路徑指標檔 |
@@ -342,7 +401,7 @@ Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位�
 
 ### MCP 閘道端點（`POST /mcp` 或 `stdio`）
 
-- **工具與技能 Meta-Tools**：`search_tools`、`call_tool`、`search_skills`、`get_skill`、`mcp-add`、`mcp-remove`
+- **工具與技能 Meta-Tools**：`search_tools`、`call_tool`、`search_skills`、`get_skill`、`add_tool`、`remove_tool`
 - **技能協定通道**：`prompts/list`、`prompts/get`、`resources/list`、`resources/read`（支援附屬檔案）、`skills/list`、`skills/get`、`resources/directory/read`（`io.modelcontextprotocol/skills`）
 
 ### Skill Gateway REST API（`http://127.0.0.1:18964/api/skills...`）

@@ -528,16 +528,16 @@ impl McpGateway {
     pub fn build_mcp_instructions(&self) -> String {
         let enabled = self.enabled_manifests();
         if enabled.is_empty() {
-            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, mcp-add, mcp-remove, search_skills, and get_skill.".into();
+            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, add_tool, remove_tool, search_skills, and get_skill.".into();
         }
         let mut out = String::from(
-            "Waystone aggregates enabled MCP servers behind compact discovery tools (`search_tools` -> `call_tool`), dynamic server control (`mcp-add` to attach catalog servers or add a new custom MCP server, `mcp-remove` to detach/remove), and playbooks (`search_skills` -> `get_skill`).\nCurrently enabled MCP servers:\n",
+            "Waystone aggregates enabled MCP servers behind compact discovery tools (`search_tools` -> `call_tool`), dynamic server control (`add_tool` to attach catalog servers or add a new custom MCP server, `remove_tool` to detach/remove), and playbooks (`search_skills` -> `get_skill`).\nCurrently enabled MCP servers:\n",
         );
         for m in &enabled {
             out.push_str(&format!("- {} ({}, {}): {}\n", m.name, m.id, m.category, m.description));
         }
         out.push_str(
-            "Always call `search_tools` (optionally filtered by `plugin` ID) before assuming any of these integrations is unavailable. To attach another catalog server or register a custom MCP server on the fly, call `mcp-add`.",
+            "Always call `search_tools` (optionally filtered by `plugin` ID) before assuming any of these integrations is unavailable. To attach another catalog server or register a custom MCP server on the fly, call `add_tool`.",
         );
         out
     }
@@ -600,7 +600,7 @@ impl McpGateway {
                 || m.name.eq_ignore_ascii_case(&id)
         }) {
             anyhow::bail!(
-                "Plugin `{}` (id: `{}`) already exists in Waystone; refusing to add duplicate custom MCP. To attach the existing plugin, call `mcp-add` with only `name`, or remove a custom plugin first with `mcp-remove` (`delete_custom: true`).",
+                "Plugin `{}` (id: `{}`) already exists in Waystone; refusing to add duplicate custom MCP. To attach the existing plugin, call `add_tool` with only `name`, or remove a custom plugin first with `remove_tool` (`delete_custom: true`).",
                 existing.name,
                 existing.id
             );
@@ -655,7 +655,7 @@ impl McpGateway {
         let Some(manifest) = self.find_manifest_by_name_or_id(name_or_id) else {
             let available: Vec<String> = self.all_manifests().into_iter().map(|m| m.id).collect();
             anyhow::bail!(
-                "Plugin `{}` not found in Waystone. Available plugins: {}. To add a new custom MCP server, pass `command` (Stdio) or `url` (Streamable HTTP) to `mcp-add`.",
+                "Plugin `{}` not found in Waystone. Available plugins: {}. To add a new custom MCP server, pass `command` (Stdio) or `url` (Streamable HTTP) to `add_tool`.",
                 name_or_id.trim(),
                 available.join(", ")
             );
@@ -771,7 +771,7 @@ impl McpGateway {
         }))
     }
 
-    async fn handle_mcp_add(&self, args: Value) -> Result<Value> {
+    async fn handle_add_tool(&self, args: Value) -> Result<Value> {
         let explicit_id = args
             .get("id")
             .and_then(|v| v.as_str())
@@ -799,7 +799,7 @@ impl McpGateway {
 
         let name = fallback_name.or(explicit_id).unwrap_or("");
         if name.is_empty() {
-            anyhow::bail!("`name` (or `json`) is required for `mcp-add`");
+            anyhow::bail!("`name` (or `json`) is required for `add_tool`");
         }
 
         let command = args
@@ -836,7 +836,7 @@ impl McpGateway {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Custom MCP server added via mcp-add")
+            .unwrap_or("Custom MCP server added via add_tool")
             .to_string();
         let category = args
             .get("category")
@@ -969,7 +969,7 @@ impl McpGateway {
         self.add_custom_plugin(manifest, attach, secrets).await
     }
 
-    async fn handle_mcp_remove(&self, args: Value) -> Result<Value> {
+    async fn handle_remove_tool(&self, args: Value) -> Result<Value> {
         let name = args
             .get("name")
             .or_else(|| args.get("id"))
@@ -977,7 +977,7 @@ impl McpGateway {
             .map(str::trim)
             .unwrap_or("");
         if name.is_empty() {
-            anyhow::bail!("`name` is required for `mcp-remove`");
+            anyhow::bail!("`name` is required for `remove_tool`");
         }
         let delete_custom = args
             .get("delete_custom")
@@ -2354,48 +2354,48 @@ impl McpGateway {
                     }
                 }
             }
-            "mcp-add" => {
+            "add_tool" | "mcp-add" => {
                 let target = args
                     .get("name")
                     .or_else(|| args.get("id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                match self.handle_mcp_add(args).await {
+                match self.handle_add_tool(args).await {
                     Ok(val) => {
                         let ms = start.elapsed().as_millis() as i64;
                         let pid = val.get("plugin_id").and_then(|v| v.as_str());
-                        let _ = self.db.log_audit("mcp-add", &target, pid, ms, true, "ok");
+                        let _ = self.db.log_audit("add_tool", &target, pid, ms, true, "ok");
                         McpCallToolResult::json_text(&val)
                     }
                     Err(err) => {
                         let ms = start.elapsed().as_millis() as i64;
                         let _ = self
                             .db
-                            .log_audit("mcp-add", &target, None, ms, false, &err.to_string());
+                            .log_audit("add_tool", &target, None, ms, false, &err.to_string());
                         McpCallToolResult::error(err.to_string())
                     }
                 }
             }
-            "mcp-remove" => {
+            "remove_tool" | "mcp-remove" => {
                 let target = args
                     .get("name")
                     .or_else(|| args.get("id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                match self.handle_mcp_remove(args).await {
+                match self.handle_remove_tool(args).await {
                     Ok(val) => {
                         let ms = start.elapsed().as_millis() as i64;
                         let pid = val.get("plugin_id").and_then(|v| v.as_str());
-                        let _ = self.db.log_audit("mcp-remove", &target, pid, ms, true, "ok");
+                        let _ = self.db.log_audit("remove_tool", &target, pid, ms, true, "ok");
                         McpCallToolResult::json_text(&val)
                     }
                     Err(err) => {
                         let ms = start.elapsed().as_millis() as i64;
                         let _ = self
                             .db
-                            .log_audit("mcp-remove", &target, None, ms, false, &err.to_string());
+                            .log_audit("remove_tool", &target, None, ms, false, &err.to_string());
                         McpCallToolResult::error(err.to_string())
                     }
                 }
@@ -2923,7 +2923,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
             }),
         },
         McpToolDef {
-            name: "mcp-add".into(),
+            name: "add_tool".into(),
             description: Some(
                 "Dynamically attach an existing Waystone plugin to the active session (pass only `name`/`id`), add a custom MCP server (`name` + `command`/`url`), or import directly from pasted MCP `json` (`{\"mcpServers\": {...}}` or `{\"url\": ...}`). Refuses adding a custom server if any plugin with the same name or ID already exists."
                     .into(),
@@ -2951,7 +2951,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
             }),
         },
         McpToolDef {
-            name: "mcp-remove".into(),
+            name: "remove_tool".into(),
             description: Some(
                 "Dynamically detach a plugin from the agent's active Waystone session, and optionally delete a custom MCP server permanently (`delete_custom: true`)."
                     .into(),
@@ -3795,7 +3795,7 @@ for line in sys.stdin:
     static DATA_DIR_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
     #[tokio::test]
-    async fn mcp_add_and_remove_attach_detach_custom_and_reject_duplicates() {
+    async fn add_tool_and_remove_tool_attach_detach_custom_and_reject_duplicates() {
         struct EnvReset(Option<std::ffi::OsString>);
         impl Drop for EnvReset {
             fn drop(&mut self) {
@@ -3818,14 +3818,14 @@ for line in sys.stdin:
         cfg.custom_plugins.push(mock_diag);
         let gw = McpGateway::new(db, cfg, vault.clone()).unwrap();
 
-        // 1. Dynamically attach disabled server `mock-diag` via mcp-add
+        // 1. Dynamically attach disabled server `mock-diag` via add_tool
         let attach_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: Some(json!(10)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-add",
+                    "name": "add_tool",
                     "arguments": { "name": "mock-diag" }
                 })),
             })
@@ -3841,14 +3841,14 @@ for line in sys.stdin:
             .unwrap();
         assert!(diag_hits["count"].as_u64().unwrap() >= 1);
 
-        // 2. Detach it via mcp-remove -> tools no longer searchable
+        // 2. Detach it via remove_tool -> tools no longer searchable
         let detach_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: Some(json!(11)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-remove",
+                    "name": "remove_tool",
                     "arguments": { "name": "mock-diag" }
                 })),
             })
@@ -3871,7 +3871,7 @@ for line in sys.stdin:
                 id: Some(json!(12)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-add",
+                    "name": "add_tool",
                     "arguments": {
                         "name": "GitHub",
                         "command": "echo"
@@ -3894,7 +3894,7 @@ for line in sys.stdin:
                 id: Some(json!(13)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-add",
+                    "name": "add_tool",
                     "arguments": {
                         "name": "My Custom Tool",
                         "command": "nonexistent-custom-cmd-xyz",
@@ -3925,7 +3925,7 @@ for line in sys.stdin:
                 id: Some(json!(14)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-add",
+                    "name": "add_tool",
                     "arguments": {
                         "id": "another-id",
                         "name": "my custom tool",
@@ -3937,14 +3937,14 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(dup_custom.result.unwrap()["isError"], true);
 
-        // 6. Remove custom plugin permanently via mcp-remove (delete_custom: true)
+        // 6. Remove custom plugin permanently via remove_tool (delete_custom: true)
         let del_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: Some(json!(15)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-remove",
+                    "name": "remove_tool",
                     "arguments": { "name": "My Custom Tool", "delete_custom": true }
                 })),
             })
@@ -4011,14 +4011,14 @@ for line in sys.stdin:
             Some("secret-val-2")
         );
 
-        // 2. Single server JSON via `mcp-add` tool call with fallback ID & display name
+        // 2. Single server JSON via `add_tool` tool call with fallback ID & display name
         let single_resp = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
                 id: Some(json!(20)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-add",
+                    "name": "add_tool",
                     "arguments": {
                         "id": "py-mcp",
                         "name": "Python MCP",
@@ -4104,7 +4104,7 @@ for line in sys.stdin:
                 id: Some(json!(1)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-add",
+                    "name": "add_tool",
                     "arguments": { "name": "mock-attach" }
                 })),
             })
@@ -4118,7 +4118,7 @@ for line in sys.stdin:
                 id: Some(json!(2)),
                 method: "tools/call".into(),
                 params: Some(json!({
-                    "name": "mcp-remove",
+                    "name": "remove_tool",
                     "arguments": { "name": "mock-attach" }
                 })),
             })

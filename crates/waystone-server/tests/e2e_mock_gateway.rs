@@ -501,7 +501,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     cfg.custom_plugins.push(PluginManifest {
         id: "mock-attachable".into(),
         name: "Mock Attachable".into(),
-        description: "Disabled custom stdio server attached dynamically via mcp-add".into(),
+        description: "Disabled custom stdio server attached dynamically via add_tool".into(),
         category: "Testing".into(),
         runtime: PluginRuntime::Stdio {
             command: "python".into(),
@@ -824,8 +824,8 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         vec![
             "search_tools",
             "call_tool",
-            "mcp-add",
-            "mcp-remove",
+            "add_tool",
+            "remove_tool",
             "search_skills",
             "get_skill"
         ]
@@ -1060,10 +1060,10 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     assert_eq!(res_missing["error"]["code"], -32603);
 
     // =========================================================================
-    // 5b. Dynamic MCP Session Management (`mcp-add` & `mcp-remove` + duplicate guard)
+    // 5b. Dynamic MCP Session Management (`add_tool` & `remove_tool` + duplicate guard)
     // =========================================================================
     let attach_res = agent
-        .meta_call("mcp-add", json!({"name": "mock-attachable"}))
+        .meta_call("add_tool", json!({"name": "mock-attachable"}))
         .await;
     assert_eq!(attach_res["isError"], false);
     assert!(attach_res["content"][0]["text"]
@@ -1073,7 +1073,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
 
     let custom_http_res = agent
         .meta_call(
-            "mcp-add",
+            "add_tool",
             json!({
                 "name": "Dynamic Mock HTTP",
                 "url": format!("http://{mock_http_addr}/mcp"),
@@ -1100,7 +1100,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
 
     let dup_builtin = agent
         .meta_call(
-            "mcp-add",
+            "add_tool",
             json!({"name": "GitHub", "url": format!("http://{mock_http_addr}/mcp")}),
         )
         .await;
@@ -1111,13 +1111,13 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .contains("already exists"));
 
     let detach_builtin = agent
-        .meta_call("mcp-remove", json!({"name": "mock-attachable"}))
+        .meta_call("remove_tool", json!({"name": "mock-attachable"}))
         .await;
     assert_eq!(detach_builtin["isError"], false);
 
     let remove_custom = agent
         .meta_call(
-            "mcp-remove",
+            "remove_tool",
             json!({"name": "Dynamic Mock HTTP", "delete_custom": true}),
         )
         .await;

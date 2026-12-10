@@ -748,7 +748,7 @@ pub fn run_gui(
         });
     }
 
-    // Instantly refresh Catalog, My Catalog, Gateway logs, and Skills when an AI agent calls `mcp-add` / `mcp-remove`
+    // Instantly refresh Catalog, My Catalog, Gateway logs, and Skills when an AI agent calls `add_tool` / `remove_tool`
     {
         let mut plugins_rx = gateway.subscribe_plugins_changed();
         let ui_weak_p = ui.as_weak();

@@ -70,16 +70,16 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
          Waystone exposes a compact, zero-bloat discovery surface for all enabled MCP plugins and Skills:\n\n\
          1. **Discover Tools**: Call `search_tools` with keywords (or optional `plugin` ID filter) for the capability you need.\n\
          2. **Execute Tools**: Call `call_tool` with the returned `qualified_name` (`<plugin>__<tool>`) and JSON `arguments`.\n\
-         3. **Attach / Add / Remove MCPs**: Call `mcp-add` to attach another catalog plugin or add a custom MCP server (`command`, `url`, or `json`), and `mcp-remove` to detach or delete one.\n\
+         3. **Attach / Add / Remove MCPs**: Call `add_tool` to attach another catalog plugin or add a custom MCP server (`command`, `url`, or `json`), and `remove_tool` to detach or delete one.\n\
          4. **Discover Playbooks (Skills)**: Call `search_skills` with keywords/tags, then `get_skill` with `qualified_name` to load the full `SKILL.md` procedure on demand.\n\n\
-         ## Managing MCP Servers (`mcp-add` / `mcp-remove`)\n\n\
-         - **Enable a catalog or existing plugin**: `mcp-add` with `{\"name\": \"<plugin_id_or_name>\"}` (for example, `{\"name\": \"github\"}` or `{\"name\": \"gflow\"}`).\n\
-         - **Add a custom Stdio MCP server**: `mcp-add` with `{\"name\": \"...\", \"command\": \"npx\", \"args\": [\"-y\", \"...\"], \"env\": {\"KEY\": \"...\"}}` (`attach` defaults to `true`).\n\
-         - **Add a custom Remote HTTP MCP server**: `mcp-add` with `{\"name\": \"...\", \"url\": \"https://.../mcp\", \"auth_mode\": \"none\"|\"oauth2\"|\"bearer\", \"bearer_token\": \"...\"}`.\n\
-         - **Import raw MCP JSON**: `mcp-add` with `{\"json\": \"{\\\"mcpServers\\\": {...}}\"}` (supports `mcpServers`, `servers`, or single `{command/url}` objects).\n\
-         - **Disable/detach a plugin**: `mcp-remove` with `{\"name\": \"<plugin_id_or_name>\"}`.\n\
-         - **Permanently delete a custom plugin**: `mcp-remove` with `{\"name\": \"<plugin_id_or_name>\", \"delete_custom\": true}`.\n\
-         - After `mcp-add`, call `search_tools` to discover the newly indexed tools.\n",
+         ## Managing MCP Servers (`add_tool` / `remove_tool`)\n\n\
+         - **Enable a catalog or existing plugin**: `add_tool` with `{\"name\": \"<plugin_id_or_name>\"}` (for example, `{\"name\": \"github\"}` or `{\"name\": \"gflow\"}`).\n\
+         - **Add a custom Stdio MCP server**: `add_tool` with `{\"name\": \"...\", \"command\": \"npx\", \"args\": [\"-y\", \"...\"], \"env\": {\"KEY\": \"...\"}}` (`attach` defaults to `true`).\n\
+         - **Add a custom Remote HTTP MCP server**: `add_tool` with `{\"name\": \"...\", \"url\": \"https://.../mcp\", \"auth_mode\": \"none\"|\"oauth2\"|\"bearer\", \"bearer_token\": \"...\"}`.\n\
+         - **Import raw MCP JSON**: `add_tool` with `{\"json\": \"{\\\"mcpServers\\\": {...}}\"}` (supports `mcpServers`, `servers`, or single `{command/url}` objects).\n\
+         - **Disable/detach a plugin**: `remove_tool` with `{\"name\": \"<plugin_id_or_name>\"}`.\n\
+         - **Permanently delete a custom plugin**: `remove_tool` with `{\"name\": \"<plugin_id_or_name>\", \"delete_custom\": true}`.\n\
+         - After `add_tool`, call `search_tools` to discover the newly indexed tools.\n",
     );
 
     if !enabled_plugins.is_empty() {
@@ -124,7 +124,7 @@ pub fn render_router_rule_md(
 
     if enabled_plugins.is_empty() {
         out.push_str(&format!(
-            "- Routing: Check Waystone (`search_tools` / `mcp-add` / `mcp-remove`) for external tools.{skill_hint}\n"
+            "- Routing: Check Waystone (`search_tools` / `add_tool` / `remove_tool`) for external tools.{skill_hint}\n"
         ));
     } else {
         let compact_names_only = enabled_plugins.len() > 8;
@@ -144,7 +144,7 @@ pub fn render_router_rule_md(
             "- Routing: Check Waystone (`search_tools` -> `call_tool`) before browser/CLI workarounds or saying listed services are unavailable.{skill_hint}\n"
         ));
         out.push_str(
-            "- Manage MCPs: Use `mcp-add` (enable catalog or add custom `command`/`url`/`json`) and `mcp-remove` (detach or `delete_custom: true`).\n",
+            "- Manage MCPs: Use `add_tool` (enable catalog or add custom `command`/`url`/`json`) and `remove_tool` (detach or `delete_custom: true`).\n",
         );
     }
 
@@ -1202,12 +1202,12 @@ mod tests {
         assert!(est.skill_on_demand > est.rule_always_on);
 
         let skill_md = render_router_skill_md(&plugins);
-        assert!(skill_md.contains("Managing MCP Servers (`mcp-add` / `mcp-remove`)"));
+        assert!(skill_md.contains("Managing MCP Servers (`add_tool` / `remove_tool`)"));
         assert!(skill_md.contains("\"delete_custom\": true"));
 
         let rule_md = render_router_rule_md(&cfg, &plugins, true);
-        assert!(rule_md.contains("mcp-add"));
-        assert!(rule_md.contains("mcp-remove"));
+        assert!(rule_md.contains("add_tool"));
+        assert!(rule_md.contains("remove_tool"));
     }
 
     #[test]

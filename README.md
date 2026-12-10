@@ -15,8 +15,9 @@
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-28%20Servers-10B981?style=for-the-badge)](#-28-official--built-in-mcp-servers-with-official-icons)
+[![Desktop Pilot](https://img.shields.io/badge/Computer%20Use-Desktop%20Pilot%20(16%20Tools)-EC4899?style=for-the-badge)](#-desktop-pilot--built-in-computer-use)
 [![AI Clients](https://img.shields.io/badge/AI%20Clients-19%20Supported-0EA5E9?style=for-the-badge)](#-2-connect-your-ai-clients-clients-tab)
-[![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-5-skills-catalog-skills-tab)
+[![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-6-skills-catalog-skills-tab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
 </div>
@@ -32,10 +33,11 @@ An **MCP Gateway** is a single local proxy and control plane that sits between y
 | Challenge Without a Gateway | With Waystone MCP Gateway |
 | :--- | :--- |
 | **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **On-Demand Discovery (`search_tools` / `search_skills`)** — Clients see just 6 compact meta-tools backed by hybrid **BM25 + SQLite FTS5** search and load schemas only when needed. |
-| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or dynamically via `mcp-add`/`mcp-remove`) and 1-click connect up to **19 AI clients** (with automatic `.waystone.bak` backups). |
+| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or dynamically via `add_tool`/`remove_tool`) and 1-click connect up to **19 AI clients** (with automatic `.waystone.bak` backups). |
 | **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
 | **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`), **macOS Keychain (AES-256-GCM)**, or **Linux Secret Service + AES-256-GCM**, alongside centralized OAuth 2.1 + PKCE sign-in. |
 | **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Playground & Logs** — Toggle **Safe Mode (Read-Only)**, disable or flag individual tools for **Interactive Human Approval**, test inputs in the **Tool Playground**, and inspect live `stderr` + SQLite audit logs. |
+| **Heavy / Brittle Desktop Automation** — Separate Python/Docker computer-use sidecars burn hundreds of MBs of RAM and rely on blind screenshot clicks that break across DPI scales. | **Built-In Desktop Pilot (Native Computer Use)** — 16 in-process Rust tools with zero extra RAM: native accessibility trees, adaptive screenshots, multi-monitor `PerMonitorV2` physical pixels, and read-back verification. |
 
 ---
 
@@ -105,19 +107,70 @@ flowchart LR
   - Runs in-process inside Waystone with zero child processes (`list_displays`, `capture_screen`, `list_apps`, `list_windows`, `get_app_state`, `query_elements`, `wait_for_state`, `click`, `perform_secondary_action`, `scroll`, `drag`, `type_text`, `press_key`, `set_value`, `focus_window`, `move_window`).
   - Full **multi-monitor & mixed-DPI awareness** (`PerMonitorV2`, physical screen pixels, negative-origin displays, `capture_screen` per-display or full virtual desktop, exact `move_window` across scaling boundaries), Chromium cold-start accessibility warm-up, `window_id` targeting across title changes, Read-Only Safe Mode compatibility, and a live **Global Physical Input & Shortcuts** toggle.
 - 🧩 **28 Curated Official & Built-In MCP Servers (Zero Docker)**:
-  - **1 built-in native Computer Use plugin** (`Desktop Pilot`), **6 lazy-spawned `npx` / `uvx` / CLI stdio servers** (including **Google Flow (`gflow`)**, Windows Job Object / Unix PGID supervision, neutral `npx` working directory, and direct Windows `node.exe` + bundled `npx-cli.js` invocation), **3 public no-auth Docs HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **7 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace `/mcp/v1` remote servers** with real-time MCP `list_changed` SSE / stdio notifications and dynamic `mcp-add` / `mcp-remove` support.
+  - **1 built-in native Computer Use plugin** (`Desktop Pilot`), **6 lazy-spawned `npx` / `uvx` / CLI stdio servers** (including **Google Flow (`gflow`)**, Windows Job Object / Unix PGID supervision, neutral `npx` working directory, and direct Windows `node.exe` + bundled `npx-cli.js` invocation), **3 public no-auth Docs HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **7 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace `/mcp/v1` remote servers** with real-time MCP `list_changed` SSE / stdio notifications and dynamic `add_tool` / `remove_tool` support.
 - 🛡️ **Per-Tool Safety Gate, Auto-Allowed Elicitation, Playground & Live Logs**:
   - Enable **Safe Mode (Read-Only)** per server to block write/destructive calls, pause individual tools, auto-allow **MCP Stateless HTTP Form Elicitation (`2026-07-28`)** prompts seamlessly, test any tool in the **Tool Playground**, and read live `stderr` logs.
 - 🔐 **Auth-Before-Enable Gating, Multi-Account OAuth & Encrypted Vault**:
   - Prevents enabling unauthenticated OAuth or secret-required servers until signed in or configured.
   - Supports multi-account Chrome OAuth 2.1 + PKCE `S256` switching and encrypts all tokens/secrets in `secrets.bin` via **Windows DPAPI** on Windows or **macOS Keychain + AES-256-GCM** on macOS.
 - 🔄 **SHA-256 Verified In-App Auto-Updater**:
-  - Checks GitHub Releases (auto or manual), downloads the platform installer (`-x64-setup.exe` on Windows, `-macos-arm64.dmg` on Apple Silicon macOS, `-linux-x86_64.AppImage` / `-linux-amd64.deb` on Linux), and verifies it against `SHA256SUMS.txt` before launching (Windows installer cleanly stops any running tray-minimized `waystone.exe` before upgrading).
+  - Checks GitHub Releases (auto or manual), downloads the platform installer (`-x64-setup.exe` / `-arm64-setup.exe` on Windows, `-macos-arm64.dmg` on Apple Silicon macOS, `-linux-x86_64.AppImage` / `-linux-aarch64.AppImage` / `.deb` on Linux), and verifies it against `SHA256SUMS.txt` before launching (Windows installer cleanly stops any running tray-minimized `waystone.exe` before upgrading).
 - 📚 **36 Verified External Skills (Automatic Multi-Agent Projection)**:
   - Ships **36 verified upstream `SKILL.md` playbooks** (including all **15 official Firebase Agent Skills**) and imports custom skills (`owner/repo`, GitHub/GitLab URL, raw `SKILL.md`, or JSON catalog) with live sync progress.
   - Exposes skills via MCP `prompts/*`, `resources/*`, `io.modelcontextprotocol/skills`, REST API (`/api/skills/...`), and automatically projects enabled skills across all present AI agent directories (removing them cleanly when disabled).
 - 🔌 **1-Click Integration & Dynamic Guidance for 19 AI Clients**:
   - Auto-detects **19 Windows / macOS AI clients**, writes atomic configs (with `.waystone.bak` backup), and lets each client choose **`None` / `Skill` / `Skill + Rule`** dynamic router guidance (non-destructive fenced/isolated rules, continuously drift-monitored in the background, and hidden from the Skills catalog).
+
+---
+
+## 🖱️ Desktop Pilot — Built-In Computer Use
+
+**Desktop Pilot** (`desktop-pilot`, powered by `waystone-desktop`) is Waystone's built-in native Computer Use MCP server. It runs **in-process inside Waystone with zero child processes and zero extra RAM**, and exposes **16 tools** to every connected AI client through `search_tools` → `call_tool`.
+
+### Key Capabilities
+
+- **Accessibility-First + Adaptive Vision**: Inspects native UI accessibility trees (`include_screenshot=false` by default) to keep token usage minimal, and captures resized JPEG/PNG screenshots (`max_image_bytes` adaptive budget with scale & offset metadata) only when visual inspection is needed.
+- **Multi-Monitor & Mixed-DPI Native**: Full `PerMonitorV2` DPI awareness using physical virtual-desktop pixel coordinates (including negative-origin displays), `list_displays`, per-display or full virtual-desktop `capture_screen`, and 2-pass cross-DPI `move_window` for exact window placement across scaling boundaries.
+- **Reliable Targeting & Post-Action Verification**: Direct `window_id` targeting that keeps working even after window titles change, automatic Chrome/Chromium cold-start accessibility warm-up, ComboBox dropdown auto-collapse, read-back verification for `type_text` / `set_value` / title-bar `drag`, and auto-refreshed window bounds on chained actions.
+- **Safety & Input Controls**: Full **Safe Mode (Read-Only)** support (permits only the 7 observation tools and blocks all 9 input/window mutation tools) plus a live **Global Physical Input & Shortcuts** toggle in Desktop Pilot's inspector drawer (enabled by default; disable to restrict input to background-safe accessibility and window messages).
+
+### All 16 Tools
+
+| Tool | Category | Read-Only Safe Mode | Description |
+| :--- | :--- | :---: | :--- |
+| `list_displays` | Observation & Multi-Monitor | Allowed | List all active physical displays (bounds, work area, DPI, `scale_factor`, primary flag) and overall `virtual_bounds` |
+| `capture_screen` | Observation & Multi-Monitor | Allowed | Capture a screenshot of a specific display (`display-1`, `primary`, etc.) or the full multi-monitor virtual desktop |
+| `list_apps` | Observation & Multi-Monitor | Allowed | List running desktop GUI applications (name, PID, executable, window count, focus status, Taskbar entries) |
+| `list_windows` | Observation & Multi-Monitor | Allowed | List visible top-level and popup windows for an app with `window_id`, title, physical bounds, `display_id`, and `scale_factor` (supports `display` filter) |
+| `get_app_state` | Observation & Multi-Monitor | Allowed | Return an indexed UI accessibility tree and/or an adaptive JPEG/PNG screenshot with scale metadata for a window |
+| `query_elements` | Observation & Multi-Monitor | Allowed | Search a window's accessibility elements by `text`, `role`, or `automation_id` without rendering the full tree |
+| `wait_for_state` | Observation & Multi-Monitor | Allowed | Poll accessibility-only window state until target text/role appears/disappears or the UI tree settles |
+| `click` | Input & Window Control | Blocked | Click an element (`element_index` / `element_id`) or coordinates (`window`, `screen`, or `screenshot` space) |
+| `perform_secondary_action` | Input & Window Control | Blocked | Invoke an accessibility pattern (`invoke`, `toggle`, `select`, `expand`, `collapse`, `focus`, `increment`, `decrement`) |
+| `scroll` | Input & Window Control | Blocked | Scroll an element or coordinate up, down, left, or right by viewport `pages` (supports fractional values) |
+| `drag` | Input & Window Control | Blocked | Drag between `(from_x, from_y)` and `(to_x, to_y)` with title-bar window-move verification |
+| `type_text` | Input & Window Control | Blocked | Type Unicode text into a focused control or target element with read-back verification |
+| `press_key` | Input & Window Control | Blocked | Press a single key or modifier shortcut (`Return`, `Tab`, `Escape`, `Ctrl+A`, `Ctrl+L`, `F5`, etc.) |
+| `set_value` | Input & Window Control | Blocked | Programmatically set and verify an element's value via UIA `ValuePattern` / `RangeValuePattern` (`""` clears) |
+| `focus_window` | Input & Window Control | Blocked | Restore if minimized and bring the target window into the foreground |
+| `move_window` | Input & Window Control | Blocked | Place and optionally resize a window in physical screen pixels (or relative to a `display` work area) across mixed-DPI monitors |
+
+### Coordinate Spaces & Typical Agent Workflow
+
+- **Three Coordinate Spaces**:
+  - `window` *(default)*: Window-local physical pixels relative to the target window's top-left corner.
+  - `screen`: Physical virtual-desktop pixels (may include negative `x`/`y` on extended monitors — **not** logical DIPs).
+  - `screenshot`: Pixel coordinates on a captured image (pass `screenshot_id` from `get_app_state` when clicking after a region crop).
+- **Typical 3-Step Loop**:
+  1. `list_apps` / `list_windows` (or `list_displays` / `capture_screen`) to locate the target `window_id` or display.
+  2. `get_app_state` / `query_elements` to inspect the live accessibility tree and element handles.
+  3. `click`, `type_text`, `set_value`, `scroll`, or `move_window` to act and verify the updated state.
+
+### Platform Support
+
+- **Windows (`x64` & `ARM64`)**: UI Automation (UIA) + Win32 + `PerMonitorV2` multi-monitor & GDI/BitBlt capture.
+- **macOS (`Apple Silicon arm64`)**: Accessibility (`AXUIElement`) + `CGEvent` — grant **Accessibility** and **Screen Recording** permissions to Waystone in **System Settings → Privacy & Security**.
+- **Linux (`x86_64` & `aarch64` ARM64)**: Native desktop backend support across X11 & Wayland environments.
 
 ---
 
@@ -176,7 +229,7 @@ flowchart LR
 | <img src="assets/plugin-icons/google-tasks.svg" width="22" height="22" alt="Google Tasks" /> | **Google Tasks** (`google-tasks`) | Task lists, due dates & action items | `tasksmcp.googleapis.com/mcp/v1` |
 | <img src="assets/plugin-icons/google-people.svg" width="22" height="22" alt="Google People" /> | **Google People** (`google-people`) | Directory profiles & read-only contacts | `people.googleapis.com/mcp/v1` |
 
-*Plus unlimited custom Stdio or Streamable HTTP MCP servers via **+ Add Custom Server** (single entry or pasted `mcpServers` JSON), with delete buttons on custom servers and live Catalog / My Catalog sync when agents call `mcp-add` or `mcp-remove`.*
+*Plus unlimited custom Stdio or Streamable HTTP MCP servers via **+ Add Custom Server** (single entry or pasted `mcpServers` JSON), with delete buttons on custom servers and live Catalog / My Catalog sync when agents call `add_tool` or `remove_tool`.*
 
 ---
 
@@ -295,7 +348,13 @@ For each detected client, choose **Streamable HTTP** (`http://127.0.0.1:18964/mc
   - Use **Playground** to run any indexed tool directly with prefilled sample JSON, and inspect live `stderr` server output under **Logs**.
 - **Custom MCP Servers**: Click **+ Add Custom Server** to add either a single Stdio/HTTP server or paste a full `mcpServers` / `servers` / `context_servers` JSON block.
 
-### 4. 🔐 Google Workspace MCP Setup (Through Chrome)
+### 4. 🖱️ Using Desktop Pilot (Built-In Computer Use)
+
+1. Open **Catalog** (or **Browse Plugins**) and flip **Enable** ON for **Desktop Pilot** — it runs natively inside Waystone with zero external dependencies or setup.
+2. *(Optional)* Open Desktop Pilot's inspector drawer to toggle **Safe Mode (Read-Only)** for observation-only sessions, or toggle **Allow Global Physical Input & Shortcuts** (enabled by default for real pointer & keyboard chords).
+3. Ask any connected AI client to inspect or automate a desktop window — the agent discovers Desktop Pilot tools via `search_tools` (`plugin: "desktop-pilot"`) and invokes them through `call_tool`.
+
+### 5. 🔐 Google Workspace MCP Setup (Through Chrome)
 
 All **9 Google Workspace servers** (`/mcp/v1`) work out of the box via Waystone's PKCE OAuth relay and support **Stateless HTTP Form Elicitation (`2026-07-28`)** *(tokens stay encrypted locally — zero Client Secret required)*:
 
@@ -303,7 +362,7 @@ All **9 Google Workspace servers** (`/mcp/v1`) work out of the box via Waystone'
 2. Approve the requested permissions in Google Chrome *(if testing before full Google verification completes, click **Advanced → Go to Waystone (unsafe)**)*.
 3. *(Optional BYO GCP Project)* Open **Accounts & Setup** to override with your own Google Cloud OAuth 2.0 Client ID & Client Secret (or paste `client_secret_*.json` directly — shared across all 9 Workspace servers).
 
-### 5. 📚 Skills Catalog (**Skills** Tab)
+### 6. 📚 Skills Catalog (**Skills** Tab)
 
 - **Built-in External Skills**: Ships **36 curated upstream `SKILL.md` playbooks**, including all **15 official Firebase Agent Skills** (`extension-to-functions-codebase`, `firebase-ai-logic-basics`, `firebase-analytics`, `firebase-app-hosting-basics`, `firebase-auth-basics`, `firebase-basics`, `firebase-crashlytics`, `firebase-data-connect`, `firebase-firestore`, `firebase-hosting-basics`, `firebase-remote-config-basics`, `firebase-security-rules-auditor`, `firebase-ssr`, `firestore-rules-creation`, `xcode-project-setup`), alongside `cloudflare`, `github`, `microsoft/playwright-cli`, `anthropics`, `stripe`, `googleworkspace/cli`, `figma`, `mongodb`, `ChromeDevTools`, `atlassian`, and `google-gemini`.
 - **Add Custom Skill by Link**: Paste `owner/repo`, a GitHub/GitLab tree/file/blob URL, raw `SKILL.md` URL, or JSON skill catalog URL with live progress tracking.
@@ -313,13 +372,13 @@ All **9 Google Workspace servers** (`/mcp/v1`) work out of the box via Waystone'
 
 ## ⚙️ Settings & Data Storage
 
-By default, all mutable state lives in **`%APPDATA%\Waystone\`** on Windows or **`~/Library/Application Support/Waystone/`** on macOS:
+By default, all mutable state lives in **`%APPDATA%\Waystone\`** on Windows, **`~/Library/Application Support/Waystone/`** on macOS, or **`~/.config/Waystone/`** (`$XDG_CONFIG_HOME/Waystone/`) on Linux:
 
 | File / Folder | Purpose |
 | :--- | :--- |
 | `config.toml` | Port (`18964`), language (`en` / `zh-HK`), theme, tray/startup & approval preferences, enabled plugins, linked skill URLs, watched folders, client prefs |
 | `waystone.db` | SQLite FTS5 / metadata database for cached MCP tool schemas, Skills, projections, and gateway audit logs |
-| `secrets.bin` | Encrypted OAuth tokens, client secrets, PATs, and server environment variables (**Windows DPAPI** on Windows; **macOS Keychain + AES-256-GCM** on macOS) |
+| `secrets.bin` | Encrypted OAuth tokens, client secrets, PATs, and server environment variables (**Windows DPAPI** on Windows; **macOS Keychain + AES-256-GCM** on macOS; **Linux Secret Service + AES-256-GCM** on Linux) |
 | `plugins/` | Cached external `SKILL.md` snapshots per catalog server |
 | `linked-skills/` | Synced custom skill repositories and sidecar files |
 | `data_dir.txt` *(in default app data dir)* | Pointer file created when you choose a custom Data Directory in the **Settings** tab |
@@ -343,7 +402,7 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 
 ### MCP Gateway Endpoints (`POST /mcp` or `stdio`)
 
-- **Discovery & Execution Meta-Tools**: `search_tools`, `call_tool`, `search_skills`, `get_skill`, `mcp-add`, `mcp-remove`
+- **Discovery & Execution Meta-Tools**: `search_tools`, `call_tool`, `search_skills`, `get_skill`, `add_tool`, `remove_tool`
 - **Skill Channels**: `prompts/list`, `prompts/get`, `resources/list`, `resources/read` (including sidecar files), and `skills/list` / `skills/get` / `resources/directory/read` (`io.modelcontextprotocol/skills`)
 
 ### Skill Gateway REST API (`http://127.0.0.1:18964/api/skills...`)
