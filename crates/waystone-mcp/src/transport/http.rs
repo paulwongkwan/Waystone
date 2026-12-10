@@ -239,6 +239,10 @@ impl HttpMcpClient {
         }
     }
 
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     fn apply_auth(
         builder: reqwest::RequestBuilder,
         auth: Option<&HttpAuth>,

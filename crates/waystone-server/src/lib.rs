@@ -3,6 +3,9 @@ pub mod oauth_routes;
 pub mod skill_routes;
 
 use anyhow::Result;
+use axum::extract::{Path, State as AxumState};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
@@ -41,6 +44,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/app/show", post(show_window_handler))
         .route("/app/shutdown", post(shutdown_headless_handler))
+        .route("/api/plugins/{plugin_id}/refresh", post(refresh_plugin_handler))
         .merge(mcp_routes::router())
         .merge(skill_routes::router())
         .merge(oauth_routes::router())
@@ -74,6 +78,47 @@ async fn shutdown_headless_handler(
         std::process::exit(0);
     });
     Json(json!({ "ok": true, "headless": true }))
+}
+
+async fn refresh_plugin_handler(
+    AxumState(state): AxumState<AppState>,
+    Path(plugin_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !mcp_routes::is_allowed_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "plugin_id": plugin_id,
+                "error": "Disallowed Origin"
+            })),
+        )
+            .into_response();
+    }
+    match state.gateway.refresh_plugin_tools(&plugin_id).await {
+        Ok(count) => {
+            state.gateway.notify_plugins_changed();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "plugin_id": plugin_id,
+                    "indexed_tools": count
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "plugin_id": plugin_id,
+                "error": err.to_string()
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn health_handler(axum::extract::State(state): axum::extract::State<AppState>) -> Json<serde_json::Value> {
@@ -145,6 +190,35 @@ pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<Serv
 mod tests {
     use super::*;
     use waystone_core::{AppConfig, Database, SecretVault};
+
+    #[tokio::test]
+    async fn refresh_plugin_route_rejects_unknown_plugin_and_disallowed_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+        let (oauth_tx, _) = broadcast::channel(1);
+        let (show_tx, _) = broadcast::channel(1);
+        let state = AppState::new(gw, oauth_tx, show_tx);
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(axum::http::header::ORIGIN, "https://evil.example".parse().unwrap());
+        let forbidden = refresh_plugin_handler(
+            AxumState(state.clone()),
+            Path("google-chat".into()),
+            bad_headers,
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let response = refresh_plugin_handler(
+            AxumState(state),
+            Path("missing-plugin".into()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 
     #[tokio::test]
     async fn serve_localhost_shuts_down_gracefully() {

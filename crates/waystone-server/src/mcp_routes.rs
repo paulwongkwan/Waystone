@@ -30,7 +30,7 @@ pub fn router() -> Router<AppState> {
     )
 }
 
-fn is_allowed_origin(headers: &HeaderMap) -> bool {
+pub(crate) fn is_allowed_origin(headers: &HeaderMap) -> bool {
     let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };

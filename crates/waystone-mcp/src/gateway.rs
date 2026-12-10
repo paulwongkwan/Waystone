@@ -14,6 +14,7 @@ use waystone_core::{
 use waystone_skills::{SkillCatalog, SkillFilter, SkillListQuery, SkillResolution, SortBy};
 
 use crate::catalog::{default_plugins, sync_bundled_plugin_skills};
+use crate::google_chat;
 use crate::job::{runtime_available, WindowsJobObject};
 use crate::oauth::OAuthManager;
 use crate::protocol::{
@@ -1258,7 +1259,7 @@ impl McpGateway {
             .cloned()
             .unwrap_or_default();
 
-        let raw_tools: Vec<McpToolDef> = match &manifest.runtime {
+        let mut raw_tools: Vec<McpToolDef> = match &manifest.runtime {
             PluginRuntime::Builtin => self.builtin_tools_for(&manifest.id),
             PluginRuntime::Stdio { .. } => {
                 let client = self.get_or_spawn_stdio(&manifest, &user_cfg).await?;
@@ -1307,6 +1308,10 @@ impl McpGateway {
                 }
             }
         };
+
+        if manifest.id == google_chat::PLUGIN_ID {
+            raw_tools = google_chat::merge_remote_tools(raw_tools);
+        }
 
         let now = Utc::now().to_rfc3339();
         let records: Vec<ToolRecord> = raw_tools
@@ -2978,6 +2983,54 @@ impl McpGateway {
                     Ok(None) => None,
                     Err(e) => return Err(e),
                 };
+                if manifest.id == google_chat::PLUGIN_ID
+                    && google_chat::handles_tool(tool_name)
+                {
+                    let base = google_chat::api_base();
+                    let res = google_chat::execute(
+                        self.http_client.http(),
+                        &base,
+                        auth.as_ref(),
+                        tool_name,
+                        &arguments,
+                    )
+                    .await;
+                    return match res {
+                        Ok(out) => Ok(out),
+                        Err(err)
+                            if matches!(auth_mode, AuthMode::OAuth2 { .. })
+                                && err.to_string().contains("401 Unauthorized") =>
+                        {
+                            let failed_tok = match auth.as_ref() {
+                                Some(HttpAuth::Bearer(t)) => Some(t.as_str()),
+                                _ => None,
+                            };
+                            let acct = self.active_plugin_oauth_account(&manifest.id);
+                            if let Ok(Some(new_tok)) = self
+                                .oauth
+                                .force_refresh_access_token_for(
+                                    &manifest.id,
+                                    acct.as_deref(),
+                                    failed_tok,
+                                )
+                                .await
+                            {
+                                let fresh_auth = HttpAuth::Bearer(new_tok);
+                                google_chat::execute(
+                                    self.http_client.http(),
+                                    &base,
+                                    Some(&fresh_auth),
+                                    tool_name,
+                                    &arguments,
+                                )
+                                .await
+                            } else {
+                                Err(err)
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                }
                 let accept_lang = self.accept_language();
                 let res = self
                     .http_client
@@ -4099,6 +4152,122 @@ for line in sys.stdin:
             skills_ext_get["qualifiedName"].as_str(),
             Some("stripe/stripe-best-practices")
         );
+    }
+
+    #[tokio::test]
+    async fn google_chat_send_and_search_use_the_rest_fallback() {
+        struct VarGuard {
+            key: &'static str,
+            previous: Option<std::ffi::OsString>,
+        }
+        impl VarGuard {
+            fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let previous = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self { key, previous }
+            }
+        }
+        impl Drop for VarGuard {
+            fn drop(&mut self) {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _data_dir = VarGuard::set("WAYSTONE_DATA_DIR", dir.path());
+        let (base, calls) = crate::google_chat::spawn_mock_server().await;
+        let _api_base = VarGuard::set(crate::google_chat::API_BASE_ENV, &base);
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        vault
+            .set_oauth_token_for(
+                "google-chat",
+                None,
+                &waystone_core::OAuthTokenBundle {
+                    access_token: "test-token".into(),
+                    refresh_token: None,
+                    token_type: Some("Bearer".into()),
+                    expires_at_unix: Some(4_000_000_000),
+                    scope: None,
+                    client_id: Some("test-client".into()),
+                    client_secret: None,
+                    token_endpoint: Some("http://127.0.0.1:1/token".into()),
+                    account_label: None,
+                },
+            )
+            .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.plugins.entry("google-chat".into()).or_default().enabled = true;
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        let now = Utc::now().to_rfc3339();
+        let records: Vec<ToolRecord> = crate::google_chat::local_tool_definitions()
+            .into_iter()
+            .map(|tool| ToolRecord {
+                plugin_id: "google-chat".into(),
+                qualified_name: format!("google-chat__{}", tool.name),
+                tool_name: tool.name,
+                description: tool.description.unwrap_or_default(),
+                input_schema: tool.input_schema,
+                updated_at: now.clone(),
+            })
+            .collect();
+        gw.db()
+            .replace_plugin_tools("google-chat", &records)
+            .unwrap();
+
+        let sent = gw
+            .call_discovered_tool(
+                "google-chat__send_message",
+                json!({
+                    "conversationId": "spaces/AAQAFbu2zrs",
+                    "messageText": "hello from the gateway"
+                }),
+            )
+            .await;
+        assert!(
+            !sent.is_error,
+            "send failed: {}",
+            sent.content[0].text.as_deref().unwrap_or("")
+        );
+        assert!(sent.content[0]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("spaces/AAQ/messages/2"));
+
+        let found = gw
+            .call_discovered_tool(
+                "google-chat__search_messages",
+                json!({ "searchParameters": { "keywords": ["hello"] } }),
+            )
+            .await;
+        assert!(
+            !found.is_error,
+            "search failed: {}",
+            found.content[0].text.as_deref().unwrap_or("")
+        );
+        assert!(found.content[0]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("hello from search"));
+
+        let recorded = calls.lock().unwrap();
+        assert!(recorded.iter().any(|(path, body, auth)| {
+            path == "/v1/spaces/AAQAFbu2zrs/messages"
+                && body["text"] == "hello from the gateway"
+                && auth == "Bearer test-token"
+        }));
+        assert!(recorded
+            .iter()
+            .any(|(path, _, _)| path == "/v1/spaces/-/messages:search"));
     }
 
     static DATA_DIR_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());

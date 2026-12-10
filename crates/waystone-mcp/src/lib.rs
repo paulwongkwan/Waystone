@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod gateway;
+pub mod google_chat;
 pub mod job;
 pub mod oauth;
 pub mod protocol;
