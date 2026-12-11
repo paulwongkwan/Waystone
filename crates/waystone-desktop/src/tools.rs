@@ -1550,7 +1550,7 @@ mod tests {
         assert!(r6.is_error);
         assert_eq!(r6.structured_content.unwrap()["code"], "INVALID_ARGS");
 
-        let get_def = tool_definitions()
+        let get_def = all_tool_definitions()
             .into_iter()
             .find(|d| d.name == "get_app_state")
             .unwrap();
@@ -1565,7 +1565,7 @@ mod tests {
             "press_key",
             "set_value",
         ] {
-            let def = tool_definitions()
+            let def = all_tool_definitions()
                 .into_iter()
                 .find(|d| d.name == action_tool)
                 .unwrap();
@@ -1575,7 +1575,7 @@ mod tests {
             );
         }
         for coord_tool in ["click", "scroll", "drag"] {
-            let def = tool_definitions()
+            let def = all_tool_definitions()
                 .into_iter()
                 .find(|d| d.name == coord_tool)
                 .unwrap();
@@ -1585,7 +1585,7 @@ mod tests {
             );
         }
 
-        let pk_def = tool_definitions()
+        let pk_def = all_tool_definitions()
             .into_iter()
             .find(|d| d.name == "press_key")
             .unwrap();

@@ -26,46 +26,48 @@ fn ensure_display_session() -> Result<(), DesktopError> {
 pub fn list_displays() -> Result<DisplayLayout, DesktopError> {
     ensure_display_session()?;
     let mut displays = Vec::new();
-    if let Ok(out) = Command::new("xrandr").arg("--query").output()
-        && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            if !line.contains(" connected") {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let name = parts.next().unwrap_or("display").to_string();
-            let is_primary = line.contains(" primary ");
-            for tok in parts {
-                if let Some((wh, xy)) = tok.split_once('+')
-                    && let (Some((w_s, h_s)), Some((x_s, y_s))) =
-                        (wh.split_once('x'), xy.split_once('+'))
-                    && let (Ok(w), Ok(h), Ok(x), Ok(y)) = (
-                        w_s.parse::<f64>(),
-                        h_s.parse::<f64>(),
-                        x_s.parse::<f64>(),
-                        y_s.parse::<f64>(),
-                    )
-                {
-                    let bounds = Rect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    };
-                    displays.push(DisplayInfo {
-                        id: String::new(),
-                        name: name.clone(),
-                        index: 0,
-                        is_primary,
-                        bounds,
-                        work_area: bounds,
-                        dpi_x: 96,
-                        dpi_y: 96,
-                        scale_factor: 1.0,
-                    });
-                    break;
+    if let Ok(out) = Command::new("xrandr").arg("--query").output() {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if !line.contains(" connected") {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let name = parts.next().unwrap_or("display").to_string();
+                let is_primary = line.contains(" primary ");
+                for tok in parts {
+                    if let Some((wh, xy)) = tok.split_once('+') {
+                        if let (Some((w_s, h_s)), Some((x_s, y_s))) =
+                            (wh.split_once('x'), xy.split_once('+'))
+                        {
+                            if let (Ok(w), Ok(h), Ok(x), Ok(y)) = (
+                                w_s.parse::<f64>(),
+                                h_s.parse::<f64>(),
+                                x_s.parse::<f64>(),
+                                y_s.parse::<f64>(),
+                            ) {
+                                let bounds = Rect {
+                                    x,
+                                    y,
+                                    width: w,
+                                    height: h,
+                                };
+                                displays.push(DisplayInfo {
+                                    id: String::new(),
+                                    name: name.clone(),
+                                    index: 0,
+                                    is_primary,
+                                    bounds,
+                                    work_area: bounds,
+                                    dpi_x: 96,
+                                    dpi_y: 96,
+                                    scale_factor: 1.0,
+                                });
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -232,16 +234,17 @@ fn resolve_cached_window(
     app: &str,
     session: &SessionStore,
 ) -> Result<CachedAppState, DesktopError> {
-    if let Some(wid) = window_id
-        && let Some(cached) = session.get_by_window_id(wid)
-    {
-        return Ok(cached);
+    if let Some(wid) = window_id {
+        if let Some(cached) = session.get_by_window_id(wid) {
+            return Ok(cached);
+        }
     }
-    if !app.trim().is_empty()
-        && let Some(cached) = session.get(app)
-        && window_id.is_none_or(|wid| cached.window_id == wid)
-    {
-        return Ok(cached);
+    if !app.trim().is_empty() {
+        if let Some(cached) = session.get(app) {
+            if window_id.is_none_or(|wid| cached.window_id == wid) {
+                return Ok(cached);
+            }
+        }
     }
     Err(DesktopError::stale("Call `get_app_state` first."))
 }
@@ -335,18 +338,18 @@ fn capture_x11_region_rgba(
     if let Ok(out) = Command::new("maim")
         .args(["-g", &geom, "--format=png", "/dev/stdout"])
         .output()
-        && out.status.success()
-        && !out.stdout.is_empty()
     {
-        return decode_png_to_rgba(&out.stdout);
+        if out.status.success() && !out.stdout.is_empty() {
+            return decode_png_to_rgba(&out.stdout);
+        }
     }
     if let Ok(out) = Command::new("import")
         .args(["-window", "root", "-crop", &geom, "+repage", "png:-"])
         .output()
-        && out.status.success()
-        && !out.stdout.is_empty()
     {
-        return decode_png_to_rgba(&out.stdout);
+        if out.status.success() && !out.stdout.is_empty() {
+            return decode_png_to_rgba(&out.stdout);
+        }
     }
     let display_env = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
     let video_size = format!("{w}x{h}");
@@ -370,10 +373,10 @@ fn capture_x11_region_rgba(
             "-",
         ])
         .output()
-        && out.status.success()
-        && !out.stdout.is_empty()
     {
-        return decode_png_to_rgba(&out.stdout);
+        if out.status.success() && !out.stdout.is_empty() {
+            return decode_png_to_rgba(&out.stdout);
+        }
     }
 
     Err(DesktopError::not_supported(
