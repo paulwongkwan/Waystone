@@ -7,7 +7,7 @@ use waystone_core::{AgentGuidanceMode, AgentKind, AgentTransport, AppConfig, Plu
 
 use crate::detect::{
     agent_spec, all_agent_kinds, detect_all_agents_with_env, detect_connected_transport,
-    AgentSpec, RouterRuleTarget, WindowsEnvDirs,
+    AgentSpec, ConfigFormat, RouterRuleTarget, WindowsEnvDirs,
 };
 
 pub const WAYSTONE_RULE_START: &str = "<!-- waystone:rule:start -->";
@@ -499,81 +499,130 @@ pub fn connect_agent_with_env(
         std::fs::create_dir_all(parent)?;
     }
 
-    if spec.is_toml {
-        let existing_raw = if spec.config_path.exists() {
-            std::fs::read_to_string(&spec.config_path)?
-        } else {
-            String::new()
-        };
-        let existing = existing_raw.trim_start_matches('\u{feff}');
-        let mut doc = if existing.trim().is_empty() {
-            DocumentMut::new()
-        } else {
-            existing
-                .parse::<DocumentMut>()
-                .with_context(|| format!("Invalid TOML in {}", spec.config_path.display()))?
-        };
-
-        if !doc.as_table().contains_key(spec.root_key) {
-            let mut tbl = Table::new();
-            tbl.set_implicit(true);
-            doc[spec.root_key] = Item::Table(tbl);
-        }
-
-        let mut ws_tbl = Table::new();
-        match transport {
-            AgentTransport::Http => {
-                ws_tbl["url"] = toml_edit::value(url);
-            }
-            AgentTransport::Stdio => {
-                ws_tbl["command"] = toml_edit::value(exe_path.to_string_lossy().into_owned());
-                let mut arr = Array::new();
-                arr.push("stdio");
-                ws_tbl["args"] = Item::Value(TomlValue::Array(arr));
-            }
-        }
-        if let Some(tbl) = doc[spec.root_key].as_table_like_mut() {
-            let stale: Vec<String> = tbl
-                .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("waystone"))
-                .map(|(k, _)| k.to_string())
-                .collect();
-            for k in stale {
-                tbl.remove(&k);
-            }
-        }
-        doc[spec.root_key]["waystone"] = Item::Table(ws_tbl);
-        atomic_write(&spec.config_path, &doc.to_string())?;
-    } else {
-        let mut root_val = if spec.config_path.exists() {
-            let raw_file = std::fs::read_to_string(&spec.config_path)?;
-            let raw = raw_file.trim_start_matches('\u{feff}');
-            if raw.trim().is_empty() {
-                Value::Object(Map::new())
+    match spec.format {
+        ConfigFormat::Toml => {
+            let existing_raw = if spec.config_path.exists() {
+                std::fs::read_to_string(&spec.config_path)?
             } else {
-                serde_json::from_str(raw)
-                    .with_context(|| format!("Invalid JSON in {}", spec.config_path.display()))?
+                String::new()
+            };
+            let existing = existing_raw.trim_start_matches('\u{feff}');
+            let mut doc = if existing.trim().is_empty() {
+                DocumentMut::new()
+            } else {
+                existing
+                    .parse::<DocumentMut>()
+                    .with_context(|| format!("Invalid TOML in {}", spec.config_path.display()))?
+            };
+
+            if !doc.as_table().contains_key(spec.root_key) {
+                let mut tbl = Table::new();
+                tbl.set_implicit(true);
+                doc[spec.root_key] = Item::Table(tbl);
             }
-        } else {
-            Value::Object(Map::new())
-        };
 
-        let root_obj = root_val
-            .as_object_mut()
-            .context("Agent config root JSON must be an object")?;
-        if !root_obj.contains_key(spec.root_key) {
-            root_obj.insert(spec.root_key.to_string(), Value::Object(Map::new()));
+            let mut ws_tbl = Table::new();
+            match transport {
+                AgentTransport::Http => {
+                    ws_tbl["url"] = toml_edit::value(url);
+                }
+                AgentTransport::Stdio => {
+                    ws_tbl["command"] = toml_edit::value(exe_path.to_string_lossy().into_owned());
+                    let mut arr = Array::new();
+                    arr.push("stdio");
+                    ws_tbl["args"] = Item::Value(TomlValue::Array(arr));
+                }
+            }
+            if let Some(tbl) = doc[spec.root_key].as_table_like_mut() {
+                let stale: Vec<String> = tbl
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                    .map(|(k, _)| k.to_string())
+                    .collect();
+                for k in stale {
+                    tbl.remove(&k);
+                }
+            }
+            doc[spec.root_key]["waystone"] = Item::Table(ws_tbl);
+            atomic_write(&spec.config_path, &doc.to_string())?;
         }
-        let servers_obj = root_obj
-            .get_mut(spec.root_key)
-            .and_then(|v| v.as_object_mut())
-            .with_context(|| format!("`{}` must be a JSON object", spec.root_key))?;
+        ConfigFormat::Yaml => {
+            let existing_raw = if spec.config_path.exists() {
+                std::fs::read_to_string(&spec.config_path)?
+            } else {
+                String::new()
+            };
+            let existing = existing_raw.trim_start_matches('\u{feff}');
+            let mut root_val = if existing.trim().is_empty() {
+                serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+            } else {
+                let parsed: serde_yaml::Value = serde_yaml::from_str(existing)
+                    .with_context(|| format!("Invalid YAML in {}", spec.config_path.display()))?;
+                if parsed.is_null() {
+                    serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+                } else {
+                    parsed
+                }
+            };
 
-        let entry = build_json_entry(kind, exe_path, port, transport);
-        remove_waystone_keys(servers_obj);
-        servers_obj.insert("waystone".into(), entry);
-        let formatted = serde_json::to_string_pretty(&root_val)?;
-        atomic_write(&spec.config_path, &formatted)?;
+            let root_map = root_val
+                .as_mapping_mut()
+                .context("Agent config root YAML must be a mapping")?;
+            let root_key_val = serde_yaml::Value::String(spec.root_key.to_string());
+            let needs_init = match root_map.get(&root_key_val) {
+                None => true,
+                Some(v) => v.is_null(),
+            };
+            if needs_init {
+                root_map.insert(
+                    root_key_val.clone(),
+                    serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+                );
+            }
+            let servers_map = root_map
+                .get_mut(&root_key_val)
+                .and_then(|v| v.as_mapping_mut())
+                .with_context(|| format!("`{}` must be a YAML mapping", spec.root_key))?;
+
+            remove_yaml_waystone_keys(servers_map);
+            servers_map.insert(
+                serde_yaml::Value::String("waystone".into()),
+                build_yaml_entry(exe_path, port, transport),
+            );
+            let formatted = serde_yaml::to_string(&root_val)?;
+            atomic_write(&spec.config_path, &formatted)?;
+        }
+        ConfigFormat::Json => {
+            let mut root_val = if spec.config_path.exists() {
+                let raw_file = std::fs::read_to_string(&spec.config_path)?;
+                let raw = raw_file.trim_start_matches('\u{feff}');
+                if raw.trim().is_empty() {
+                    Value::Object(Map::new())
+                } else {
+                    serde_json::from_str(raw)
+                        .with_context(|| format!("Invalid JSON in {}", spec.config_path.display()))?
+                }
+            } else {
+                Value::Object(Map::new())
+            };
+
+            let root_obj = root_val
+                .as_object_mut()
+                .context("Agent config root JSON must be an object")?;
+            if !root_obj.contains_key(spec.root_key) {
+                root_obj.insert(spec.root_key.to_string(), Value::Object(Map::new()));
+            }
+            let servers_obj = root_obj
+                .get_mut(spec.root_key)
+                .and_then(|v| v.as_object_mut())
+                .with_context(|| format!("`{}` must be a JSON object", spec.root_key))?;
+
+            let entry = build_json_entry(kind, exe_path, port, transport);
+            remove_waystone_keys(servers_obj);
+            servers_obj.insert("waystone".into(), entry);
+            let formatted = serde_json::to_string_pretty(&root_val)?;
+            atomic_write(&spec.config_path, &formatted)?;
+        }
     }
 
     // Guarded sync: never delete shared router files still used by other connected clients.
@@ -590,35 +639,54 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
     let spec = agent_spec(kind, env);
     if spec.config_path.exists() {
         backup_if_needed(&spec.config_path)?;
-        if spec.is_toml {
-            let raw_file = std::fs::read_to_string(&spec.config_path)?;
-            let raw = raw_file.trim_start_matches('\u{feff}');
-            if let Ok(mut doc) = raw.parse::<DocumentMut>() {
-                if let Some(tbl) = doc.get_mut(spec.root_key).and_then(|i| i.as_table_mut()) {
-                    let stale: Vec<String> = tbl
-                        .iter()
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("waystone"))
-                        .map(|(k, _)| k.to_string())
-                        .collect();
-                    if !stale.is_empty() {
-                        for k in stale {
-                            tbl.remove(&k);
+        match spec.format {
+            ConfigFormat::Toml => {
+                let raw_file = std::fs::read_to_string(&spec.config_path)?;
+                let raw = raw_file.trim_start_matches('\u{feff}');
+                if let Ok(mut doc) = raw.parse::<DocumentMut>() {
+                    if let Some(tbl) = doc.get_mut(spec.root_key).and_then(|i| i.as_table_mut()) {
+                        let stale: Vec<String> = tbl
+                            .iter()
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                            .map(|(k, _)| k.to_string())
+                            .collect();
+                        if !stale.is_empty() {
+                            for k in stale {
+                                tbl.remove(&k);
+                            }
+                            atomic_write(&spec.config_path, &doc.to_string())?;
                         }
-                        atomic_write(&spec.config_path, &doc.to_string())?;
                     }
                 }
             }
-        } else {
-            let raw_file = std::fs::read_to_string(&spec.config_path)?;
-            let raw = raw_file.trim_start_matches('\u{feff}');
-            if let Ok(mut val) = serde_json::from_str::<Value>(raw) {
-                if let Some(servers) = val
-                    .get_mut(spec.root_key)
-                    .and_then(|v| v.as_object_mut())
-                {
-                    if remove_waystone_keys(servers) {
-                        let formatted = serde_json::to_string_pretty(&val)?;
-                        atomic_write(&spec.config_path, &formatted)?;
+            ConfigFormat::Yaml => {
+                let raw_file = std::fs::read_to_string(&spec.config_path)?;
+                let raw = raw_file.trim_start_matches('\u{feff}');
+                if let Ok(mut val) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
+                    if let Some(servers) = val
+                        .as_mapping_mut()
+                        .and_then(|m| m.get_mut(serde_yaml::Value::String(spec.root_key.to_string())))
+                        .and_then(|v| v.as_mapping_mut())
+                    {
+                        if remove_yaml_waystone_keys(servers) {
+                            let formatted = serde_yaml::to_string(&val)?;
+                            atomic_write(&spec.config_path, &formatted)?;
+                        }
+                    }
+                }
+            }
+            ConfigFormat::Json => {
+                let raw_file = std::fs::read_to_string(&spec.config_path)?;
+                let raw = raw_file.trim_start_matches('\u{feff}');
+                if let Ok(mut val) = serde_json::from_str::<Value>(raw) {
+                    if let Some(servers) = val
+                        .get_mut(spec.root_key)
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        if remove_waystone_keys(servers) {
+                            let formatted = serde_json::to_string_pretty(&val)?;
+                            atomic_write(&spec.config_path, &formatted)?;
+                        }
                     }
                 }
             }
@@ -632,7 +700,7 @@ pub fn disconnect_agent_with_env(kind: AgentKind, env: &WindowsEnvDirs) -> Resul
             continue;
         }
         let other_spec = agent_spec(other, env);
-        if detect_connected_transport(&other_spec.config_path, other_spec.root_key, other_spec.is_toml)
+        if detect_connected_transport(&other_spec.config_path, other_spec.root_key, other_spec.format)
             .is_some()
         {
             if let Some(dir) = other_spec.router_skill_dir {
@@ -744,7 +812,8 @@ fn build_json_entry(
             | AgentKind::Zed
             | AgentKind::Codex
             | AgentKind::Amp
-            | AgentKind::LmStudio => json!({
+            | AgentKind::LmStudio
+            | AgentKind::Hermes => json!({
                 "url": url
             }),
             AgentKind::Kiro => json!({
@@ -783,7 +852,8 @@ fn build_json_entry(
             | AgentKind::Cursor
             | AgentKind::ClaudeDesktop
             | AgentKind::FreebuffCli
-            | AgentKind::FreebuffDesktop => json!({
+            | AgentKind::FreebuffDesktop
+            | AgentKind::PiAgent => json!({
                 "type": "http",
                 "url": url
             }),
@@ -885,6 +955,50 @@ pub enum HealAction {
     Rewritten(String),
 }
 
+fn remove_yaml_waystone_keys(servers: &mut serde_yaml::Mapping) -> bool {
+    let stale: Vec<serde_yaml::Value> = servers
+        .keys()
+        .filter(|k| k.as_str().is_some_and(|s| s.eq_ignore_ascii_case("waystone")))
+        .cloned()
+        .collect();
+    let changed = !stale.is_empty();
+    for k in stale {
+        servers.remove(&k);
+    }
+    changed
+}
+
+fn build_yaml_entry(
+    exe_path: &Path,
+    port: u16,
+    transport: AgentTransport,
+) -> serde_yaml::Value {
+    let mut map = serde_yaml::Mapping::new();
+    match transport {
+        AgentTransport::Http => {
+            map.insert(
+                serde_yaml::Value::String("url".into()),
+                serde_yaml::Value::String(format!("http://127.0.0.1:{port}/mcp")),
+            );
+        }
+        AgentTransport::Stdio => {
+            map.insert(
+                serde_yaml::Value::String("command".into()),
+                serde_yaml::Value::String(exe_path.to_string_lossy().into_owned()),
+            );
+            map.insert(
+                serde_yaml::Value::String("args".into()),
+                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("stdio".into())]),
+            );
+        }
+    }
+    map.insert(
+        serde_yaml::Value::String("enabled".into()),
+        serde_yaml::Value::Bool(true),
+    );
+    serde_yaml::Value::Mapping(map)
+}
+
 fn waystone_entry_matches(
     spec: &AgentSpec,
     kind: AgentKind,
@@ -896,48 +1010,105 @@ fn waystone_entry_matches(
         return false;
     };
     let raw = raw_file.trim_start_matches('\u{feff}');
-    if spec.is_toml {
-        let Ok(doc) = raw.parse::<DocumentMut>() else {
-            return false;
-        };
-        let Some(entry) = doc
-            .get(spec.root_key)
-            .and_then(|t| t.as_table_like())
-            .and_then(|t| {
-                t.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
-                    .map(|(_, v)| v)
-            })
-            .and_then(|v| v.as_table_like())
-        else {
-            return false;
-        };
-        return match transport {
-            AgentTransport::Http => {
-                entry.get("url").and_then(|v| v.as_str())
-                    == Some(format!("http://127.0.0.1:{port}/mcp").as_str())
+    match spec.format {
+        ConfigFormat::Toml => {
+            let Ok(doc) = raw.parse::<DocumentMut>() else {
+                return false;
+            };
+            let Some(entry) = doc
+                .get(spec.root_key)
+                .and_then(|t| t.as_table_like())
+                .and_then(|t| {
+                    t.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                        .map(|(_, v)| v)
+                })
+                .and_then(|v| v.as_table_like())
+            else {
+                return false;
+            };
+            match transport {
+                AgentTransport::Http => {
+                    entry.get("url").and_then(|v| v.as_str())
+                        == Some(format!("http://127.0.0.1:{port}/mcp").as_str())
+                }
+                AgentTransport::Stdio => {
+                    entry.get("command").and_then(|v| v.as_str())
+                        == Some(exe_path.to_string_lossy().as_ref())
+                }
             }
-            AgentTransport::Stdio => {
-                entry.get("command").and_then(|v| v.as_str())
-                    == Some(exe_path.to_string_lossy().as_ref())
+        }
+        ConfigFormat::Yaml => {
+            let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(raw) else {
+                return false;
+            };
+            let Some(entry) = val
+                .as_mapping()
+                .and_then(|m| m.get(serde_yaml::Value::String(spec.root_key.to_string())))
+                .and_then(|v| v.as_mapping())
+                .and_then(|m| {
+                    m.iter().find_map(|(k, v)| {
+                        k.as_str()
+                            .filter(|s| s.eq_ignore_ascii_case("waystone"))
+                            .map(|_| v)
+                    })
+                })
+                .and_then(|v| v.as_mapping())
+            else {
+                return false;
+            };
+            if entry
+                .get(serde_yaml::Value::String("enabled".into()))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                return false;
             }
-        };
+            match transport {
+                AgentTransport::Http => {
+                    let expected_url = format!("http://127.0.0.1:{port}/mcp");
+                    entry
+                        .get(serde_yaml::Value::String("url".into()))
+                        .and_then(|v| v.as_str())
+                        == Some(expected_url.as_str())
+                        && entry
+                            .get(serde_yaml::Value::String("command".into()))
+                            .is_none_or(|v| v.is_null())
+                }
+                AgentTransport::Stdio => {
+                    let expected_cmd = exe_path.to_string_lossy();
+                    let args_ok = entry
+                        .get(serde_yaml::Value::String("args".into()))
+                        .and_then(|v| v.as_sequence())
+                        .is_some_and(|seq| {
+                            seq.len() == 1 && seq[0].as_str() == Some("stdio")
+                        });
+                    entry
+                        .get(serde_yaml::Value::String("command".into()))
+                        .and_then(|v| v.as_str())
+                        == Some(expected_cmd.as_ref())
+                        && args_ok
+                }
+            }
+        }
+        ConfigFormat::Json => {
+            let Ok(val) = serde_json::from_str::<Value>(raw) else {
+                return false;
+            };
+            let Some(entry) = val
+                .get(spec.root_key)
+                .and_then(|v| v.as_object())
+                .and_then(|m| {
+                    m.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                        .map(|(_, v)| v)
+                })
+            else {
+                return false;
+            };
+            *entry == build_json_entry(kind, exe_path, port, transport)
+        }
     }
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return false;
-    };
-    let Some(entry) = val
-        .get(spec.root_key)
-        .and_then(|v| v.as_object())
-        .and_then(|m| {
-            m.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
-                .map(|(_, v)| v)
-        })
-    else {
-        return false;
-    };
-    *entry == build_json_entry(kind, exe_path, port, transport)
 }
 
 /// Startup self-heal: restores or updates the Waystone entry of every client the user
@@ -955,7 +1126,7 @@ pub fn heal_connected_agents_with_env(
         let spec = agent_spec(kind, env);
         let pref = config.agent_prefs.get(kind.as_str());
         let detected =
-            detect_connected_transport(&spec.config_path, spec.root_key, spec.is_toml);
+            detect_connected_transport(&spec.config_path, spec.root_key, spec.format);
         match (pref.and_then(|p| p.connected), detected) {
             (None, Some(_)) => out.push((kind, HealAction::MarkConnected)),
             (Some(true), det) => {
@@ -1728,6 +1899,292 @@ mod tests {
             let second_sync =
                 sync_connected_agent_routers_with_report_env(&mixed_cfg, &enabled, &env).unwrap();
             assert_eq!(second_sync.changed_agents, 0);
+        }
+    }
+
+    #[test]
+    fn hermes_detect_yaml_inject_skill_and_soul_rule_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        let exe = Path::new(r"C:\Tools\waystone.exe");
+        let enabled = vec![sample_plugin("google-gmail", "Gmail", "Workspace", "Gmail MCP")];
+        let mut cfg = AppConfig {
+            port: 47200,
+            agent_guidance_mode: AgentGuidanceMode::SkillAndRule,
+            ..Default::default()
+        };
+
+        // 1. Not installed initially
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        assert!(!statuses.iter().find(|s| s.kind == AgentKind::Hermes).unwrap().installed);
+
+        // 2. Seed Hermes home with config.yaml (with null mcp_servers:) and SOUL.md
+        let hermes_home = if cfg!(windows) {
+            env.local_app_data.join("hermes")
+        } else {
+            env.user_profile.join(".hermes")
+        };
+        std::fs::create_dir_all(&hermes_home).unwrap();
+        let cfg_path = hermes_home.join("config.yaml");
+        let soul_path = hermes_home.join("SOUL.md");
+        std::fs::write(&cfg_path, "model: gpt-5\nmcp_servers:\nmemory:\n  memory_enabled: true\n").unwrap();
+        std::fs::write(&soul_path, "You are Hermes Agent.\n").unwrap();
+
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        assert!(statuses.iter().find(|s| s.kind == AgentKind::Hermes).unwrap().installed);
+
+        // 3. Connect HTTP over null mcp_servers:, then test populated mcp_servers
+        connect_agent_with_env(
+            AgentKind::Hermes,
+            exe,
+            47200,
+            AgentTransport::Http,
+            &cfg,
+            &enabled,
+            &env,
+        )
+        .unwrap();
+
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(parsed["model"].as_str(), Some("gpt-5"));
+        assert_eq!(parsed["memory"]["memory_enabled"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["mcp_servers"]["waystone"]["url"].as_str(),
+            Some("http://127.0.0.1:47200/mcp")
+        );
+        assert_eq!(parsed["mcp_servers"]["waystone"]["enabled"].as_bool(), Some(true));
+
+        let skill_md = hermes_home
+            .join("skills")
+            .join("waystone-gateway")
+            .join("SKILL.md");
+        assert!(skill_md.is_file());
+        let soul_content = std::fs::read_to_string(&soul_path).unwrap();
+        assert!(soul_content.contains("You are Hermes Agent."));
+        assert!(soul_content.contains(WAYSTONE_RULE_START));
+        assert!(soul_content.contains(WAYSTONE_RULE_END));
+
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        let st = statuses.iter().find(|s| s.kind == AgentKind::Hermes).unwrap();
+        assert!(st.connected);
+        assert_eq!(st.transport, AgentTransport::Http);
+        assert!(st.router_skill_supported);
+        assert!(st.router_skill_installed);
+        assert!(st.router_rule_supported);
+        assert!(st.router_rule_installed);
+
+        // 4. Switch to Stdio + verify unrelated mcp_servers entry is preserved
+        std::fs::write(
+            &cfg_path,
+            "model: gpt-5\nmcp_servers:\n  context7:\n    url: https://mcp.context7.com/mcp\n    enabled: true\n",
+        )
+        .unwrap();
+        connect_agent_with_env(
+            AgentKind::Hermes,
+            exe,
+            47200,
+            AgentTransport::Stdio,
+            &cfg,
+            &enabled,
+            &env,
+        )
+        .unwrap();
+
+        let parsed_stdio: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed_stdio["mcp_servers"]["context7"]["url"].as_str(),
+            Some("https://mcp.context7.com/mcp")
+        );
+        assert_eq!(
+            parsed_stdio["mcp_servers"]["waystone"]["command"].as_str(),
+            Some(exe.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            parsed_stdio["mcp_servers"]["waystone"]["args"][0].as_str(),
+            Some("stdio")
+        );
+        assert!(parsed_stdio["mcp_servers"]["waystone"]["url"].is_null());
+
+        // 5. Self-heal updates stale port and restores removed waystone entry
+        connect_agent_with_env(
+            AgentKind::Hermes,
+            exe,
+            47200,
+            AgentTransport::Http,
+            &cfg,
+            &enabled,
+            &env,
+        )
+        .unwrap();
+        cfg.agent_prefs.entry("hermes".into()).or_default().connected = Some(true);
+        cfg.port = 47299;
+        let actions = heal_connected_agents_with_env(&cfg, &enabled, exe, &env);
+        assert!(actions
+            .iter()
+            .any(|(k, a)| *k == AgentKind::Hermes && matches!(a, HealAction::Rewritten(_))));
+        let healed: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            healed["mcp_servers"]["waystone"]["url"].as_str(),
+            Some("http://127.0.0.1:47299/mcp")
+        );
+
+        // 6. Disconnect removes waystone (keeps context7/model), removes skill, cleans SOUL.md
+        disconnect_agent_with_env(AgentKind::Hermes, &env).unwrap();
+        let after_disc: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(after_disc["model"].as_str(), Some("gpt-5"));
+        assert_eq!(
+            after_disc["mcp_servers"]["context7"]["url"].as_str(),
+            Some("https://mcp.context7.com/mcp")
+        );
+        assert!(after_disc["mcp_servers"]["waystone"].is_null());
+        assert!(!skill_md.exists());
+        assert_eq!(
+            std::fs::read_to_string(&soul_path).unwrap(),
+            "You are Hermes Agent.\n"
+        );
+    }
+
+    #[test]
+    fn pi_agent_detect_inject_skill_and_rule_precedence() {
+        let exe = Path::new(r"C:\Tools\waystone.exe");
+        let enabled = vec![sample_plugin("google-gmail", "Gmail", "Workspace", "Gmail MCP")];
+        let cfg = AppConfig {
+            agent_guidance_mode: AgentGuidanceMode::SkillAndRule,
+            ..Default::default()
+        };
+
+        // 1. Fresh ~/.pi/agent/ -> HTTP, Stdio, skill, AGENTS.md creation & clean disconnect
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = test_env(dir.path());
+            let pi_dir = env.user_profile.join(".pi").join("agent");
+            std::fs::create_dir_all(&pi_dir).unwrap();
+
+            let statuses = detect_all_agents_with_env(&cfg, &env, false);
+            assert!(statuses.iter().find(|s| s.kind == AgentKind::PiAgent).unwrap().installed);
+
+            connect_agent_with_env(
+                AgentKind::PiAgent,
+                exe,
+                47200,
+                AgentTransport::Http,
+                &cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+
+            let mcp_path = pi_dir.join("mcp.json");
+            let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+            assert_eq!(parsed["mcpServers"]["waystone"]["type"], "http");
+            assert_eq!(
+                parsed["mcpServers"]["waystone"]["url"],
+                "http://127.0.0.1:47200/mcp"
+            );
+
+            let skill_md = pi_dir.join("skills").join("waystone-gateway").join("SKILL.md");
+            let agents_md = pi_dir.join("AGENTS.md");
+            assert!(skill_md.is_file());
+            assert!(std::fs::read_to_string(&agents_md)
+                .unwrap()
+                .contains(WAYSTONE_RULE_START));
+
+            let statuses = detect_all_agents_with_env(&cfg, &env, false);
+            let st = statuses.iter().find(|s| s.kind == AgentKind::PiAgent).unwrap();
+            assert!(st.connected);
+            assert!(st.router_skill_supported && st.router_skill_installed);
+            assert!(st.router_rule_supported && st.router_rule_installed);
+
+            // Switch to Stdio
+            connect_agent_with_env(
+                AgentKind::PiAgent,
+                exe,
+                47200,
+                AgentTransport::Stdio,
+                &cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+            let parsed_stdio: Value =
+                serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+            assert_eq!(
+                parsed_stdio["mcpServers"]["waystone"]["command"],
+                exe.to_string_lossy().as_ref()
+            );
+            assert_eq!(parsed_stdio["mcpServers"]["waystone"]["args"], json!(["stdio"]));
+
+            disconnect_agent_with_env(AgentKind::PiAgent, &env).unwrap();
+            assert!(!skill_md.exists());
+            assert!(!agents_md.exists());
+        }
+
+        // 2. Existing CLAUDE.md without AGENTS.md -> injects into CLAUDE.md, doesn't create AGENTS.md
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = test_env(dir.path());
+            let pi_dir = env.user_profile.join(".pi").join("agent");
+            std::fs::create_dir_all(&pi_dir).unwrap();
+            let claude_md = pi_dir.join("CLAUDE.md");
+            let agents_md = pi_dir.join("AGENTS.md");
+            std::fs::write(&claude_md, "# Pi Claude Rules\n").unwrap();
+
+            connect_agent_with_env(
+                AgentKind::PiAgent,
+                exe,
+                47200,
+                AgentTransport::Http,
+                &cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+
+            assert!(!agents_md.exists());
+            let updated = std::fs::read_to_string(&claude_md).unwrap();
+            assert!(updated.contains("# Pi Claude Rules"));
+            assert!(updated.contains(WAYSTONE_RULE_START));
+
+            disconnect_agent_with_env(AgentKind::PiAgent, &env).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&claude_md).unwrap(),
+                "# Pi Claude Rules\n"
+            );
+        }
+
+        // 3. Existing AGENTS.override.md -> injects into AGENTS.override.md, leaves AGENTS.md untouched
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let env = test_env(dir.path());
+            let pi_dir = env.user_profile.join(".pi").join("agent");
+            std::fs::create_dir_all(&pi_dir).unwrap();
+            let override_md = pi_dir.join("AGENTS.override.md");
+            let agents_md = pi_dir.join("AGENTS.md");
+            std::fs::write(&override_md, "# Override Rules\n").unwrap();
+            std::fs::write(&agents_md, "# Base Rules\n").unwrap();
+
+            connect_agent_with_env(
+                AgentKind::PiAgent,
+                exe,
+                47200,
+                AgentTransport::Http,
+                &cfg,
+                &enabled,
+                &env,
+            )
+            .unwrap();
+
+            assert!(std::fs::read_to_string(&override_md)
+                .unwrap()
+                .contains(WAYSTONE_RULE_START));
+            assert_eq!(
+                std::fs::read_to_string(&agents_md).unwrap(),
+                "# Base Rules\n"
+            );
         }
     }
 }

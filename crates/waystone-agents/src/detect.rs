@@ -69,12 +69,87 @@ pub(crate) enum RouterRuleTarget {
     FencedSection { path: PathBuf },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigFormat {
+    Json,
+    Toml,
+    Yaml,
+}
+
 pub(crate) struct AgentSpec {
     pub config_path: PathBuf,
     pub root_key: &'static str,
-    pub is_toml: bool,
+    pub format: ConfigFormat,
     pub router_skill_dir: Option<PathBuf>,
     pub router_rule_target: Option<RouterRuleTarget>,
+}
+
+fn resolve_hermes_home(env: &WindowsEnvDirs) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let primary = env.local_app_data.join("hermes");
+        let fallback = env.user_profile.join(".hermes");
+        if !primary.exists() && fallback.exists() {
+            fallback
+        } else {
+            primary
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        env.user_profile.join(".hermes")
+    }
+}
+
+/// Resolves Pi Agent's active global context file under `~/.pi/agent/`
+/// (`AGENTS.override.md` > `AGENTS.md`/`AGENTS.MD` > `CLAUDE.md`/`CLAUDE.MD` > `AGENTS.md`).
+fn resolve_pi_rule_path(agent_dir: &Path) -> PathBuf {
+    let mut override_match: Option<(bool, PathBuf)> = None;
+    let mut agents_match: Option<(bool, PathBuf)> = None;
+    let mut claude_match: Option<(bool, PathBuf)> = None;
+
+    if let Ok(entries) = std::fs::read_dir(agent_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("AGENTS.override.md") {
+                let exact = name == "AGENTS.override.md";
+                if override_match
+                    .as_ref()
+                    .is_none_or(|(was_exact, _)| !*was_exact && exact)
+                {
+                    override_match = Some((exact, path));
+                }
+            } else if name.eq_ignore_ascii_case("AGENTS.md") {
+                let exact = name == "AGENTS.md";
+                if agents_match
+                    .as_ref()
+                    .is_none_or(|(was_exact, _)| !*was_exact && exact)
+                {
+                    agents_match = Some((exact, path));
+                }
+            } else if name.eq_ignore_ascii_case("CLAUDE.md") {
+                let exact = name == "CLAUDE.md";
+                if claude_match
+                    .as_ref()
+                    .is_none_or(|(was_exact, _)| !*was_exact && exact)
+                {
+                    claude_match = Some((exact, path));
+                }
+            }
+        }
+    }
+
+    override_match
+        .map(|(_, p)| p)
+        .or_else(|| agents_match.map(|(_, p)| p))
+        .or_else(|| claude_match.map(|(_, p)| p))
+        .unwrap_or_else(|| agent_dir.join("AGENTS.md"))
 }
 
 /// Resolves Freebuff's single active global user knowledge file (`~/.AGENTS.md`
@@ -122,7 +197,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::ClaudeCode => AgentSpec {
             config_path: env.user_profile.join(".claude.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".claude")
@@ -140,14 +215,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::ClaudeDesktop => AgentSpec {
             config_path: env.app_data.join("Claude").join("claude_desktop_config.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: None,
             router_rule_target: None,
         },
         AgentKind::VsCode => AgentSpec {
             config_path: env.app_data.join("Code").join("User").join("mcp.json"),
             root_key: "servers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".agents")
@@ -165,7 +240,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::Cursor => AgentSpec {
             config_path: env.user_profile.join(".cursor").join("mcp.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".cursor")
@@ -181,7 +256,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("windsurf")
                 .join("mcp_config.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: None,
             router_rule_target: Some(RouterRuleTarget::FencedSection {
                 path: env
@@ -195,7 +270,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::GeminiCli => AgentSpec {
             config_path: env.user_profile.join(".gemini").join("settings.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".gemini")
@@ -213,7 +288,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("config")
                 .join("mcp_config.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".gemini")
@@ -233,7 +308,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::Codex => AgentSpec {
             config_path: env.user_profile.join(".codex").join("config.toml"),
             root_key: "mcp_servers",
-            is_toml: true,
+            format: ConfigFormat::Toml,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".agents")
@@ -254,7 +329,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("settings")
                 .join("cline_mcp_settings.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: None,
             router_rule_target: Some(RouterRuleTarget::StandaloneFile {
                 path: env
@@ -275,7 +350,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                     .join("settings.json")
             },
             root_key: "context_servers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: None,
             router_rule_target: None,
         },
@@ -286,7 +361,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("opencode")
                 .join("opencode.json"),
             root_key: "mcp",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".config")
@@ -305,7 +380,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::QwenCode => AgentSpec {
             config_path: env.user_profile.join(".qwen").join("settings.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".qwen")
@@ -319,7 +394,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::CopilotCli => AgentSpec {
             config_path: env.user_profile.join(".copilot").join("mcp-config.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".copilot")
@@ -344,7 +419,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("settings")
                 .join("mcp_settings.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".roo")
@@ -362,7 +437,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::Kiro => AgentSpec {
             config_path: env.user_profile.join(".kiro").join("settings").join("mcp.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".kiro")
@@ -384,7 +459,7 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 .join("amp")
                 .join("settings.json"),
             root_key: "amp.mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".config")
@@ -399,14 +474,14 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
         AgentKind::LmStudio => AgentSpec {
             config_path: env.user_profile.join(".lmstudio").join("mcp.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: None,
             router_rule_target: None,
         },
         AgentKind::FreebuffCli | AgentKind::FreebuffDesktop => AgentSpec {
             config_path: env.user_profile.join(".agents").join("mcp.json"),
             root_key: "mcpServers",
-            is_toml: false,
+            format: ConfigFormat::Json,
             router_skill_dir: Some(
                 env.user_profile
                     .join(".agents")
@@ -417,6 +492,30 @@ pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
                 path: resolve_freebuff_rule_path(&env.user_profile),
             }),
         },
+        AgentKind::Hermes => {
+            let hermes_home = resolve_hermes_home(env);
+            AgentSpec {
+                config_path: hermes_home.join("config.yaml"),
+                root_key: "mcp_servers",
+                format: ConfigFormat::Yaml,
+                router_skill_dir: Some(hermes_home.join("skills").join("waystone-gateway")),
+                router_rule_target: Some(RouterRuleTarget::FencedSection {
+                    path: hermes_home.join("SOUL.md"),
+                }),
+            }
+        }
+        AgentKind::PiAgent => {
+            let pi_agent_dir = env.user_profile.join(".pi").join("agent");
+            AgentSpec {
+                config_path: pi_agent_dir.join("mcp.json"),
+                root_key: "mcpServers",
+                format: ConfigFormat::Json,
+                router_skill_dir: Some(pi_agent_dir.join("skills").join("waystone-gateway")),
+                router_rule_target: Some(RouterRuleTarget::FencedSection {
+                    path: resolve_pi_rule_path(&pi_agent_dir),
+                }),
+            }
+        }
     }
 }
 
@@ -432,10 +531,12 @@ pub fn all_agent_kinds() -> &'static [AgentKind] {
         AgentKind::FreebuffDesktop, // "Freebuff Desktop"
         AgentKind::GeminiCli,       // "Gemini CLI"
         AgentKind::CopilotCli,      // "GitHub Copilot CLI"
+        AgentKind::Hermes,          // "Hermes"
         AgentKind::Kiro,            // "Kiro (AWS)"
         AgentKind::LmStudio,        // "LM Studio"
         AgentKind::Codex,           // "OpenAI Codex CLI"
         AgentKind::OpenCode,        // "OpenCode"
+        AgentKind::PiAgent,         // "Pi Agent"
         AgentKind::QwenCode,        // "Qwen Code (CLI)"
         AgentKind::RooCode,         // "Roo Code (VS Code)"
         AgentKind::VsCode,          // "VS Code (Copilot MCP)"
@@ -706,10 +807,50 @@ fn detect_one(
                 (false, "Not detected".into())
             }
         }
+        AgentKind::Hermes => {
+            let hermes_home = resolve_hermes_home(env);
+            let cli_bin = if cfg!(windows) {
+                "hermes.exe"
+            } else {
+                "hermes"
+            };
+            if (check_path && which::which("hermes").is_ok())
+                || hermes_home.join("bin").join(cli_bin).is_file()
+                || hermes_home.join("config.yaml").is_file()
+                || hermes_home.is_dir()
+                || env
+                    .app_data
+                    .join("hermes")
+                    .join("desktop-installation.json")
+                    .is_file()
+            {
+                let reason = if hermes_home == env.user_profile.join(".hermes") {
+                    "Found Hermes (~/.hermes)"
+                } else {
+                    "Found Hermes (%LOCALAPPDATA%\\hermes)"
+                };
+                (true, reason.into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
+        AgentKind::PiAgent => {
+            let pi_agent_dir = env.user_profile.join(".pi").join("agent");
+            if (check_path && which::which("pi").is_ok())
+                || pi_agent_dir.is_dir()
+                || pi_agent_dir.join("settings.json").is_file()
+                || pi_agent_dir.join("mcp.json").is_file()
+                || env.app_data.join("npm").join("pi.cmd").is_file()
+            {
+                (true, "Found Pi Agent (~/.pi/agent)".into())
+            } else {
+                (false, "Not detected".into())
+            }
+        }
     };
 
     let detected_transport =
-        detect_connected_transport(&spec.config_path, spec.root_key, spec.is_toml);
+        detect_connected_transport(&spec.config_path, spec.root_key, spec.format);
     let connected = detected_transport.is_some();
     let transport = detected_transport.unwrap_or_else(|| {
         config
@@ -770,43 +911,87 @@ fn detect_one(
 pub(crate) fn detect_connected_transport(
     path: &Path,
     root_key: &str,
-    is_toml: bool,
+    format: ConfigFormat,
 ) -> Option<AgentTransport> {
     let raw_file = std::fs::read_to_string(path).ok()?;
     let raw = raw_file.trim_start_matches('\u{feff}');
-    if is_toml {
-        let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
-        let ws = doc
-            .get(root_key)
-            .and_then(|t| t.as_table_like())
-            .and_then(|t| t.iter().find(|(k, _)| k.eq_ignore_ascii_case("waystone")).map(|(_, v)| v))?;
-        if let Some(tbl) = ws.as_table_like() {
-            if tbl.contains_key("command") {
+    match format {
+        ConfigFormat::Toml => {
+            let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
+            let ws = doc
+                .get(root_key)
+                .and_then(|t| t.as_table_like())
+                .and_then(|t| {
+                    t.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                        .map(|(_, v)| v)
+                })?;
+            if let Some(tbl) = ws.as_table_like() {
+                if tbl.contains_key("command") {
+                    return Some(AgentTransport::Stdio);
+                }
+                if tbl.contains_key("url") {
+                    return Some(AgentTransport::Http);
+                }
+            }
+            Some(AgentTransport::Http)
+        }
+        ConfigFormat::Json => {
+            let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+            let ws = val
+                .get(root_key)
+                .and_then(|v| v.as_object())
+                .and_then(|m| {
+                    m.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
+                        .map(|(_, v)| v)
+                })?;
+            if let Some(obj) = ws.as_object() {
+                if obj.contains_key("command") {
+                    return Some(AgentTransport::Stdio);
+                }
+                if obj.contains_key("url")
+                    || obj.contains_key("serverUrl")
+                    || obj.contains_key("httpUrl")
+                {
+                    return Some(AgentTransport::Http);
+                }
+            }
+            Some(AgentTransport::Http)
+        }
+        ConfigFormat::Yaml => {
+            let val = serde_yaml::from_str::<serde_yaml::Value>(raw).ok()?;
+            let servers = val
+                .as_mapping()?
+                .get(serde_yaml::Value::String(root_key.to_string()))?
+                .as_mapping()?;
+            let ws = servers.iter().find_map(|(k, v)| {
+                k.as_str()
+                    .filter(|s| s.eq_ignore_ascii_case("waystone"))
+                    .map(|_| v)
+            })?;
+            let entry = ws.as_mapping()?;
+            if entry
+                .get(serde_yaml::Value::String("enabled".into()))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                return None;
+            }
+            let has_non_null = |key: &str| {
+                entry
+                    .get(serde_yaml::Value::String(key.into()))
+                    .is_some_and(|v| !v.is_null())
+            };
+            if has_non_null("command") {
                 return Some(AgentTransport::Stdio);
             }
-            if tbl.contains_key("url") {
+            if has_non_null("url") {
                 return Some(AgentTransport::Http);
             }
-        }
-        return Some(AgentTransport::Http);
-    }
-    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    let ws = val
-        .get(root_key)
-        .and_then(|v| v.as_object())
-        .and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case("waystone")).map(|(_, v)| v))?;
-    if let Some(obj) = ws.as_object() {
-        if obj.contains_key("command") {
-            return Some(AgentTransport::Stdio);
-        }
-        if obj.contains_key("url")
-            || obj.contains_key("serverUrl")
-            || obj.contains_key("httpUrl")
-        {
-            return Some(AgentTransport::Http);
+            Some(AgentTransport::Http)
         }
     }
-    Some(AgentTransport::Http)
 }
 
 #[cfg(test)]
@@ -824,7 +1009,7 @@ mod tests {
         let cfg = AppConfig::default();
         let statuses = detect_all_agents_with_env(&cfg, &env, false);
 
-        assert_eq!(statuses.len(), 19);
+        assert_eq!(statuses.len(), 21);
         let names: Vec<String> = statuses.iter().map(|s| s.display_name.clone()).collect();
         let mut expected = names.clone();
         expected.sort_by_key(|n| n.to_lowercase());

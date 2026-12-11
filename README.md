@@ -16,7 +16,7 @@
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-28%20Servers-10B981?style=for-the-badge)](#-28-official--built-in-mcp-servers-with-official-icons)
 [![Desktop Pilot](https://img.shields.io/badge/Computer%20Use-Desktop%20Pilot%20(16%20Tools)-EC4899?style=for-the-badge)](#-desktop-pilot--built-in-computer-use)
-[![AI Clients](https://img.shields.io/badge/AI%20Clients-19%20Supported-0EA5E9?style=for-the-badge)](#-2-connect-your-ai-clients-clients-tab)
+[![AI Clients](https://img.shields.io/badge/AI%20Clients-21%20Supported-0EA5E9?style=for-the-badge)](#-2-connect-your-ai-clients-clients-tab)
 [![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-6-skills-catalog-skills-tab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
@@ -28,12 +28,12 @@ Waystone gives **Windows (`x64` & `ARM64`)**, **macOS (Apple Silicon)**, and **L
 
 ## 🤔 What is an MCP Gateway — and Why Do You Need One?
 
-An **MCP Gateway** is a single local proxy and control plane that sits between your AI clients (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Gemini CLI, Antigravity, Codex CLI, Cline, Zed, OpenCode, Qwen Code, Copilot CLI, Roo Code, Kiro, Amp, LM Studio, Freebuff CLI, Freebuff Desktop) and all of your MCP servers & Agent Skills. Instead of configuring every server separately inside every editor, every AI client connects to **one endpoint** (`http://127.0.0.1:18964/mcp` or `waystone stdio`).
+An **MCP Gateway** is a single local proxy and control plane that sits between your AI clients (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Gemini CLI, Antigravity, Codex CLI, Cline, Zed, OpenCode, Qwen Code, Copilot CLI, Roo Code, Kiro, Amp, LM Studio, Freebuff CLI, Freebuff Desktop, Hermes, Pi Agent) and all of your MCP servers & Agent Skills. Instead of configuring every server separately inside every editor, every AI client connects to **one endpoint** (`http://127.0.0.1:18964/mcp` or `waystone stdio`).
 
 | Challenge Without a Gateway | With Waystone MCP Gateway |
 | :--- | :--- |
 | **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **On-Demand Discovery (`search_tools` + `load_skill`)** — Clients see just 5 compact, always-allowed meta-tools backed by hybrid **BM25 + SQLite FTS5** search and load schemas or playbooks only when needed. |
-| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or dynamically via `add_tool`/`remove_tool`) and 1-click connect up to **19 AI clients** (with automatic `.waystone.bak` backups). |
+| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or dynamically via `add_tool`/`remove_tool`) and 1-click connect up to **21 AI clients** (with automatic `.waystone.bak` backups). |
 | **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
 | **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`), **macOS Keychain (AES-256-GCM)**, or **Linux Secret Service + AES-256-GCM**, alongside centralized OAuth 2.1 + PKCE sign-in. |
 | **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Playground & Logs** — Toggle **Safe Mode (Read-Only)**, disable or flag individual tools for **Interactive Human Approval**, test inputs in the **Tool Playground**, and inspect live `stderr` + SQLite audit logs. |
@@ -70,11 +70,11 @@ An **MCP Gateway** is a single local proxy and control plane that sits between y
 
 ```mermaid
 flowchart LR
-    subgraph Clients["19 Supported Windows & macOS AI Clients"]
+    subgraph Clients["21 Supported Windows & macOS AI Clients"]
         CC["Claude Code / Desktop"]
         VSC["VS Code / Cursor / Windsurf"]
         GEM["Gemini CLI / Antigravity / Codex"]
-        OT["OpenCode / Qwen / Copilot / Roo / Kiro / Amp / Cline / Zed / LM Studio / Freebuff"]
+        OT["OpenCode / Qwen / Copilot / Roo / Kiro / Amp / Cline / Zed / LM Studio / Freebuff / Hermes / Pi"]
     end
 
     subgraph GW["Waystone Gateway (127.0.0.1:18964/mcp & stdio)"]
@@ -118,8 +118,8 @@ flowchart LR
 - 📚 **36 Verified External Skills (Automatic Multi-Agent Projection)**:
   - Ships **36 verified upstream `SKILL.md` playbooks** (including all **15 official Firebase Agent Skills**) and imports custom skills (`owner/repo`, GitHub/GitLab URL, raw `SKILL.md`, or JSON catalog) with live sync progress.
   - Exposes skills via MCP `prompts/*`, `resources/*`, `io.modelcontextprotocol/skills`, REST API (`/api/skills/...`), and automatically projects enabled skills across all present AI agent directories (removing them cleanly when disabled).
-- 🔌 **1-Click Integration & Dynamic Guidance for 19 AI Clients**:
-  - Auto-detects **19 Windows / macOS AI clients**, writes atomic configs (with `.waystone.bak` backup), and lets each client choose **`None` / `Skill` / `Skill + Rule`** dynamic router guidance (non-destructive fenced/isolated rules, continuously drift-monitored in the background, and hidden from the Skills catalog).
+- 🔌 **1-Click Integration & Dynamic Guidance for 21 AI Clients**:
+  - Auto-detects **21 Windows / macOS AI clients**, writes atomic configs (with `.waystone.bak` backup), and lets each client choose **`None` / `Skill` / `Skill + Rule`** dynamic router guidance (non-destructive fenced/isolated rules, continuously drift-monitored in the background, and hidden from the Skills catalog).
 
 ---
 
@@ -310,7 +310,7 @@ bash scripts/build-linux.sh 0.1.0-beta.16
 
 ### 2. Connect Your AI Clients (**Clients** Tab)
 
-Waystone scans your user profile and OS application support directories for **19 AI clients**:
+Waystone scans your user profile and OS application support directories for **21 AI clients**:
 
 | Client | Windows Config Path | macOS Config Path | Key |
 | :--- | :--- | :--- | :--- |
@@ -333,6 +333,8 @@ Waystone scans your user profile and OS application support directories for **19
 | **LM Studio** | `%USERPROFILE%\.lmstudio\mcp.json` | `~/.lmstudio/mcp.json` | `mcpServers` |
 | **Freebuff CLI** | `%USERPROFILE%\.agents\mcp.json` | `~/.agents/mcp.json` | `mcpServers` |
 | **Freebuff Desktop** | `%USERPROFILE%\.agents\mcp.json` | `~/.agents/mcp.json` | `mcpServers` |
+| **Hermes** | `%LOCALAPPDATA%\hermes\config.yaml` | `~/.hermes/config.yaml` | `mcp_servers` |
+| **Pi Agent** | `%USERPROFILE%\.pi\agent\mcp.json` | `~/.pi/agent/mcp.json` | `mcpServers` |
 
 For each detected client, choose **Streamable HTTP** (`http://127.0.0.1:18964/mcp`, default) or **Stdio** (`waystone stdio`), pick a per-client **Guidance Mode** (`None` / `Skill` / `Skill + Rule` with live token estimates), and toggle **Connected** ON.
 

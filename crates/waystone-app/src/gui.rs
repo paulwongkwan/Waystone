@@ -3438,6 +3438,8 @@ fn parse_agent_kind(id: &str) -> Option<AgentKind> {
         "lm-studio" => Some(AgentKind::LmStudio),
         "freebuff-cli" => Some(AgentKind::FreebuffCli),
         "freebuff-desktop" => Some(AgentKind::FreebuffDesktop),
+        "hermes" => Some(AgentKind::Hermes),
+        "pi-agent" => Some(AgentKind::PiAgent),
         _ => None,
     }
 }

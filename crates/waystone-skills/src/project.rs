@@ -20,6 +20,29 @@ pub enum ProjectionTarget {
     CopilotCli,
     RooCode,
     Kiro,
+    Hermes,
+    PiAgent,
+}
+
+fn hermes_home_dir() -> PathBuf {
+    let home = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(windows)]
+    {
+        let primary = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"))
+            .join("hermes");
+        let fallback = home.join(".hermes");
+        if !primary.exists() && fallback.exists() {
+            fallback
+        } else {
+            primary
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        home.join(".hermes")
+    }
 }
 
 impl ProjectionTarget {
@@ -35,6 +58,8 @@ impl ProjectionTarget {
             Self::CopilotCli,
             Self::RooCode,
             Self::Kiro,
+            Self::Hermes,
+            Self::PiAgent,
         ]
     }
 
@@ -50,6 +75,8 @@ impl ProjectionTarget {
             Self::CopilotCli => "copilot-cli",
             Self::RooCode => "roo-code",
             Self::Kiro => "kiro",
+            Self::Hermes => "hermes",
+            Self::PiAgent => "pi-agent",
         }
     }
 
@@ -65,6 +92,8 @@ impl ProjectionTarget {
             Self::CopilotCli => "Copilot CLI",
             Self::RooCode => "Roo Code",
             Self::Kiro => "Kiro",
+            Self::Hermes => "Hermes",
+            Self::PiAgent => "Pi Agent",
         }
     }
 
@@ -80,6 +109,8 @@ impl ProjectionTarget {
             "copilot-cli" | "copilot" => Some(Self::CopilotCli),
             "roo-code" | "roo" => Some(Self::RooCode),
             "kiro" => Some(Self::Kiro),
+            "hermes" | "hermes-agent" => Some(Self::Hermes),
+            "pi-agent" | "pi" => Some(Self::PiAgent),
             _ => None,
         }
     }
@@ -97,6 +128,8 @@ impl ProjectionTarget {
             Self::CopilotCli => home.join(".copilot").join("skills"),
             Self::RooCode => home.join(".roo").join("skills"),
             Self::Kiro => home.join(".kiro").join("skills"),
+            Self::Hermes => hermes_home_dir().join("skills"),
+            Self::PiAgent => home.join(".pi").join("agent").join("skills"),
         }
     }
 
@@ -115,6 +148,8 @@ impl ProjectionTarget {
             Self::CopilotCli => home.join(".copilot").is_dir(),
             Self::RooCode => home.join(".roo").is_dir(),
             Self::Kiro => home.join(".kiro").is_dir(),
+            Self::Hermes => hermes_home_dir().is_dir(),
+            Self::PiAgent => home.join(".pi").join("agent").is_dir(),
         }
     }
 }
@@ -446,6 +481,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec1.projected_hash, rec2.projected_hash);
-        assert_eq!(ProjectionTarget::all().len(), 10);
+        assert_eq!(ProjectionTarget::all().len(), 12);
     }
 }

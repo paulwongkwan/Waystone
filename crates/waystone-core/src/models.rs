@@ -239,6 +239,8 @@ pub enum AgentKind {
     LmStudio,
     FreebuffCli,
     FreebuffDesktop,
+    Hermes,
+    PiAgent,
 }
 
 impl AgentKind {
@@ -263,6 +265,8 @@ impl AgentKind {
             Self::LmStudio => "lm-studio",
             Self::FreebuffCli => "freebuff-cli",
             Self::FreebuffDesktop => "freebuff-desktop",
+            Self::Hermes => "hermes",
+            Self::PiAgent => "pi-agent",
         }
     }
 
@@ -287,6 +291,8 @@ impl AgentKind {
             Self::LmStudio => "LM Studio",
             Self::FreebuffCli => "Freebuff CLI",
             Self::FreebuffDesktop => "Freebuff Desktop",
+            Self::Hermes => "Hermes",
+            Self::PiAgent => "Pi Agent",
         }
     }
 }

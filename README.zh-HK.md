@@ -16,7 +16,7 @@
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-28%20個伺服器-10B981?style=for-the-badge)](#-28-個官方及內置-mcp-伺服器目錄官方圖示總覽)
 [![Desktop Pilot](https://img.shields.io/badge/電腦操作-Desktop%20Pilot%20(16%20項工具)-EC4899?style=for-the-badge)](#-desktop-pilot--內置原生電腦操作computer-use)
-[![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2019%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
+[![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2021%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
 [![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-6-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
 
@@ -28,12 +28,12 @@ Waystone 為 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon）** �
 
 ## 🤔 甚麼是 MCP Gateway？為甚麼你需要閘道？
 
-**MCP Gateway（MCP 閘道）** 是部署在本機的單一控制平面與探索代理，統一管理你所有的 MCP 伺服器與 Agent Skills。你毋須在每個 AI 編輯器重複設定相同的伺服器和權杖，只需讓 Claude Code、Claude Desktop、Cursor、VS Code、Windsurf、Gemini CLI、Antigravity、Codex CLI、Cline、Zed、OpenCode、Qwen Code、Copilot CLI、Roo Code、Kiro、Amp、LM Studio、Freebuff CLI 與 Freebuff Desktop 全部連向 **同一個端點**（`http://127.0.0.1:18964/mcp` 或 `waystone stdio`）。
+**MCP Gateway（MCP 閘道）** 是部署在本機的單一控制平面與探索代理，統一管理你所有的 MCP 伺服器與 Agent Skills。你毋須在每個 AI 編輯器重複設定相同的伺服器和權杖，只需讓 Claude Code、Claude Desktop、Cursor、VS Code、Windsurf、Gemini CLI、Antigravity、Codex CLI、Cline、Zed、OpenCode、Qwen Code、Copilot CLI、Roo Code、Kiro、Amp、LM Studio、Freebuff CLI、Freebuff Desktop、Hermes 與 Pi Agent 全部連向 **同一個端點**（`http://127.0.0.1:18964/mcp` 或 `waystone stdio`）。
 
 | 沒有閘道時的常見痛點 | 使用 Waystone MCP Gateway 後 |
 | :--- | :--- |
 | **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **按需探索（`search_tools` + `load_skill`）** — 用戶端只載入 5 個預設自動放行的精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 混合搜尋即時取用真正需要的工具與技能。 |
-| **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 28 個官方及內置 MCP 伺服器與自訂伺服器，一鍵連接多達 **19 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
+| **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 28 個官方及內置 MCP 伺服器與自訂伺服器，一鍵連接多達 **21 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
 | **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
 | **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI**、**macOS 鑰匙圈 AES-256-GCM** 或 **Linux 密鑰服務 + AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
 | **缺乏執行把關與除錯視角** — AI 代理直接調用寫入／刪除工具卻無人工審查或紀錄。 | **安全審查閘道、測試場與即時日誌** — 支援 **唯讀模式（Safe Mode）**、個別工具停用、高風險工具 **互動式人工審批彈窗**、**工具測試場（Playground）** 及 `stderr` 即時日誌。 |
@@ -70,11 +70,11 @@ Waystone 為 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon）** �
 
 ```mermaid
 flowchart LR
-    subgraph Clients["19 款支援的 Windows 與 macOS AI 用戶端"]
+    subgraph Clients["21 款支援的 Windows 與 macOS AI 用戶端"]
         CC["Claude Code / Desktop"]
         VSC["VS Code / Cursor / Windsurf"]
         GEM["Gemini CLI / Antigravity / Codex"]
-        OT["OpenCode / Qwen / Copilot / Roo / Kiro / Amp / Cline / Zed / LM Studio / Freebuff"]
+        OT["OpenCode / Qwen / Copilot / Roo / Kiro / Amp / Cline / Zed / LM Studio / Freebuff / Hermes / Pi"]
     end
 
     subgraph GW["Waystone 閘道 (127.0.0.1:18964/mcp 及 stdio)"]
@@ -118,8 +118,8 @@ flowchart LR
 - 📚 **36 項已驗證外部官方技能（全代理自動投影）**：
   - 內建來自官方上游儲存庫的 **36 項 `SKILL.md`**（完整收錄全部 **15 項官方 Firebase Agent Skills**），並支援 `owner/repo`、GitHub / GitLab、Raw `SKILL.md` 或 JSON 目錄連結匯入（附即時進度條）。
   - 透過 MCP `prompts/*`、`resources/*`、`io.modelcontextprotocol/skills` 與 REST API（`/api/skills/...`）暴露技能，切換 **已啟用／已停用** 時會自動投影或移除至電腦上所有支援的 AI 代理技能目錄。
-- 🔌 **一鍵連接 19 款 AI 用戶端與動態導引模式**：
-  - 自動偵測 **19 款 Windows / macOS AI 開發工具**並原子化寫入設定（先備份 `.waystone.bak`），同時支援為每款用戶端獨立選擇 **`無` / `技能` / `技能 + 規則`** 動態導引模式（附即時 Token 預估與背景漂移自動修復，且不會混入技能庫列表）。
+- 🔌 **一鍵連接 21 款 AI 用戶端與動態導引模式**：
+  - 自動偵測 **21 款 Windows / macOS AI 開發工具**並原子化寫入設定（先備份 `.waystone.bak`），同時支援為每款用戶端獨立選擇 **`無` / `技能` / `技能 + 規則`** 動態導引模式（附即時 Token 預估與背景漂移自動修復，且不會混入技能庫列表）。
 
 ---
 
@@ -309,7 +309,7 @@ bash scripts/build-linux.sh 0.1.0-beta.16
 
 ### 2. 連接 AI 用戶端（**AI 用戶端** 分頁）
 
-Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位置：
+Waystone 會自動掃描以下 **21 款** Windows / macOS 用戶端設定檔位置：
 
 | 用戶端 | Windows 設定檔路徑 | macOS 設定檔路徑 | 欄位 |
 | :--- | :--- | :--- | :--- |
@@ -332,6 +332,8 @@ Waystone 會自動掃描以下 **19 款** Windows / macOS 用戶端設定檔位�
 | **LM Studio** | `%USERPROFILE%\.lmstudio\mcp.json` | `~/.lmstudio/mcp.json` | `mcpServers` |
 | **Freebuff CLI** | `%USERPROFILE%\.agents\mcp.json` | `~/.agents/mcp.json` | `mcpServers` |
 | **Freebuff Desktop** | `%USERPROFILE%\.agents\mcp.json` | `~/.agents/mcp.json` | `mcpServers` |
+| **Hermes** | `%LOCALAPPDATA%\hermes\config.yaml` | `~/.hermes/config.yaml` | `mcp_servers` |
+| **Pi Agent** | `%USERPROFILE%\.pi\agent\mcp.json` | `~/.pi/agent/mcp.json` | `mcpServers` |
 
 在偵測到的用戶端上選擇 **Streamable HTTP**（`http://127.0.0.1:18964/mcp`，預設）或 **Stdio**（`waystone stdio`），為每款用戶端獨立揀選 **導引模式**（`無` / `技能` / `技能 + 規則`，附即時 Token 預估），再切換 **已連接** 即可。
 
