@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.15-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.16)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.15-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
@@ -237,12 +237,12 @@ flowchart LR
 
 ### Windows 10 / 11（`x64` 與 `ARM64`）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.16) 下載 **`Waystone-0.1.0-beta.16-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.16-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.16-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17) 下載 **`Waystone-0.1.0-beta.17-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.17-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.17-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
 ### macOS（Apple Silicon `arm64`，macOS 13+）
 
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.16) 下載 **`Waystone-0.1.0-beta.16-macos-arm64.dmg`**。
+1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17) 下載 **`Waystone-0.1.0-beta.17-macos-arm64.dmg`**。
 2. 開啟 `.dmg` 並將 **`Waystone.app`** 拖曳至 **應用程式（Applications）** 資料夾。
 3. **首次啟動 Gatekeeper 說明 *（Ad-hoc 簽章版本）***：由於此開源版本採用 Ad-hoc 簽章（無付費 Apple Developer ID 憑證），首次開啟若遭 macOS 攔截，請於終端機執行一次：
    ```bash
@@ -252,16 +252,16 @@ flowchart LR
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
-1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.16) 下載 **`Waystone-0.1.0-beta.16-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17) 下載 **`Waystone-0.1.0-beta.17-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
    ```bash
-   chmod +x Waystone-0.1.0-beta.16-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.16-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.17-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.17-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.16-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.17-linux-amd64.deb
    ```
-3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.16-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.17-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
 ### 從原始碼建置（Windows、macOS 與 Linux）
 
@@ -274,20 +274,20 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.16" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.16" -Arch arm64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.17" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.17" -Arch arm64
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.16
+./scripts/build-macos-dmg.sh 0.1.0-beta.17
 ```
 
 ```bash
 # Linux (x86_64 或 aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.16
+bash scripts/build-linux.sh 0.1.0-beta.17
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*
