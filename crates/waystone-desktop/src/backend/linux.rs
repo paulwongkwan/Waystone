@@ -308,7 +308,7 @@ fn decode_png_to_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), DesktopError>
         png::ColorType::Rgba => frame.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for rgb in frame.chunks_exact(3) {
+            for rgb in frame.as_chunks::<3>().0 {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             out
