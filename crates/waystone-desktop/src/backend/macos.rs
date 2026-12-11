@@ -372,32 +372,44 @@ pub fn list_apps() -> Result<Vec<AppInfo>, DesktopError> {
 pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>, DesktopError> {
     let q = app.trim().to_ascii_lowercase();
     let d_q = display.map(str::trim).filter(|s| !s.is_empty());
-    let primary_id = if d_q.is_some_and(|d| d.eq_ignore_ascii_case("primary")) {
-        list_displays()
-            .ok()
-            .and_then(|l| l.displays.into_iter().find(|d| d.is_primary).map(|d| d.id))
+    let target_display_id = if let Some(d) = d_q {
+        let layout = list_displays()?;
+        let found = layout
+            .displays
+            .iter()
+            .find(|disp| {
+                if d.eq_ignore_ascii_case("primary") {
+                    disp.is_primary
+                } else {
+                    disp.id.eq_ignore_ascii_case(d)
+                        || disp.id.strip_prefix("display-") == Some(d)
+                        || disp.name.eq_ignore_ascii_case(d)
+                }
+            })
+            .ok_or_else(|| {
+                DesktopError::invalid_args(format!(
+                    "Unknown display `{d}`. Call `list_displays` to see active displays."
+                ))
+            })?;
+        Some(found.id.clone())
     } else {
         None
     };
-    let wins: Vec<WindowInfo> = raw_windows()
+    let mut wins: Vec<WindowInfo> = raw_windows()
         .into_iter()
         .filter(|w| {
             w.class_name.to_ascii_lowercase().contains(&q)
                 || w.title.to_ascii_lowercase().contains(&q)
                 || w.pid.to_string() == q
         })
-        .filter(|w| match d_q {
-            None => true,
-            Some(d) if d.eq_ignore_ascii_case("primary") => w.display_id == primary_id,
-            Some(d) => w.display_id.as_deref().is_some_and(|id| {
-                id.eq_ignore_ascii_case(d) || id.strip_prefix("display-") == Some(d)
-            }),
-        })
         .collect();
     if wins.is_empty() {
         return Err(DesktopError::app_not_found(format!(
             "No visible windows found for `{app}`"
         )));
+    }
+    if let Some(ref did) = target_display_id {
+        wins.retain(|w| w.display_id.as_deref() == Some(did.as_str()));
     }
     Ok(wins)
 }
@@ -587,13 +599,13 @@ pub fn get_app_state(
     params: &GetStateParams,
     session: &SessionStore,
 ) -> Result<AppSnapshot, DesktopError> {
-    let wins = list_windows(&params.app, None)?;
     let win = if let Some(wid) = params.window_id {
-        wins.into_iter()
+        raw_windows()
+            .into_iter()
             .find(|w| w.window_id == wid)
             .ok_or_else(|| DesktopError::stale(format!("Window ID {wid} not found")))?
     } else {
-        wins.into_iter().next().unwrap()
+        list_windows(&params.app, None)?.into_iter().next().unwrap()
     };
 
     let mut elements = Vec::new();
@@ -784,9 +796,14 @@ pub fn click(
 
     let pt = CGPoint { x: sx, y: sy };
     let (down_t, up_t, btn) = match params.mouse_button.as_str() {
+        "left" => (1u32, 2u32, 0u32),
         "right" => (3u32, 4u32, 1u32),
         "middle" => (25u32, 26u32, 2u32),
-        _ => (1u32, 2u32, 0u32),
+        other => {
+            return Err(DesktopError::invalid_args(format!(
+                "`mouse_button` must be `left`, `right`, or `middle` (got `{other}`)"
+            )));
+        }
     };
     let use_global = params.click_method == "global";
     for _ in 0..params.click_count.max(1) {
@@ -991,13 +1008,13 @@ pub fn focus_window(
     params: &FocusWindowParams,
     _session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
-    let wins = list_windows(&params.app, None)?;
     let win = if let Some(wid) = params.window_id {
-        wins.into_iter()
+        raw_windows()
+            .into_iter()
             .find(|w| w.window_id == wid)
             .ok_or_else(|| DesktopError::stale(format!("Window ID {wid} not found")))?
     } else {
-        wins.into_iter().next().unwrap()
+        list_windows(&params.app, None)?.into_iter().next().unwrap()
     };
     let script = format!(
         "tell application \"System Events\" to set frontmost of (first process whose unix id is {}) to true",

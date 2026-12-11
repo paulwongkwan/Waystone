@@ -830,6 +830,10 @@ impl McpGateway {
         }
 
         // Custom server registration mode.
+        reject_path_like_plugin_name(name)?;
+        if let Some(eid) = explicit_id {
+            reject_path_like_plugin_name(eid)?;
+        }
         let id = explicit_id
             .map(slugify_plugin_id)
             .filter(|s| !s.is_empty())
@@ -1743,6 +1747,17 @@ impl McpGateway {
         let is_notification = req.id.is_none() || req.method.starts_with("notifications/");
         let id = req.id.clone();
 
+        if req.jsonrpc != "2.0" {
+            if is_notification {
+                return None;
+            }
+            return Some(JsonRpcResponse::err(
+                id,
+                -32600,
+                "Invalid Request: `jsonrpc` must be \"2.0\"",
+            ));
+        }
+
         let result: Result<Value> = match req.method.as_str() {
             "initialize" => {
                 let requested_ver = req
@@ -1776,11 +1791,28 @@ impl McpGateway {
             "tools/list" => Ok(json!({ "tools": gateway_meta_tools_for(&self.enabled_manifests()) })),
             "tools/call" => {
                 let params = req.params.unwrap_or(Value::Null);
-                let name = params
+                let Some(params_obj) = params.as_object() else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "Invalid params: expected JSON object for `tools/call`",
+                    ));
+                };
+                let Some(name) = params_obj
                     .get("name")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "Invalid params: `name` must be a non-empty string",
+                    ));
+                };
+                let args = params_obj
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let call_res = self.handle_meta_tool_call(name, args).await;
                 Ok(serde_json::to_value(call_res).unwrap_or(Value::Null))
             }
@@ -2107,12 +2139,20 @@ impl McpGateway {
             .get("owner")
             .and_then(|v| v.as_str())
             .map(ToString::to_string);
-        let plugin = args
-            .get("plugin")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let plugin = match args.get("plugin").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let Some(s) = v.as_str() else {
+                    return Err("Invalid argument `plugin`: expected string".into());
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_ascii_lowercase())
+                }
+            }
+        };
         let sort = match args.get("sort").and_then(|v| v.as_str()) {
             Some("usage") => SortBy::Usage,
             _ => SortBy::Name,
@@ -2210,11 +2250,22 @@ impl McpGateway {
                         "Invalid argument `kind`: expected \"all\", \"tools\", or \"skills\"",
                     );
                 }
-                let plugin_filter = args
-                    .get("plugin")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let plugin_filter = match args.get("plugin").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(v) => {
+                        let Some(s) = v.as_str() else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `plugin`: expected string",
+                            );
+                        };
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        }
+                    }
+                };
                 let parsed_limit = match args.get("limit").filter(|v| !v.is_null()) {
                     None => None,
                     Some(v) => {
@@ -2440,21 +2491,18 @@ impl McpGateway {
                 self.call_discovered_tool(tool_name, tool_args).await
             }
             "search_skills" => {
-                let ms_res = self.handle_skill_search(&args, 20);
                 let ms = start.elapsed().as_millis() as i64;
-                let query_audit = args.get("query").and_then(|v| v.as_str()).unwrap_or("*");
-                match ms_res {
-                    Ok(val) => {
-                        let _ = self.db.log_audit("search_skills", query_audit, None, ms, true, "ok");
-                        McpCallToolResult::json_text(&val)
-                    }
-                    Err(e) => {
-                        let _ = self.db.log_audit("search_skills", "*", None, ms, false, &e);
-                        McpCallToolResult::error(e)
-                    }
-                }
+                let msg = "Gateway tool `search_skills` has been retired. Use `search_tools` with `kind: \"skills\"` instead.";
+                let _ = self.db.log_audit("search_skills", "*", None, ms, false, msg);
+                McpCallToolResult::error(msg)
             }
-            "load_skill" | "get_skill" => {
+            "get_skill" => {
+                let ms = start.elapsed().as_millis() as i64;
+                let msg = "Gateway tool `get_skill` has been retired. Use `load_skill` instead.";
+                let _ = self.db.log_audit("get_skill", "*", None, ms, false, msg);
+                McpCallToolResult::error(msg)
+            }
+            "load_skill" => {
                 let raw_qname = args
                     .get("qualified_name")
                     .or_else(|| args.get("qualifiedName"))
@@ -2627,7 +2675,10 @@ impl McpGateway {
             );
         }
         let target_plugins: Vec<String> = match plugin_filter {
-            Some(p) => enabled.into_iter().filter(|id| id == p).collect(),
+            Some(p) => enabled
+                .into_iter()
+                .filter(|id| id.eq_ignore_ascii_case(p))
+                .collect(),
             None => enabled,
         };
         let tools: Vec<ToolRecord> = self
@@ -2646,7 +2697,7 @@ impl McpGateway {
         let tag_lists: Vec<Vec<String>> = tools
             .iter()
             .map(|t| {
-                let mut tags = vec![t.plugin_id.clone(), t.tool_name.clone(), "tool".to_string()];
+                let mut tags = vec![t.plugin_id.clone(), t.tool_name.clone()];
                 if let Some(cat) = cat_by_plugin.get(&t.plugin_id) {
                     if !cat.is_empty() {
                         tags.push(cat.clone());
@@ -3299,6 +3350,16 @@ fn strip_frontmatter_body(md: &str) -> &str {
     }
 }
 
+fn reject_path_like_plugin_name(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        anyhow::bail!(
+            "Invalid plugin name/id `{raw}`: path separators and `..` are not allowed"
+        );
+    }
+    Ok(())
+}
+
 fn slugify_plugin_id(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = true;
@@ -3405,6 +3466,7 @@ fn parse_single_json_server(
                 .filter(|s| !s.is_empty())
         })
         .context("Missing server ID/name: wrap as {\"mcpServers\": {\"my-mcp\": {...}}} or provide Server ID")?;
+    reject_path_like_plugin_name(raw_id)?;
     let id = slugify_plugin_id(raw_id);
     if id.is_empty() {
         anyhow::bail!("Could not derive a valid server ID from `{raw_id}`");
@@ -4064,7 +4126,7 @@ for line in sys.stdin:
         assert!(short_text.contains("stripe/stripe-best-practices"));
         assert_eq!(gw.skills().get_stats().unwrap().total_invocations, 2);
 
-        // Legacy aliases `search_skills` & `get_skill` remain functional
+        // Retired legacy aliases `search_skills` & `get_skill` return clear guidance errors (F-12)
         let legacy_search = gw
             .handle_rpc(JsonRpcRequest {
                 jsonrpc: "2.0".into(),
@@ -4077,7 +4139,7 @@ for line in sys.stdin:
             })
             .await
             .unwrap();
-        assert_eq!(legacy_search.result.unwrap()["isError"], false);
+        assert_eq!(legacy_search.result.unwrap()["isError"], true);
 
         let legacy_get = gw
             .handle_rpc(JsonRpcRequest {
@@ -4091,7 +4153,39 @@ for line in sys.stdin:
             })
             .await
             .unwrap();
-        assert_eq!(legacy_get.result.unwrap()["isError"], false);
+        assert_eq!(legacy_get.result.unwrap()["isError"], true);
+
+        // JSON-RPC version != "2.0" -> -32600 (F-10); array params on tools/call -> -32602 (F-11)
+        let bad_ver = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "1.0".into(),
+                id: Some(json!(105)),
+                method: "ping".into(),
+                params: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad_ver.error.unwrap().code, -32600);
+
+        let array_params = gw
+            .handle_rpc(JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(106)),
+                method: "tools/call".into(),
+                params: Some(json!(["not", "an", "object"])),
+            })
+            .await
+            .unwrap();
+        assert_eq!(array_params.error.unwrap().code, -32602);
+
+        // add_tool rejects path-like names (F-15)
+        let bad_add = gw
+            .handle_meta_tool_call(
+                "add_tool",
+                json!({"name": "../../evil", "command": "/bin/true"}),
+            )
+            .await;
+        assert!(bad_add.is_error);
 
         let prompts_list = gw
             .handle_rpc(JsonRpcRequest {
@@ -4987,13 +5081,15 @@ for line in sys.stdin:
             .await;
         assert!(disabled_call.is_error);
 
-        // Enable desktop-pilot -> 16 tools indexed immediately in SQLite.
+        let expected_dp_count = waystone_desktop::tools::tool_definitions().len();
+
+        // Enable desktop-pilot -> supported tools indexed immediately in SQLite.
         gw.set_plugin_enabled("desktop-pilot", true).await.unwrap();
         let indexed = gw
             .db()
             .count_tools_for_plugins(&["desktop-pilot".into()])
             .unwrap();
-        assert_eq!(indexed, 16);
+        assert_eq!(indexed, expected_dp_count);
 
         // search_tools discovers desktop-pilot tools with schema.
         let search_click = gw.search_tools("desktop click", None, 10, true).unwrap();
@@ -5011,21 +5107,34 @@ for line in sys.stdin:
             .iter()
             .any(|t| t["qualified_name"] == "desktop-pilot__list_apps"));
 
-        // P9: `tool` query and broad desktop query surface all 16 desktop-pilot tools.
-        let search_tool_kw = gw
-            .search_tools("tool", Some("desktop-pilot"), 50, false)
+        // Case-insensitive plugin filter and empty query with plugin filter surface all tools (F-09).
+        let search_all_dp = gw
+            .search_tools("", Some("desktop-pilot"), 50, false)
             .unwrap();
-        assert_eq!(search_tool_kw["count"], 16);
+        assert_eq!(search_all_dp["count"], expected_dp_count);
+        let search_case_dp = gw
+            .search_tools("", Some("Desktop-Pilot"), 50, false)
+            .unwrap();
+        assert_eq!(search_case_dp["count"], expected_dp_count);
+        let bad_plugin_type = gw
+            .handle_meta_tool_call("search_tools", json!({"query": "display", "plugin": 123}))
+            .await;
+        assert!(bad_plugin_type.is_error);
+
         let search_broad = gw
             .search_tools("mouse keyboard window screen app", Some("desktop-pilot"), 50, false)
             .unwrap();
-        assert_eq!(search_broad["count"], 16);
+        assert_eq!(search_broad["count"], expected_dp_count);
 
-        // P8: nonsense query returns 0 hits; empty query without plugin fails cleanly.
+        // P8 / F-08: nonsense query (even containing "tool") returns 0 hits; empty query without plugin fails cleanly.
         let search_noise = gw
             .search_tools("zzzzqqqq nothing matches", None, 10, false)
             .unwrap();
         assert_eq!(search_noise["count"], 0);
+        let search_tool_noise = gw
+            .search_tools("zzzz-no-such-tool", None, 10, false)
+            .unwrap();
+        assert_eq!(search_tool_noise["count"], 0);
         assert!(gw.search_tools("", None, 10, false).is_err());
 
         // P6: schema validation rejects click_count=4 and limit=51.

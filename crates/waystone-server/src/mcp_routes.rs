@@ -1,3 +1,4 @@
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -41,6 +42,9 @@ pub(crate) fn is_allowed_origin(headers: &HeaderMap) -> bool {
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     matches!(
         parsed.host_str(),
         Some("localhost") | Some("127.0.0.1") | Some("[::1]")
@@ -139,17 +143,60 @@ fn with_session_header(mut resp: Response, session_id: Option<&str>) -> Response
     resp
 }
 
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media = ct.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("application/json")
+}
+
 async fn mcp_post_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    body: Bytes,
 ) -> Response {
     if !is_allowed_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
     }
+    if !is_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected Content-Type: application/json",
+        )
+            .into_response();
+    }
     let incoming_session = extract_session_id(&headers);
 
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            let resp = (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                })),
+            )
+                .into_response();
+            return with_session_header(resp, incoming_session.as_deref());
+        }
+    };
+
     if let Some(arr) = payload.as_array() {
+        if arr.is_empty() {
+            let resp = (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+                })),
+            )
+                .into_response();
+            return with_session_header(resp, incoming_session.as_deref());
+        }
         let has_initialize = arr.iter().any(|item| {
             item.get("method")
                 .and_then(|m| m.as_str())
@@ -166,9 +213,19 @@ async fn mcp_post_handler(
 
         let mut responses = Vec::new();
         for item in arr {
-            if let Ok(req) = serde_json::from_value::<JsonRpcRequest>(item.clone()) {
-                if let Some(resp) = state.gateway.handle_rpc(req).await {
-                    responses.push(resp);
+            match serde_json::from_value::<JsonRpcRequest>(item.clone()) {
+                Ok(req) => {
+                    if let Some(resp) = state.gateway.handle_rpc(req).await {
+                        responses.push(resp);
+                    }
+                }
+                Err(err) => {
+                    let req_id = item.get("id").cloned();
+                    responses.push(waystone_mcp::protocol::JsonRpcResponse::err(
+                        req_id,
+                        -32600,
+                        format!("Invalid Request: {err}"),
+                    ));
                 }
             }
         }
@@ -202,7 +259,7 @@ async fn mcp_post_handler(
                 Json(json!({
                     "jsonrpc": "2.0",
                     "id": null,
-                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                    "error": { "code": -32600, "message": format!("Invalid Request: {err}") }
                 })),
             )
                 .into_response();
@@ -451,6 +508,7 @@ mod tests {
 
         // 6. Legacy /internal/rpc is removed (404 Not Found)
         let old_rpc = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -462,5 +520,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(old_rpc.status(), StatusCode::NOT_FOUND);
+
+        // 7. Malformed JSON returns JSON-RPC -32700 with application/json (F-04)
+        let bad_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+        assert!(bad_json
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("application/json"));
+        let bad_json_bytes = bad_json.into_body().collect().await.unwrap().to_bytes();
+        let bad_json_val: serde_json::Value = serde_json::from_slice(&bad_json_bytes).unwrap();
+        assert_eq!(bad_json_val["jsonrpc"], "2.0");
+        assert!(bad_json_val["id"].is_null());
+        assert_eq!(bad_json_val["error"]["code"], -32700);
+
+        // 8. Non-JSON Content-Type -> 415 Unsupported Media Type; non-HTTP Origin -> 403
+        let bad_ct = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "text/plain")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let ftp_origin = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::ORIGIN, "ftp://localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ftp_origin.status(), StatusCode::FORBIDDEN);
     }
 }

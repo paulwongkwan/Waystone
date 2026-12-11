@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v0.1.0--beta.15-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17)
+[![Release](https://img.shields.io/badge/release-v0.1.0--beta.17-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
@@ -168,9 +168,9 @@ flowchart LR
 
 ### Platform Support
 
-- **Windows (`x64` & `ARM64`)**: UI Automation (UIA) + Win32 + `PerMonitorV2` multi-monitor & GDI/BitBlt capture.
-- **macOS (`Apple Silicon arm64`)**: Accessibility (`AXUIElement`) + `CGEvent` — grant **Accessibility** and **Screen Recording** permissions to Waystone in **System Settings → Privacy & Security**.
-- **Linux (`x86_64` & `aarch64` ARM64)**: Native desktop backend support across X11 & Wayland environments.
+- **Windows (`x64` & `ARM64`)**: All 16 tools via UI Automation (UIA) + Win32 + `PerMonitorV2` multi-monitor & GDI/BitBlt capture.
+- **macOS (`Apple Silicon arm64`)**: 11 supported tools via Accessibility (`AXUIElement`) + `CGEvent` + window capture — grant **Accessibility** and **Screen Recording** permissions to Waystone in **System Settings → Privacy & Security** (`capture_screen`, `perform_secondary_action`, `scroll`, `set_value`, and `move_window` are not yet implemented and are hidden from discovery).
+- **Linux (`x86_64` & `aarch64` ARM64, X11)**: 13 supported tools via `xrandr`, `wmctrl`, and `xdotool` (plus optional `maim`, ImageMagick `import`, or `ffmpeg` for screenshots); `query_elements`, `perform_secondary_action`, and `set_value` require AT-SPI2 and are hidden from discovery; Wayland is not yet natively supported.
 
 ---
 

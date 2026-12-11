@@ -2439,11 +2439,17 @@ fn post_client_click(
     }
     let lparam = LPARAM(((pt.y & 0xFFFF) << 16 | (pt.x & 0xFFFF)) as isize);
     let (down_msg, up_msg, dbl_msg) = match button {
+        "left" => (WM_LBUTTONDOWN, WM_LBUTTONUP, Some(WM_LBUTTONDBLCLK)),
         "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, None),
         "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, None),
-        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, Some(WM_LBUTTONDBLCLK)),
+        other => {
+            return Err(DesktopError::invalid_args(format!(
+                "`mouse_button` must be `left`, `right`, or `middle` (got `{other}`)"
+            )));
+        }
     };
     let wparam_down = match button {
+        "left" => WPARAM(1),
         "right" => WPARAM(2),
         "middle" => WPARAM(16),
         _ => WPARAM(1),
@@ -2534,9 +2540,14 @@ fn screen_to_virtual_abs(sx: i32, sy: i32) -> (i32, i32) {
 fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), DesktopError> {
     let (ax, ay) = screen_to_virtual_abs(sx, sy);
     let (down_flag, up_flag) = match button {
+        "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        other => {
+            return Err(DesktopError::invalid_args(format!(
+                "`mouse_button` must be `left`, `right`, or `middle` (got `{other}`)"
+            )));
+        }
     };
 
     let mut inputs = Vec::with_capacity(1 + (count.max(1) as usize) * 2);

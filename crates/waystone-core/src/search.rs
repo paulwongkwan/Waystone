@@ -82,6 +82,9 @@ fn is_stop_word(tok: &str) -> bool {
             | "that"
             | "it"
             | "all"
+            | "tool"
+            | "tools"
+            | "mcp"
     )
 }
 
@@ -244,5 +247,8 @@ mod tests {
         }];
         let noise_hits = rank_documents("zzzzqqqq nothing matches", &noise_docs, 10);
         assert!(noise_hits.is_empty(), "Expected 0 hits for nonsense query, got {noise_hits:?}");
+
+        let tool_noise = rank_documents("zzzz-no-such-tool", &docs, 10);
+        assert!(tool_noise.is_empty(), "Expected 0 hits for zzzz-no-such-tool, got {tool_noise:?}");
     }
 }

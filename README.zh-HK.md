@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.15-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.17-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.17)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
@@ -168,9 +168,9 @@ flowchart LR
 
 ### 平台支援說明
 
-- **Windows（`x64` 與 `ARM64`）**：原生 UI Automation (UIA) + Win32 + `PerMonitorV2` 多螢幕與 GDI/BitBlt 截圖。
-- **macOS（Apple Silicon `arm64`）**：Accessibility（`AXUIElement`）+ `CGEvent` — 請於 **系統設定 → 私隱與安全性** 授權 Waystone **輔助使用** 與 **螢幕錄影** 權限。
-- **Linux（`x86_64` 與 `aarch64` ARM64）**：支援 X11 與 Wayland 環境的原生桌面操作後端。
+- **Windows（`x64` 與 `ARM64`）**：支援全部 16 項工具，採用原生 UI Automation (UIA) + Win32 + `PerMonitorV2` 多螢幕與 GDI/BitBlt 截圖。
+- **macOS（Apple Silicon `arm64`）**：支援 11 項工具，採用 Accessibility（`AXUIElement`）+ `CGEvent` + 視窗截圖 — 請於 **系統設定 → 私隱與安全性** 授權 Waystone **輔助使用** 與 **螢幕錄影** 權限（`capture_screen`、`perform_secondary_action`、`scroll`、`set_value` 與 `move_window` 尚未實作並已從探索清單隱藏）。
+- **Linux（`x86_64` 與 `aarch64` ARM64，X11）**：支援 13 項工具，採用 `xrandr`、`wmctrl` 與 `xdotool`（截圖需系統安裝 `maim`、ImageMagick `import` 或 `ffmpeg`）；`query_elements`、`perform_secondary_action` 與 `set_value` 依賴 AT-SPI2 並已從探索清單隱藏；目前尚未原生支援 Wayland。
 
 ---
 

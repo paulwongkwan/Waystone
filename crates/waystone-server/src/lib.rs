@@ -53,22 +53,30 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn show_window_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
-) -> Json<serde_json::Value> {
+    headers: HeaderMap,
+) -> Response {
+    if !mcp_routes::is_allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
     // A headless daemon has no window subscriber: tell the caller so it can take over.
     if state.show_events.receiver_count() == 0 {
-        return Json(json!({ "ok": false, "headless": true }));
+        return Json(json!({ "ok": false, "headless": true })).into_response();
     }
     let _ = state.show_events.send(());
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true })).into_response()
 }
 
 /// Lets a starting GUI replace a headless background daemon (spawned by a stdio client bridge).
 /// Refuses when a window is attached.
 async fn shutdown_headless_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
-) -> Json<serde_json::Value> {
+    headers: HeaderMap,
+) -> Response {
+    if !mcp_routes::is_allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
     if state.show_events.receiver_count() > 0 {
-        return Json(json!({ "ok": false, "headless": false }));
+        return Json(json!({ "ok": false, "headless": false })).into_response();
     }
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -77,7 +85,7 @@ async fn shutdown_headless_handler(
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         std::process::exit(0);
     });
-    Json(json!({ "ok": true, "headless": true }))
+    Json(json!({ "ok": true, "headless": true })).into_response()
 }
 
 async fn refresh_plugin_handler(

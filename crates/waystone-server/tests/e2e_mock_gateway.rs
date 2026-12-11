@@ -781,7 +781,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .unwrap();
     assert_eq!(bad_payload.status(), reqwest::StatusCode::BAD_REQUEST);
     let bad_json: Value = bad_payload.json().await.unwrap();
-    assert_eq!(bad_json["error"]["code"], -32700);
+    assert_eq!(bad_json["error"]["code"], -32600);
 
     // Mixed batch: 2 requests + 1 notification -> 2 responses
     let batch_resp = agent

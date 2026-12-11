@@ -14,7 +14,45 @@ use crate::model::{
 };
 use crate::session::SessionStore;
 
+pub fn is_tool_supported_on_current_os(name: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = name;
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !matches!(
+            name,
+            "query_elements" | "perform_secondary_action" | "set_value"
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        !matches!(
+            name,
+            "capture_screen"
+                | "perform_secondary_action"
+                | "scroll"
+                | "set_value"
+                | "move_window"
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 pub fn tool_definitions() -> Vec<DesktopToolDef> {
+    all_tool_definitions()
+        .into_iter()
+        .filter(|d| is_tool_supported_on_current_os(&d.name))
+        .collect()
+}
+
+pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
     vec![
         DesktopToolDef {
             name: "list_displays".into(),
@@ -1022,8 +1060,25 @@ pub async fn execute_tool(
                     }
                 },
             };
-            let mouse_button = opt_str(&args, "mouse_button").unwrap_or_else(|| "left".into());
-            let click_method = opt_str(&args, "click_method").unwrap_or_else(|| "auto".into());
+            let mouse_button = opt_str(&args, "mouse_button")
+                .unwrap_or_else(|| "left".into())
+                .to_ascii_lowercase();
+            if !matches!(mouse_button.as_str(), "left" | "right" | "middle") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`mouse_button` must be `left`, `right`, or `middle` (got `{mouse_button}`)"
+                )));
+            }
+            let click_method = opt_str(&args, "click_method")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(
+                click_method.as_str(),
+                "auto" | "accessibility" | "app_post" | "global"
+            ) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`click_method` must be `auto`, `accessibility`, `app_post`, or `global` (got `{click_method}`)"
+                )));
+            }
             let params = ClickParams {
                 app: app.clone(),
                 window_id,
@@ -1219,7 +1274,14 @@ pub async fn execute_tool(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let key_method = opt_str(&args, "key_method").unwrap_or_else(|| "auto".into());
+            let key_method = opt_str(&args, "key_method")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(key_method.as_str(), "auto" | "global") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`key_method` must be `auto` or `global` (got `{key_method}`)"
+                )));
+            }
             let return_state = match ReturnStateMode::parse(
                 opt_str(&args, "return_state").as_deref(),
                 cfg.default_return_state,
@@ -1252,7 +1314,14 @@ pub async fn execute_tool(
                 Ok(k) => k,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let key_method = opt_str(&args, "key_method").unwrap_or_else(|| "auto".into());
+            let key_method = opt_str(&args, "key_method")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(key_method.as_str(), "auto" | "global") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`key_method` must be `auto` or `global` (got `{key_method}`)"
+                )));
+            }
             let return_state = match ReturnStateMode::parse(
                 opt_str(&args, "return_state").as_deref(),
                 cfg.default_return_state,
@@ -1394,13 +1463,21 @@ mod tests {
 
     #[test]
     fn all_16_tools_have_strict_object_schemas_and_global_default_on() {
-        let defs = tool_definitions();
+        let defs = all_tool_definitions();
         assert_eq!(defs.len(), 16);
         for d in defs {
             assert_eq!(d.input_schema["type"], "object");
             assert_eq!(d.input_schema["additionalProperties"], false);
             assert!(!d.description.trim().is_empty());
         }
+        let os_defs = tool_definitions();
+        #[cfg(target_os = "windows")]
+        assert_eq!(os_defs.len(), 16);
+        #[cfg(target_os = "linux")]
+        assert_eq!(os_defs.len(), 13);
+        #[cfg(target_os = "macos")]
+        assert_eq!(os_defs.len(), 11);
+
         let default_cfg = DesktopConfig::from_env_map(&std::collections::BTreeMap::new());
         assert!(default_cfg.allow_global_input);
         let mut disabled_map = std::collections::BTreeMap::new();
@@ -1524,6 +1601,16 @@ mod tests {
         .await;
         assert!(r7.is_error);
         assert_eq!(r7.structured_content.unwrap()["code"], "INVALID_ARGS");
+
+        let r8 = execute_tool(
+            "click",
+            json!({"app": "Notepad", "x": 10, "y": 10, "mouse_button": "side"}),
+            DesktopConfig::default(),
+            Arc::new(SessionStore::new()),
+        )
+        .await;
+        assert!(r8.is_error);
+        assert_eq!(r8.structured_content.unwrap()["code"], "INVALID_ARGS");
     }
 
     #[cfg(target_os = "windows")]

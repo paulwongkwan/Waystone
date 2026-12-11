@@ -288,6 +288,88 @@ pub fn to_macos_keycode(key: KeyCode) -> Option<u16> {
     Some(code)
 }
 
+/// Maps `ParsedKey` to an X11 keysym expression accepted by `xdotool key`.
+#[allow(dead_code)]
+pub fn to_x11_keysym(parsed: &ParsedKey) -> Option<String> {
+    let key_str: String = match parsed.key {
+        KeyCode::Enter => "Return".into(),
+        KeyCode::Tab => "Tab".into(),
+        KeyCode::Backspace => "BackSpace".into(),
+        KeyCode::Escape => "Escape".into(),
+        KeyCode::Space => "space".into(),
+        KeyCode::Delete => "Delete".into(),
+        KeyCode::Insert => "Insert".into(),
+        KeyCode::Home => "Home".into(),
+        KeyCode::End => "End".into(),
+        KeyCode::PageUp => "Page_Up".into(),
+        KeyCode::PageDown => "Page_Down".into(),
+        KeyCode::Up => "Up".into(),
+        KeyCode::Down => "Down".into(),
+        KeyCode::Left => "Left".into(),
+        KeyCode::Right => "Right".into(),
+        KeyCode::CapsLock => "Caps_Lock".into(),
+        KeyCode::PrintScreen => "Print".into(),
+        KeyCode::Pause => "Pause".into(),
+        KeyCode::F(n) if (1..=24).contains(&n) => format!("F{n}"),
+        KeyCode::Numpad(n) if n <= 9 => format!("KP_{n}"),
+        KeyCode::Char(c) => match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' => c.to_string(),
+            ' ' => "space".into(),
+            '+' => "plus".into(),
+            '-' => "minus".into(),
+            '=' => "equal".into(),
+            '.' => "period".into(),
+            ',' => "comma".into(),
+            '/' => "slash".into(),
+            '\\' => "backslash".into(),
+            ';' => "semicolon".into(),
+            ':' => "colon".into(),
+            '\'' => "apostrophe".into(),
+            '"' => "quotedbl".into(),
+            '[' => "bracketleft".into(),
+            ']' => "bracketright".into(),
+            '{' => "braceleft".into(),
+            '}' => "braceright".into(),
+            '(' => "parenleft".into(),
+            ')' => "parenright".into(),
+            '`' => "grave".into(),
+            '~' => "asciitilde".into(),
+            '_' => "underscore".into(),
+            '!' => "exclam".into(),
+            '@' => "at".into(),
+            '#' => "numbersign".into(),
+            '$' => "dollar".into(),
+            '%' => "percent".into(),
+            '^' => "asciicircum".into(),
+            '&' => "ampersand".into(),
+            '*' => "asterisk".into(),
+            '<' => "less".into(),
+            '>' => "greater".into(),
+            '?' => "question".into(),
+            '|' => "bar".into(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    if parsed.modifiers.is_empty() {
+        return Some(key_str);
+    }
+
+    let mut parts: Vec<&str> = parsed
+        .modifiers
+        .iter()
+        .map(|m| match m {
+            Modifier::Ctrl => "ctrl",
+            Modifier::Alt => "alt",
+            Modifier::Shift => "shift",
+            Modifier::Super => "super",
+        })
+        .collect();
+    parts.push(&key_str);
+    Some(parts.join("+"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,25 +380,34 @@ mod tests {
         assert!(p1.modifiers.is_empty());
         assert_eq!(p1.key, KeyCode::Enter);
         assert_eq!(to_windows_vk(p1.key), Some(0x0D));
+        assert_eq!(to_x11_keysym(&p1).as_deref(), Some("Return"));
 
         let p2 = parse_key_spec("Ctrl+Shift+A").unwrap();
         assert_eq!(p2.modifiers, vec![Modifier::Ctrl, Modifier::Shift]);
         assert_eq!(p2.key, KeyCode::Char('A'));
         assert_eq!(to_windows_vk(p2.key), Some(b'A' as u16));
+        assert_eq!(to_x11_keysym(&p2).as_deref(), Some("ctrl+shift+A"));
 
         let p3 = parse_key_spec("super+c").unwrap();
         assert_eq!(p3.modifiers, vec![Modifier::Super]);
         assert_eq!(p3.key, KeyCode::Char('c'));
+        assert_eq!(to_x11_keysym(&p3).as_deref(), Some("super+c"));
 
         let p4 = parse_key_spec("KP_0").unwrap();
         assert_eq!(p4.key, KeyCode::Numpad(0));
         assert_eq!(to_windows_vk(p4.key), Some(0x60));
+        assert_eq!(to_x11_keysym(&p4).as_deref(), Some("KP_0"));
 
         let p5 = parse_key_spec("F12").unwrap();
         assert_eq!(p5.key, KeyCode::F(12));
         assert_eq!(to_windows_vk(p5.key), Some(0x7B));
+        assert_eq!(to_x11_keysym(&p5).as_deref(), Some("F12"));
+
+        let p6 = parse_key_spec("Ctrl+plus").unwrap();
+        assert_eq!(to_x11_keysym(&p6).as_deref(), Some("ctrl+plus"));
 
         assert!(parse_key_spec("").is_err());
         assert!(parse_key_spec("bogus_key_xyz").is_err());
+        assert!(parse_key_spec("notakey").is_err());
     }
 }

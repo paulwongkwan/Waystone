@@ -161,7 +161,7 @@ pub fn crop_bgra(
 /// Validates dimensions, optionally crops a window-local region, converts BGRA -> RGBA,
 /// downscales if wider/taller than `max_edge`, and encodes with an adaptive byte budget.
 pub fn capture_to_encoded_image(
-    mut bgra: Vec<u8>,
+    bgra: Vec<u8>,
     src_w: u32,
     src_h: u32,
     max_edge: u32,
@@ -169,26 +169,75 @@ pub fn capture_to_encoded_image(
     max_bytes: usize,
     region: Option<Rect>,
 ) -> Result<(String, ImageMeta)> {
+    capture_pixel_buffer_to_encoded_image(
+        bgra,
+        src_w,
+        src_h,
+        max_edge,
+        format,
+        max_bytes,
+        region,
+        true,
+    )
+}
+
+/// Validates dimensions, optionally crops a region from an RGBA buffer,
+/// downscales if wider/taller than `max_edge`, and encodes with an adaptive byte budget.
+#[allow(dead_code)]
+pub fn capture_rgba_to_encoded_image(
+    rgba: Vec<u8>,
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+    format: ImageFormat,
+    max_bytes: usize,
+    region: Option<Rect>,
+) -> Result<(String, ImageMeta)> {
+    capture_pixel_buffer_to_encoded_image(
+        rgba,
+        src_w,
+        src_h,
+        max_edge,
+        format,
+        max_bytes,
+        region,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_pixel_buffer_to_encoded_image(
+    mut buf: Vec<u8>,
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+    format: ImageFormat,
+    max_bytes: usize,
+    region: Option<Rect>,
+    is_bgra: bool,
+) -> Result<(String, ImageMeta)> {
     let area = (src_w as u64) * (src_h as u64);
     if src_w < MIN_SCREENSHOT_DIM || src_h < MIN_SCREENSHOT_DIM || area < MIN_SCREENSHOT_AREA {
         bail!("Window screenshot is too small or degenerate ({src_w}x{src_h})");
     }
     let expected = (src_w as usize) * (src_h as usize) * 4;
-    if bgra.len() < expected {
+    if buf.len() < expected {
         bail!(
             "Screenshot buffer too small: got {} bytes, expected {expected}",
-            bgra.len()
+            buf.len()
         );
     }
-    bgra.truncate(expected);
+    buf.truncate(expected);
 
     let (mut working, crop_w, crop_h, offset_x, offset_y) = if let Some(reg) = region {
-        crop_bgra(&bgra, src_w, src_h, reg)?
+        crop_bgra(&buf, src_w, src_h, reg)?
     } else {
-        (bgra, src_w, src_h, 0.0, 0.0)
+        (buf, src_w, src_h, 0.0, 0.0)
     };
 
-    bgra_to_rgba_in_place(&mut working);
+    if is_bgra {
+        bgra_to_rgba_in_place(&mut working);
+    }
     let budget = if max_bytes == 0 {
         usize::MAX
     } else {

@@ -1,5 +1,5 @@
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -198,8 +198,12 @@ struct AddSkillLinkRequest {
 
 async fn add_skill_link_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<AddSkillLinkRequest>,
 ) -> Response {
+    if !crate::mcp_routes::is_allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
     let url = req.url.trim().to_string();
     if url.is_empty() {
         return (
@@ -239,8 +243,12 @@ struct UpdateSkillsRequest {
 
 async fn update_skills_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Option<Json<UpdateSkillsRequest>>,
 ) -> Response {
+    if !crate::mcp_routes::is_allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
     let qname = body
         .and_then(|b| b.0.qualified_name)
         .map(|s| s.trim().to_string())
@@ -290,7 +298,11 @@ async fn update_skills_handler(
 async fn delete_skill_handler(
     State(state): State<AppState>,
     Path(raw_qname): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
+    if !crate::mcp_routes::is_allowed_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
     let decoded = url::form_urlencoded::parse(format!("x={raw_qname}").as_bytes())
         .next()
         .map(|(_, v)| v.into_owned())
