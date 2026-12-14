@@ -811,7 +811,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .unwrap();
     assert_eq!(notif_batch.status(), reqwest::StatusCode::ACCEPTED);
 
-    // Exact 6 meta-tools exposed
+    // Exact 2 meta-tools exposed
     let (_, list_val) = agent.rpc("tools/list", json!({})).await;
     let tool_names: Vec<&str> = list_val["result"]["tools"]
         .as_array()
@@ -819,16 +819,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(
-        tool_names,
-        vec![
-            "search_tools",
-            "call_tool",
-            "load_skill",
-            "add_tool",
-            "remove_tool",
-        ]
-    );
+    assert_eq!(tool_names, vec!["search_tools", "call_tool"]);
 
     // =========================================================================
     // 4. Tool Discovery, Built-ins, Mock Stdio, Mock HTTP/SSE & Edge Cases
@@ -956,6 +947,63 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         collide_stdio["content"][0]["text"].as_str().unwrap(),
         "from-mock-stdio"
     );
+
+    // Code Mode via /mcp: search_tools returns TS signatures, call_tool({ code }) runs Promise.all
+    let ts_search = agent
+        .meta_call("search_tools", json!({"query": "greet", "plugin": "mock-http"}))
+        .await;
+    let ts_obj: Value =
+        serde_json::from_str(ts_search["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(ts_obj["tools"][0]["signature"]
+        .as_str()
+        .unwrap()
+        .contains("mock-http__greet"));
+
+    let code_res = agent
+        .meta_call(
+            "call_tool",
+            json!({
+                "code": r#"
+                    const [s, h] = await Promise.all([
+                        call("mock-stdio__echo", { text: "cm" }),
+                        call("mock-http__greet", { name: "CodeMode" })
+                    ]);
+                    return { stdio: s, http: h };
+                "#
+            }),
+        )
+        .await;
+    assert_eq!(code_res["isError"], false);
+    let code_json: Value =
+        serde_json::from_str(code_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(code_json["stdio"], "stdio:cm|secret=dpapi-stdio-42");
+    assert_eq!(code_json["http"], "hello CodeMode from mock-http");
+
+    // Cross-turn session variables via saveVar / getVar across separate /mcp Code Mode calls
+    let save_turn = agent
+        .meta_call(
+            "call_tool",
+            json!({
+                "code": "await saveVar('cached_greeting', { msg: await call('mock-http__greet', { name: 'Vars' }) }); return 'saved';"
+            }),
+        )
+        .await;
+    assert_eq!(save_turn["isError"], false);
+    assert_eq!(save_turn["content"][0]["text"].as_str().unwrap(), "saved");
+
+    let read_turn = agent
+        .meta_call(
+            "call_tool",
+            json!({
+                "code": "const v = await getVar('cached_greeting'); const keys = await listVars(); return { v, keys };"
+            }),
+        )
+        .await;
+    assert_eq!(read_turn["isError"], false);
+    let read_json: Value =
+        serde_json::from_str(read_turn["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(read_json["v"]["msg"], "hello Vars from mock-http");
+    assert_eq!(read_json["keys"], json!(["cached_greeting"]));
     let collide_http = agent.call_tool("mock-http__ping_collide", json!({})).await;
     assert_eq!(
         collide_http["content"][0]["text"].as_str().unwrap(),
@@ -1036,12 +1084,10 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         )
         .await;
     assert_eq!(g_sidecar["isError"], false);
-    let g_sidecar_json: Value =
-        serde_json::from_str(g_sidecar["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        g_sidecar_json["file_contents"]["references/notes.txt"],
-        "secret sidecar notes content"
-    );
+    let g_sidecar_md = g_sidecar["content"][0]["text"].as_str().unwrap();
+    assert!(g_sidecar_md.contains("mock-owner/sidecar-skill"));
+    assert!(g_sidecar_md.contains("references/notes.txt"));
+    assert!(g_sidecar_md.contains("secret sidecar notes content"));
 
     let g_missing = agent
         .meta_call("load_skill", json!({"qualified_name": "missing/skill"}))

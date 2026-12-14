@@ -14,14 +14,17 @@ use waystone_core::{
 use waystone_skills::{SkillCatalog, SkillFilter, SkillListQuery, SkillResolution, SortBy};
 
 use crate::catalog::{default_plugins, sync_bundled_plugin_skills};
+use crate::code_mode::CodeExecLimits;
 use crate::google_chat;
 use crate::job::{runtime_available, WindowsJobObject};
 use crate::oauth::OAuthManager;
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef,
 };
+use crate::scratchpad::ResultScratchpad;
 use crate::transport::http::{HttpAuth, HttpMcpClient};
 use crate::transport::stdio::StdioClient;
+use crate::ts_schema::{render_tool_ts_signature, SchemaFormat};
 
 struct RunningStdio {
     client: Arc<StdioClient>,
@@ -141,6 +144,7 @@ pub struct McpGateway {
     plugin_logs: RwLock<HashMap<String, VecDeque<String>>>,
     on_plugins_changed: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     plugins_changed_tx: broadcast::Sender<()>,
+    scratchpad: ResultScratchpad,
     persist_config: bool,
 }
 
@@ -168,6 +172,7 @@ impl McpGateway {
             plugin_logs: RwLock::new(HashMap::new()),
             on_plugins_changed: RwLock::new(None),
             plugins_changed_tx,
+            scratchpad: ResultScratchpad::new(),
             persist_config,
         });
 
@@ -210,6 +215,10 @@ impl McpGateway {
         }
 
         Ok(gw)
+    }
+
+    pub fn scratchpad(&self) -> &ResultScratchpad {
+        &self.scratchpad
     }
 
     fn read_config(&self) -> std::sync::RwLockReadGuard<'_, AppConfig> {
@@ -530,23 +539,14 @@ impl McpGateway {
             .collect()
     }
 
-    /// Concise dynamic instructions returned during MCP `initialize` so clients know
-    /// which MCP servers are currently enabled inside Waystone without loading every schema.
+    /// Concise dynamic instructions returned during MCP `initialize` without duplicating the
+    /// full server catalog already advertised on `search_tools`.
     pub fn build_mcp_instructions(&self) -> String {
-        let enabled = self.enabled_manifests();
-        if enabled.is_empty() {
-            return "Waystone MCP Gateway provides lazy-loaded MCP tools and Agent Skills via search_tools, call_tool, load_skill, add_tool, and remove_tool (all 5 are always-allowed meta-tools).".into();
+        if self.enabled_manifests().is_empty() {
+            "Waystone MCP Gateway: use `search_tools` to find tools, skills, and `waystone__*` plugin tools; use `call_tool` for single calls, `skill:<name>`, or JS `code` mode.".into()
+        } else {
+            "Waystone MCP Gateway: use `search_tools` to discover enabled tools (TS signatures), skills, and `waystone__*` tools; use `call_tool` for single calls, `skill:<name>`, or JS `code` mode (prefer `code` mode for `list_*`/`search_*`/multi-step filtering and `saveVar`/`getVar`).".into()
         }
-        let mut out = String::from(
-            "Waystone aggregates enabled MCP servers and Agent Skills behind 5 compact meta-tools: unified discovery (`search_tools` returns both MCP tools and `SKILL.md` playbooks), playbook loading (`load_skill`), tool execution (`call_tool`), and dynamic server control (`add_tool` to attach catalog servers or add a custom MCP server, `remove_tool` to detach/remove).\nCurrently enabled MCP servers:\n",
-        );
-        for m in &enabled {
-            out.push_str(&format!("- {} ({}, {}): {}\n", m.name, m.id, m.category, m.description));
-        }
-        out.push_str(
-            "Always call `search_tools` (optionally filtered by `plugin` ID or `kind`) before assuming any integration or playbook is unavailable. To attach another catalog server or register a custom MCP server on the fly, call `add_tool`.",
-        );
-        out
     }
 
     pub fn find_manifest_by_name_or_id(&self, query: &str) -> Option<PluginManifest> {
@@ -2115,7 +2115,7 @@ impl McpGateway {
         }
     }
 
-    fn handle_skill_search(&self, args: &Value, default_limit: usize) -> std::result::Result<Value, String> {
+    pub(crate) fn handle_skill_search(&self, args: &Value, default_limit: usize) -> std::result::Result<Value, String> {
         let query_str = args
             .get("query")
             .and_then(|v| v.as_str())
@@ -2217,21 +2217,27 @@ impl McpGateway {
             page_size: limit,
         };
 
-        match (self.skills.list_skills(&list_q), self.skills.get_facets(&filter)) {
-            (Ok(list), Ok(facets)) => Ok(json!({
-                "skills": list.items,
-                "total": list.total,
-                "page": list.page,
-                "page_size": list.page_size,
-                "has_more": list.has_more,
-                "facets": {
-                    "tags": facets.tags,
-                    "categories": facets.categories,
-                    "uncategorized_count": facets.uncategorized_count
-                },
-                "freshness": list.freshness
-            })),
-            (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
+        match self.skills.list_skills(&list_q) {
+            Ok(list) => {
+                let compact_skills: Vec<Value> = list
+                    .items
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "qualified_name": s.qualified_name,
+                            "description": truncate_description(&s.description, 160),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "skills": compact_skills,
+                    "total": list.total,
+                    "page": list.page,
+                    "page_size": list.page_size,
+                    "has_more": list.has_more,
+                }))
+            }
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -2295,10 +2301,30 @@ impl McpGateway {
                         );
                     }
                 }
-                let include_schema = args
-                    .get("include_schema")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let schema_format = match args.get("schema_format").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let Some(s) = v.as_str() else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `schema_format`: expected \"ts\", \"json\", or \"none\"",
+                            );
+                        };
+                        match s.trim() {
+                            "ts" => SchemaFormat::Ts,
+                            "json" => SchemaFormat::Json,
+                            "none" => SchemaFormat::None,
+                            other => {
+                                return McpCallToolResult::error(format!(
+                                    "Invalid argument `schema_format`: `{other}` (expected \"ts\", \"json\", or \"none\")"
+                                ));
+                            }
+                        }
+                    }
+                    None => match args.get("include_schema").and_then(|v| v.as_bool()) {
+                        Some(true) => SchemaFormat::Json,
+                        Some(false) => SchemaFormat::None,
+                        None => SchemaFormat::Ts,
+                    },
+                };
 
                 if kind == "skills" {
                     let res = self.handle_skill_search(&args, parsed_limit.unwrap_or(20));
@@ -2342,9 +2368,14 @@ impl McpGateway {
                     };
                 }
 
-                let tool_limit = parsed_limit.unwrap_or(10);
+                let tool_limit = parsed_limit.unwrap_or(5);
                 if kind == "tools" {
-                    let res = self.search_tools(query, plugin_filter, tool_limit, include_schema);
+                    let res = self.search_tools_with_format(
+                        query,
+                        plugin_filter,
+                        tool_limit,
+                        schema_format,
+                    );
                     let ms = start.elapsed().as_millis() as i64;
                     return match res {
                         Ok(mut val) => {
@@ -2385,7 +2416,12 @@ impl McpGateway {
                     || args.get("available_only").is_some_and(|v| !v.is_null());
 
                 let mut payload = if !query.trim().is_empty() || plugin_filter.is_some() {
-                    match self.search_tools(query, plugin_filter, tool_limit, include_schema) {
+                    match self.search_tools_with_format(
+                        query,
+                        plugin_filter,
+                        tool_limit,
+                        schema_format,
+                    ) {
                         Ok(val) => val,
                         Err(err) => {
                             let ms = start.elapsed().as_millis() as i64;
@@ -2408,7 +2444,7 @@ impl McpGateway {
                     })
                 } else {
                     let err = self
-                        .search_tools(query, plugin_filter, tool_limit, include_schema)
+                        .search_tools_with_format(query, plugin_filter, tool_limit, schema_format)
                         .unwrap_err();
                     let ms = start.elapsed().as_millis() as i64;
                     let _ = self.db.log_audit(
@@ -2449,9 +2485,11 @@ impl McpGateway {
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(0);
                             obj.insert("kind".into(), json!("all"));
-                            obj.insert("skill_count".into(), json!(skill_count));
-                            obj.insert("skills_total".into(), json!(skills_total));
-                            obj.insert("skills".into(), skills_arr);
+                            if skill_count > 0 {
+                                obj.insert("skill_count".into(), json!(skill_count));
+                                obj.insert("skills_total".into(), json!(skills_total));
+                                obj.insert("skills".into(), skills_arr);
+                            }
                         }
                         let ms = start.elapsed().as_millis() as i64;
                         let _ = self.db.log_audit(
@@ -2479,16 +2517,35 @@ impl McpGateway {
                 }
             }
             "call_tool" => {
+                let code_opt = args
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let tool_name = args
                     .get("name")
                     .or_else(|| args.get("tool"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if let Some(code) = code_opt {
+                    if !tool_name.trim().is_empty() {
+                        return McpCallToolResult::error(
+                            "Provide either `name` (single-call mode) or `code` (Code Mode), not both.",
+                        );
+                    }
+                    return self.execute_code(code, CodeExecLimits::default()).await;
+                }
                 let tool_args = args
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                self.call_discovered_tool(tool_name, tool_args).await
+                let raw_output = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                let out = self.call_discovered_tool_inner(tool_name, tool_args).await;
+                if raw_output {
+                    out
+                } else {
+                    self.scratchpad.guard_single_call_result(tool_name, out)
+                }
             }
             "search_skills" => {
                 let ms = start.elapsed().as_millis() as i64;
@@ -2498,7 +2555,7 @@ impl McpGateway {
             }
             "get_skill" => {
                 let ms = start.elapsed().as_millis() as i64;
-                let msg = "Gateway tool `get_skill` has been retired. Use `load_skill` instead.";
+                let msg = "Gateway tool `get_skill` has been retired. Use `call_tool` with `name: \"skill:<qualified_name>\"` or `waystone__load_skill` instead.";
                 let _ = self.db.log_audit("get_skill", "*", None, ms, false, msg);
                 McpCallToolResult::error(msg)
             }
@@ -2513,90 +2570,70 @@ impl McpGateway {
                     .get("include_files")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let ms = start.elapsed().as_millis() as i64;
+                self.execute_load_skill(raw_qname, include_files)
+            }
+            "add_tool" | "mcp-add" => self.execute_add_tool(args).await,
+            "remove_tool" | "mcp-remove" => self.execute_remove_tool(args).await,
+            other => McpCallToolResult::error(format!(
+                "Unknown gateway tool `{other}`. Call `search_tools` to discover upstream MCP tools or `call_tool` to execute one."
+            )),
+        }
+    }
 
-                match self.skills.resolve_qualified_name(raw_qname) {
-                    Ok(SkillResolution::Found(resolved_qname)) => {
-                        match self.skills.get_skill(&resolved_qname, true, true) {
-                            Ok(Some(detail)) => {
-                                let _ = self.db.log_audit(
-                                    "load_skill",
-                                    &resolved_qname,
-                                    detail.plugin_id.as_deref(),
-                                    ms,
-                                    true,
-                                    "ok",
-                                );
-                                let mut val = serde_json::to_value(&detail).unwrap_or(Value::Null);
-                                if include_files && !detail.files.is_empty() {
-                                    let mut file_contents = serde_json::Map::new();
-                                    for f in &detail.files {
-                                        if let Ok(Some(text)) =
-                                            self.skills.read_skill_file(&resolved_qname, &f.rel_path)
-                                        {
-                                            file_contents.insert(f.rel_path.clone(), json!(text));
-                                        }
-                                    }
-                                    if let Some(obj) = val.as_object_mut() {
-                                        obj.insert(
-                                            "file_contents".into(),
-                                            Value::Object(file_contents),
-                                        );
-                                    }
-                                }
-                                McpCallToolResult::json_text(&val)
-                            }
-                            Ok(None) => {
-                                let _ = self.db.log_audit(
-                                    "load_skill",
-                                    raw_qname,
-                                    None,
-                                    ms,
-                                    false,
-                                    "not found",
-                                );
-                                McpCallToolResult::error(format!("Skill `{raw_qname}` not found"))
-                            }
-                            Err(e) => {
-                                let _ = self.db.log_audit(
-                                    "load_skill",
-                                    raw_qname,
-                                    None,
-                                    ms,
-                                    false,
-                                    &e.to_string(),
-                                );
-                                McpCallToolResult::error(e.to_string())
-                            }
-                        }
-                    }
-                    Ok(SkillResolution::Ambiguous(candidates)) => {
-                        let msg = format!(
-                            "Skill `{raw_qname}` is ambiguous; specify one of: {}",
-                            candidates.join(", ")
-                        );
-                        let _ = self.db.log_audit("load_skill", raw_qname, None, ms, false, &msg);
-                        McpCallToolResult::error(msg)
-                    }
-                    Ok(SkillResolution::NotFound) => {
+    pub(crate) fn execute_load_skill(
+        &self,
+        raw_qname: &str,
+        include_files: bool,
+    ) -> McpCallToolResult {
+        let start = Instant::now();
+        let ms = || start.elapsed().as_millis() as i64;
+        match self.skills.resolve_qualified_name(raw_qname) {
+            Ok(SkillResolution::Found(resolved_qname)) => {
+                match self.skills.get_skill(&resolved_qname, true, true) {
+                    Ok(Some(detail)) => {
                         let _ = self.db.log_audit(
                             "load_skill",
-                            raw_qname,
-                            None,
-                            ms,
-                            false,
-                            "not found",
+                            &resolved_qname,
+                            detail.plugin_id.as_deref(),
+                            ms(),
+                            true,
+                            "ok",
                         );
-                        McpCallToolResult::error(format!(
-                            "Skill `{raw_qname}` not found. Call `search_tools` first."
-                        ))
+                        let raw = detail.content.as_deref().unwrap_or("");
+                        let body = strip_frontmatter_body(raw);
+                        let mut md = format!("# {resolved_qname}\n\n{body}");
+                        if !detail.files.is_empty() {
+                            if include_files {
+                                for f in &detail.files {
+                                    if let Ok(Some(text)) =
+                                        self.skills.read_skill_file(&resolved_qname, &f.rel_path)
+                                    {
+                                        md.push_str(&format!("\n\n---\n## File: {}\n\n{}", f.rel_path, text));
+                                    }
+                                }
+                            } else {
+                                let names: Vec<&str> =
+                                    detail.files.iter().map(|f| f.rel_path.as_str()).collect();
+                                md.push_str(&format!(
+                                    "\n\n---\nFiles (pass include_files: true to read): {}",
+                                    names.join(", ")
+                                ));
+                            }
+                        }
+                        McpCallToolResult::text(md)
+                    }
+                    Ok(None) => {
+                        let _ = self
+                            .db
+                            .log_audit("load_skill", raw_qname, None, ms(), false, "not found");
+                        McpCallToolResult::error(format!("Skill `{raw_qname}` not found"))
                     }
                     Err(e) => {
                         let _ = self.db.log_audit(
                             "load_skill",
                             raw_qname,
                             None,
-                            ms,
+                            ms(),
                             false,
                             &e.to_string(),
                         );
@@ -2604,55 +2641,85 @@ impl McpGateway {
                     }
                 }
             }
-            "add_tool" | "mcp-add" => {
-                let target = args
-                    .get("name")
-                    .or_else(|| args.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                match self.handle_add_tool(args).await {
-                    Ok(val) => {
-                        let ms = start.elapsed().as_millis() as i64;
-                        let pid = val.get("plugin_id").and_then(|v| v.as_str());
-                        let _ = self.db.log_audit("add_tool", &target, pid, ms, true, "ok");
-                        McpCallToolResult::json_text(&val)
-                    }
-                    Err(err) => {
-                        let ms = start.elapsed().as_millis() as i64;
-                        let _ = self
-                            .db
-                            .log_audit("add_tool", &target, None, ms, false, &err.to_string());
-                        McpCallToolResult::error(err.to_string())
-                    }
-                }
+            Ok(SkillResolution::Ambiguous(candidates)) => {
+                let msg = format!(
+                    "Skill `{raw_qname}` is ambiguous; specify one of: {}",
+                    candidates.join(", ")
+                );
+                let _ = self
+                    .db
+                    .log_audit("load_skill", raw_qname, None, ms(), false, &msg);
+                McpCallToolResult::error(msg)
             }
-            "remove_tool" | "mcp-remove" => {
-                let target = args
-                    .get("name")
-                    .or_else(|| args.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                match self.handle_remove_tool(args).await {
-                    Ok(val) => {
-                        let ms = start.elapsed().as_millis() as i64;
-                        let pid = val.get("plugin_id").and_then(|v| v.as_str());
-                        let _ = self.db.log_audit("remove_tool", &target, pid, ms, true, "ok");
-                        McpCallToolResult::json_text(&val)
-                    }
-                    Err(err) => {
-                        let ms = start.elapsed().as_millis() as i64;
-                        let _ = self
-                            .db
-                            .log_audit("remove_tool", &target, None, ms, false, &err.to_string());
-                        McpCallToolResult::error(err.to_string())
-                    }
-                }
+            Ok(SkillResolution::NotFound) => {
+                let _ = self
+                    .db
+                    .log_audit("load_skill", raw_qname, None, ms(), false, "not found");
+                McpCallToolResult::error(format!(
+                    "Skill `{raw_qname}` not found. Call `search_tools` first."
+                ))
             }
-            other => McpCallToolResult::error(format!(
-                "Unknown gateway tool `{other}`. Call `search_tools` to discover upstream MCP tools or `call_tool` to execute one."
-            )),
+            Err(e) => {
+                let _ = self.db.log_audit(
+                    "load_skill",
+                    raw_qname,
+                    None,
+                    ms(),
+                    false,
+                    &e.to_string(),
+                );
+                McpCallToolResult::error(e.to_string())
+            }
+        }
+    }
+
+    pub(crate) async fn execute_add_tool(&self, args: Value) -> McpCallToolResult {
+        let start = Instant::now();
+        let target = args
+            .get("name")
+            .or_else(|| args.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        match self.handle_add_tool(args).await {
+            Ok(val) => {
+                let ms = start.elapsed().as_millis() as i64;
+                let pid = val.get("plugin_id").and_then(|v| v.as_str());
+                let _ = self.db.log_audit("add_tool", &target, pid, ms, true, "ok");
+                McpCallToolResult::json_text(&val)
+            }
+            Err(err) => {
+                let ms = start.elapsed().as_millis() as i64;
+                let _ = self
+                    .db
+                    .log_audit("add_tool", &target, None, ms, false, &err.to_string());
+                McpCallToolResult::error(err.to_string())
+            }
+        }
+    }
+
+    pub(crate) async fn execute_remove_tool(&self, args: Value) -> McpCallToolResult {
+        let start = Instant::now();
+        let target = args
+            .get("name")
+            .or_else(|| args.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        match self.handle_remove_tool(args).await {
+            Ok(val) => {
+                let ms = start.elapsed().as_millis() as i64;
+                let pid = val.get("plugin_id").and_then(|v| v.as_str());
+                let _ = self.db.log_audit("remove_tool", &target, pid, ms, true, "ok");
+                McpCallToolResult::json_text(&val)
+            }
+            Err(err) => {
+                let ms = start.elapsed().as_millis() as i64;
+                let _ = self
+                    .db
+                    .log_audit("remove_tool", &target, None, ms, false, &err.to_string());
+                McpCallToolResult::error(err.to_string())
+            }
         }
     }
 
@@ -2662,6 +2729,21 @@ impl McpGateway {
         plugin_filter: Option<&str>,
         limit: usize,
         include_schema: bool,
+    ) -> Result<Value> {
+        let fmt = if include_schema {
+            SchemaFormat::Json
+        } else {
+            SchemaFormat::None
+        };
+        self.search_tools_with_format(query, plugin_filter, limit, fmt)
+    }
+
+    pub fn search_tools_with_format(
+        &self,
+        query: &str,
+        plugin_filter: Option<&str>,
+        limit: usize,
+        schema_format: SchemaFormat,
     ) -> Result<Value> {
         let enabled = self.enabled_plugin_ids();
         if query.trim().is_empty() && plugin_filter.is_none() {
@@ -2681,12 +2763,18 @@ impl McpGateway {
                 .collect(),
             None => enabled,
         };
-        let tools: Vec<ToolRecord> = self
+        let mut tools: Vec<ToolRecord> = self
             .db
             .list_tools_for_plugins(&target_plugins)?
             .into_iter()
             .filter(|t| self.is_tool_blocked(&t.plugin_id, &t.tool_name).is_none())
             .collect();
+        if plugin_filter
+            .map(|p| p.eq_ignore_ascii_case("waystone"))
+            .unwrap_or(true)
+        {
+            tools.extend(waystone_builtin_control_tools());
+        }
 
         let cfg_snap = self.config_snapshot();
         let cat_by_plugin: HashMap<String, String> = self
@@ -2703,6 +2791,11 @@ impl McpGateway {
                         tags.push(cat.clone());
                     }
                 }
+                if t.plugin_id == "waystone" {
+                    tags.push("gateway".to_string());
+                    tags.push("plugin".to_string());
+                    tags.push("mcp".to_string());
+                }
                 tags
             })
             .collect();
@@ -2717,7 +2810,19 @@ impl McpGateway {
             })
             .collect();
 
-        let hits = rank_documents(query, &candidates, limit);
+        let mut hits = rank_documents(query, &candidates, limit);
+        if plugin_filter.is_none() && !query.trim().is_empty() && hits.len() > 1 {
+            let cutoff = hits[0].score * 0.30;
+            let mut idx = 1;
+            while idx < hits.len() {
+                if hits[idx].score >= cutoff {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            hits.truncate(idx);
+        }
         let by_id: HashMap<&str, &ToolRecord> = tools
             .iter()
             .map(|t| (t.qualified_name.as_str(), t))
@@ -2729,13 +2834,17 @@ impl McpGateway {
                 let rec = by_id.get(h.id.as_str())?;
                 let mut obj = json!({
                     "qualified_name": rec.qualified_name,
-                    "plugin": rec.plugin_id,
-                    "tool_name": rec.tool_name,
-                    "description": rec.description,
-                    "score": (h.score * 100.0).round() / 100.0,
+                    "description": truncate_description(&rec.description, 160),
                 });
-                if include_schema {
-                    obj["input_schema"] = rec.input_schema.clone();
+                match schema_format {
+                    SchemaFormat::Ts => {
+                        obj["signature"] =
+                            json!(render_tool_ts_signature(&rec.qualified_name, &rec.input_schema));
+                    }
+                    SchemaFormat::Json => {
+                        obj["input_schema"] = rec.input_schema.clone();
+                    }
+                    SchemaFormat::None => {}
                 }
                 Some(obj)
             })
@@ -2765,6 +2874,51 @@ impl McpGateway {
     }
 
     pub async fn call_discovered_tool(&self, raw_name: &str, arguments: Value) -> McpCallToolResult {
+        self.call_discovered_tool_inner(raw_name, arguments).await
+    }
+
+    pub(crate) async fn call_discovered_tool_inner(
+        &self,
+        raw_name: &str,
+        arguments: Value,
+    ) -> McpCallToolResult {
+        let trimmed = raw_name.trim();
+        if let Some(skill_qname) = trimmed.strip_prefix("skill:") {
+            let include_files = arguments
+                .get("include_files")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return self.execute_load_skill(skill_qname.trim(), include_files);
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "waystone__load_skill" | "waystone:load_skill" => {
+                let qname = arguments
+                    .get("qualified_name")
+                    .or_else(|| arguments.get("qualifiedName"))
+                    .or_else(|| arguments.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let include_files = arguments
+                    .get("include_files")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                return self.execute_load_skill(qname, include_files);
+            }
+            "waystone__add_plugin"
+            | "waystone:add_plugin"
+            | "waystone__add_tool"
+            | "waystone:add_tool" => {
+                return self.execute_add_tool(arguments).await;
+            }
+            "waystone__remove_plugin"
+            | "waystone:remove_plugin"
+            | "waystone__remove_tool"
+            | "waystone:remove_tool" => {
+                return self.execute_remove_tool(arguments).await;
+            }
+            _ => {}
+        }
+
         let start = Instant::now();
         let resolved = match self.resolve_tool_target(raw_name) {
             Ok(pair) => pair,
@@ -3140,10 +3294,13 @@ impl McpGateway {
         }
     }
 
-    fn resolve_tool_target(&self, raw_name: &str) -> Result<(String, String)> {
+    pub(crate) fn resolve_tool_target(&self, raw_name: &str) -> Result<(String, String)> {
         let trimmed = raw_name.trim();
         if trimmed.is_empty() {
             anyhow::bail!("Missing tool `name`");
+        }
+        if trimmed.starts_with("skill:") {
+            return Ok(("waystone".to_string(), "load_skill".to_string()));
         }
         if let Some((p, t)) = trimmed.split_once("__") {
             return Ok((p.to_string(), t.to_string()));
@@ -3171,6 +3328,69 @@ impl McpGateway {
     }
 }
 
+/// On-demand built-in Waystone control tools indexed for `search_tools` (zero upfront token cost).
+fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
+    let ts = "builtin".to_string();
+    vec![
+        ToolRecord {
+            qualified_name: "waystone__load_skill".into(),
+            plugin_id: "waystone".into(),
+            tool_name: "load_skill".into(),
+            description: "Load the full `SKILL.md` playbook and optional bundled scripts/references for a skill (`qualified_name` or short name).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "qualified_name": { "type": "string", "description": "Qualified skill name (`owner/name`) or unambiguous short skill name" },
+                    "include_files": { "type": "boolean", "description": "Include contents of bundled scripts/references (default false)" }
+                },
+                "required": ["qualified_name"]
+            }),
+            updated_at: ts.clone(),
+        },
+        ToolRecord {
+            qualified_name: "waystone__add_plugin".into(),
+            plugin_id: "waystone".into(),
+            tool_name: "add_plugin".into(),
+            description: "Attach an existing Waystone catalog plugin (`name`/`id`), add a custom stdio/HTTP MCP server (`command` or `url`), or import raw MCP `json` (`{\"mcpServers\": {...}}`).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Catalog plugin ID/name to attach, or display name for a new custom server" },
+                    "id": { "type": "string", "description": "Optional explicit plugin ID slug" },
+                    "json": { "description": "Raw MCP JSON string or object (`{\"mcpServers\": {...}}`)" },
+                    "description": { "type": "string" },
+                    "category": { "type": "string" },
+                    "command": { "type": "string", "description": "Stdio executable (mutually exclusive with `url`)" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "env_keys": { "type": "array", "items": { "type": "string" } },
+                    "url": { "type": "string", "description": "Streamable HTTP endpoint URL (mutually exclusive with `command`)" },
+                    "auth_mode": { "type": "string", "enum": ["none", "oauth2", "bearer"] },
+                    "bearer_secret_key": { "type": "string" },
+                    "bearer_token": { "type": "string" },
+                    "attach": { "type": "boolean" }
+                }
+            }),
+            updated_at: ts.clone(),
+        },
+        ToolRecord {
+            qualified_name: "waystone__remove_plugin".into(),
+            plugin_id: "waystone".into(),
+            tool_name: "remove_plugin".into(),
+            description: "Detach/disable an active Waystone MCP plugin, and optionally delete a custom MCP server permanently (`delete_custom: true`).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Plugin ID or display name to detach/remove" },
+                    "delete_custom": { "type": "boolean", "description": "Permanently delete a custom server (default false)" }
+                },
+                "required": ["name"]
+            }),
+            updated_at: ts,
+        },
+    ]
+}
+
 pub fn gateway_meta_tools() -> Vec<McpToolDef> {
     gateway_meta_tools_for(&[])
 }
@@ -3178,41 +3398,31 @@ pub fn gateway_meta_tools() -> Vec<McpToolDef> {
 pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
     let server_summary = if enabled.is_empty() {
         String::new()
-    } else {
+    } else if enabled.len() <= 8 {
         let items: Vec<String> = enabled
             .iter()
             .map(|m| format!("{} ({})", m.name, m.id))
             .collect();
-        format!(" Currently enabled servers: {}.", items.join(", "))
-    };
-    let plugin_desc = if enabled.is_empty() {
-        "Optional plugin ID filter".to_string()
+        format!(" Enabled: {}.", items.join(", "))
     } else {
         let ids: Vec<&str> = enabled.iter().map(|m| m.id.as_str()).collect();
-        format!("Optional plugin ID filter (enabled: {})", ids.join(", "))
+        format!(" Enabled IDs: {}.", ids.join(", "))
     };
 
     vec![
         McpToolDef {
             name: "search_tools".into(),
             description: Some(format!(
-                "Unified discovery across BOTH enabled MCP tools and indexed Agent Skills (`SKILL.md` playbooks) without loading every schema into context. Returns matching `tools` (`<plugin>__<tool>` + schemas) and matching `skills` (`qualified_name` + metadata) in one call.{server_summary}"
+                "Discover enabled MCP tools (compact TypeScript signatures), Agent Skills (`SKILL.md`), and on-demand `waystone__*` plugin/skill tools.{server_summary}"
             )),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Keywords describing the needed tool or skill capability (optional when `plugin`, `kind: \"skills\"`, or skill filters are provided)" },
-                    "kind": { "type": "string", "enum": ["all", "tools", "skills"], "default": "all", "description": "Search both MCP tools and Skills (`all`, default), only MCP tools (`tools`), or only Skills (`skills`)" },
-                    "plugin": { "type": "string", "description": plugin_desc },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum tool results (default 10; or max skill results when `kind` is `skills`, default 20)" },
-                    "skill_limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum skill results when `kind` is `all` (default 5)" },
-                    "include_schema": { "type": "boolean", "description": "Include JSON input schemas for matched tools (default true)" },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional skill tag filter" },
-                    "category": { "type": "string", "description": "Optional skill category filter" },
-                    "owner": { "type": "string", "description": "Optional skill owner filter" },
-                    "available_only": { "type": "boolean", "description": "Filter skills by enabled (true) or disabled (false); omit to search the entire indexed catalog" },
-                    "sort": { "type": "string", "enum": ["name", "usage"], "description": "Skill sort order" },
-                    "page": { "type": "integer", "minimum": 1, "description": "1-based page number for skill pagination (default 1)" }
+                    "query": { "type": "string", "description": "Keywords for the needed tool or skill" },
+                    "kind": { "type": "string", "enum": ["all", "tools", "skills"], "default": "all" },
+                    "plugin": { "type": "string", "description": "Optional plugin ID filter (or \"waystone\")" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results (default 5 tools / 20 skills)" },
+                    "schema_format": { "type": "string", "enum": ["ts", "json", "none"], "default": "ts", "description": "Parameter format: compact TypeScript signature (default), full JSON Schema, or none" }
                 }
             }),
             annotations: Some(json!({
@@ -3225,16 +3435,17 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "call_tool".into(),
             description: Some(
-                "Execute a discovered MCP tool by its qualified name (`<plugin>__<tool>`) routed through Waystone."
+                "Execute a discovered MCP tool (`name` + `arguments`), load a skill (`name: \"skill:<qualified_name>\"`), or run sandboxed JS Code Mode (`code`) with `await call(name, args)`, `search(q, opts)`, `loadSkill(name)`, `readResult(id)` (outputs >12KB), `saveVar(k, v)`/`getVar(k)`, and `console.log`. Prefer `code` mode for `list_*`/`search_*` or multi-step filtering."
                     .into(),
             ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Qualified tool name returned by search_tools (e.g. `time__get_current_time`)" },
-                    "arguments": { "type": "object", "description": "Tool arguments matching its input_schema" }
-                },
-                "required": ["name"]
+                    "name": { "type": "string", "description": "Qualified tool name (`<plugin>__<tool>`) or `skill:<qualified_name>` (single-call mode)" },
+                    "arguments": { "type": "object", "description": "Arguments matching the tool signature" },
+                    "code": { "type": "string", "description": "Async JavaScript body for Code Mode (mutually exclusive with `name`). Return a value to send back to the model." },
+                    "raw": { "type": "boolean", "description": "Bypass >12KB scratchpad truncation in single-call mode (default false)" }
+                }
             }),
             annotations: Some(json!({
                 "readOnlyHint": false,
@@ -3243,83 +3454,15 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                 "openWorldHint": true
             })),
         },
-        McpToolDef {
-            name: "load_skill".into(),
-            description: Some(
-                "Load the full `SKILL.md` playbook and metadata for a qualified skill name (e.g. `stripe/stripe-best-practices`) or unambiguous short name."
-                    .into(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "qualified_name": { "type": "string", "description": "Qualified skill name (`owner/name`) or unambiguous short skill name" },
-                    "include_files": { "type": "boolean", "description": "Include contents of bundled scripts/references (default false)" }
-                },
-                "required": ["qualified_name"]
-            }),
-            annotations: Some(json!({
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            })),
-        },
-        McpToolDef {
-            name: "add_tool".into(),
-            description: Some(
-                "Dynamically attach an existing Waystone plugin to the active session (pass only `name`/`id`), add a custom MCP server (`name` + `command`/`url`), or import directly from pasted MCP `json` (`{\"mcpServers\": {...}}` or `{\"url\": ...}`). Refuses adding a custom server if any plugin with the same name or ID already exists."
-                    .into(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Existing Waystone plugin ID/name to attach, or display name/ID for a new custom MCP server (optional when providing `json` with named entries)" },
-                    "id": { "type": "string", "description": "Optional explicit plugin ID slug when registering a new custom MCP server" },
-                    "json": { "description": "Raw MCP JSON string or object (`{\"mcpServers\": {...}}`, `{\"servers\": {...}}`, or single server `{command/url}`) to import directly" },
-                    "description": { "type": "string", "description": "Optional description for a new custom MCP server" },
-                    "category": { "type": "string", "description": "Optional category (default `Custom`)" },
-                    "command": { "type": "string", "description": "Stdio executable for a new custom MCP server (mutually exclusive with `url`)" },
-                    "args": { "type": "array", "items": { "type": "string" }, "description": "Optional command arguments for a new Stdio custom MCP server" },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (stored encrypted in Windows DPAPI vault) for a new Stdio custom MCP server" },
-                    "env_keys": { "type": "array", "items": { "type": "string" }, "description": "Optional extra vault environment key names for a Stdio custom MCP server" },
-                    "url": { "type": "string", "description": "Streamable HTTP endpoint URL (`http://...` or `https://...`) for a new custom remote MCP server (mutually exclusive with `command`)" },
-                    "auth_mode": { "type": "string", "enum": ["none", "oauth2", "bearer"], "description": "Auth mode for a custom Remote HTTP MCP server (default `none`)" },
-                    "bearer_secret_key": { "type": "string", "description": "Secret key name when `auth_mode` is `bearer` (default `API_TOKEN`)" },
-                    "bearer_token": { "type": "string", "description": "Bearer token value when `auth_mode` is `bearer` (stored encrypted in Windows DPAPI vault)" },
-                    "setup_instructions": { "type": "string", "description": "Optional setup instructions shown in Waystone Configure drawer" },
-                    "setup_url": { "type": "string", "description": "Optional official docs/token URL" },
-                    "attach": { "type": "boolean", "description": "Attach/enable immediately after adding a custom server (default true)" }
-                }
-            }),
-            annotations: Some(json!({
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            })),
-        },
-        McpToolDef {
-            name: "remove_tool".into(),
-            description: Some(
-                "Dynamically detach a plugin from the agent's active Waystone session, and optionally delete a custom MCP server permanently (`delete_custom: true`)."
-                    .into(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Plugin ID or display name to detach/remove" },
-                    "delete_custom": { "type": "boolean", "description": "If true and the plugin is custom, remove it permanently from Waystone in addition to detaching (default false)" }
-                },
-                "required": ["name"]
-            }),
-            annotations: Some(json!({
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            })),
-        },
     ]
+}
+
+fn truncate_description(desc: &str, max_chars: usize) -> String {
+    let normalized: String = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    match normalized.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...", &normalized[..idx]),
+        None => normalized,
+    }
 }
 
 fn strip_frontmatter_body(md: &str) -> &str {
@@ -3924,7 +4067,7 @@ for line in sys.stdin:
             .as_str()
             .unwrap()
             .to_string();
-        assert!(instructions.contains("Mock Time"));
+        assert!(instructions.contains("Waystone MCP Gateway"));
 
         // tools/list returns the 5 meta-tools with enabled servers reflected
         let list_resp = gw
@@ -3937,7 +4080,7 @@ for line in sys.stdin:
             .await
             .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 2);
         let search_desc = tools[0]["description"].as_str().unwrap();
         assert!(search_desc.contains("mock-time"));
 
@@ -4028,7 +4171,7 @@ for line in sys.stdin:
             .collect();
         assert_eq!(
             advertised,
-            vec!["search_tools", "call_tool", "load_skill", "add_tool", "remove_tool"]
+            vec!["search_tools", "call_tool"]
         );
         for t in list_resp["tools"].as_array().unwrap() {
             assert_eq!(t["annotations"]["destructiveHint"], false);
@@ -4413,7 +4556,7 @@ for line in sys.stdin:
             .as_str()
             .unwrap()
             .to_string();
-        assert!(attach_text.contains("\"action\": \"attached\""));
+        assert!(attach_text.contains("\"action\":\"attached\""));
         let diag_hits = gw
             .search_tools("system info", Some("mock-diag"), 5, false)
             .unwrap();
@@ -4436,7 +4579,7 @@ for line in sys.stdin:
             .as_str()
             .unwrap()
             .to_string();
-        assert!(detach_text.contains("\"action\": \"detached\""));
+        assert!(detach_text.contains("\"action\":\"detached\""));
         let diag_after = gw
             .search_tools("system info", Some("mock-diag"), 5, false)
             .unwrap();
@@ -4792,7 +4935,7 @@ for line in sys.stdin:
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["tool_name"] == "get_current_time"));
+            .any(|t| t["qualified_name"] == "mock-time__get_current_time"));
 
         // Read-only Safe Mode blocks write tools cleanly on custom server
         gw.set_plugin_read_only("mock-time", true).unwrap();
@@ -5228,5 +5371,340 @@ for line in sys.stdin:
         assert_eq!(names, expected);
         assert!(names.contains(&"alpha Custom".to_string()));
         assert!(names.contains(&"Zeta Custom".to_string()));
+    }
+
+    #[tokio::test]
+    async fn search_tools_ts_signatures_and_on_demand_waystone_builtins() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
+        let (mock_time, _) = write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        let mut cfg = AppConfig::default();
+        cfg.custom_plugins.push(mock_time);
+        cfg.plugins.entry("mock-time".into()).or_default().enabled = true;
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        gw.refresh_plugin_tools("mock-time").await.unwrap();
+        let res_ts = gw
+            .handle_meta_tool_call("search_tools", json!({"query": "current time", "kind": "tools"}))
+            .await;
+        assert!(!res_ts.is_error);
+        let val_ts: Value = serde_json::from_str(res_ts.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(val_ts["tools"][0]["qualified_name"], "mock-time__get_current_time");
+        assert!(val_ts["tools"][0]["signature"]
+            .as_str()
+            .unwrap()
+            .contains("mock-time__get_current_time(args"));
+        assert!(val_ts["tools"][0].get("input_schema").is_none());
+
+        // Explicit schema_format: "json" and "none", plus include_schema: false compat
+        let res_json = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"query": "current time", "kind": "tools", "schema_format": "json"}),
+            )
+            .await;
+        let val_json: Value =
+            serde_json::from_str(res_json.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(val_json["tools"][0]["input_schema"].is_object());
+        assert!(val_json["tools"][0].get("signature").is_none());
+
+        let res_none = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"query": "current time", "kind": "tools", "include_schema": false}),
+            )
+            .await;
+        let val_none: Value =
+            serde_json::from_str(res_none.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(val_none["tools"][0].get("input_schema").is_none());
+        assert!(val_none["tools"][0].get("signature").is_none());
+
+        // On-demand built-in control tools are discoverable via search_tools
+        let res_waystone = gw
+            .handle_meta_tool_call("search_tools", json!({"query": "add plugin", "plugin": "waystone"}))
+            .await;
+        let val_ws: Value =
+            serde_json::from_str(res_waystone.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(val_ws["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["qualified_name"] == "waystone__add_plugin"));
+        assert!(val_ws.get("unindexed_enabled_plugins").is_none());
+
+        // Unrelated queries do not surface waystone built-ins
+        let res_noise = gw
+            .handle_meta_tool_call("search_tools", json!({"query": "zzzz-nonexistent"}))
+            .await;
+        let val_noise: Value =
+            serde_json::from_str(res_noise.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(val_noise["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn call_tool_supports_skill_prefix_and_waystone_builtins() {
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
+        let (mock_diag, _) = write_mock_tool_plugin(dir.path(), "mock-diag", "Mock Diag", false);
+        let mut cfg = AppConfig::default();
+        cfg.custom_plugins.push(mock_diag);
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        gw.update_config(|c| {
+            c.plugins.entry("stripe".into()).or_default().enabled = true;
+        })
+        .unwrap();
+        gw.db().set_plugin_skills_availability("stripe", true).unwrap();
+
+        // 1. skill:<qualified_name> shortcut via call_tool
+        let skill_res = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "skill:stripe/stripe-best-practices"}),
+            )
+            .await;
+        assert!(!skill_res.is_error);
+        assert!(skill_res.content[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("stripe-best-practices"));
+
+        // 2. waystone__load_skill via call_tool
+        let builtin_skill = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__load_skill", "arguments": {"qualified_name": "stripe/stripe-best-practices"}}),
+            )
+            .await;
+        assert!(!builtin_skill.is_error);
+
+        // 3. waystone__add_plugin & waystone__remove_plugin via call_tool
+        let add_res = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__add_plugin", "arguments": {"name": "mock-diag"}}),
+            )
+            .await;
+        assert!(!add_res.is_error);
+        assert!(gw.enabled_plugin_ids().contains(&"mock-diag".to_string()));
+
+        let rem_res = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__remove_plugin", "arguments": {"name": "mock-diag"}}),
+            )
+            .await;
+        assert!(!rem_res.is_error);
+        assert!(!gw.enabled_plugin_ids().contains(&"mock-diag".to_string()));
+    }
+
+    #[tokio::test]
+    async fn code_mode_quickjs_sandbox_chains_parallel_calls_and_enforces_guardrails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
+        let (mock_time, _) = write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        let mut cfg = AppConfig::default();
+        cfg.custom_plugins.push(mock_time);
+        cfg.plugins.entry("mock-time".into()).or_default().enabled = true;
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        gw.refresh_plugin_tools("mock-time").await.unwrap();
+
+        // 1. Parallel Promise.all + search() + console.log
+        let res = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({
+                    "code": r#"
+                        const found = await search("current time", { kind: "tools" });
+                        const [a, b] = await Promise.all([
+                            call("mock-time__get_current_time", { timezone: "UTC" }),
+                            call("mock-time__get_current_time", { timezone: "Asia/Tokyo" }),
+                        ]);
+                        console.log("count:", found.count);
+                        return { a, b };
+                    "#
+                }),
+            )
+            .await;
+        assert!(!res.is_error, "unexpected error: {:?}", res.content);
+        let payload: Value = serde_json::from_str(res.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(payload["result"]["a"].to_string().contains("UTC"));
+        assert!(payload["result"]["b"].to_string().contains("Asia/Tokyo"));
+        assert_eq!(payload["logs"][0], "count: 1");
+
+        // 2. Blocks plugin management inside Code Mode
+        let blocked = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({ "code": "return await call('waystone__add_plugin', { name: 'github' });" }),
+            )
+            .await;
+        assert!(blocked.is_error);
+        assert!(blocked.content[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("cannot be invoked inside Code Mode"));
+
+        // 3. Rejects passing both name and code
+        let both = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({ "name": "mock-time__get_current_time", "code": "return 1;" }),
+            )
+            .await;
+        assert!(both.is_error);
+
+        // 4. Aborts infinite loop via interrupt handler timeout without hanging
+        let timed_out = gw
+            .execute_code(
+                "while (true) {}",
+                CodeExecLimits {
+                    timeout: Duration::from_millis(120),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(timed_out.is_error);
+
+        // 5. Aborts memory bomb cleanly without crashing the host process
+        let oom = gw
+            .execute_code(
+                "const arr = []; for (let i = 0; i < 1000000; i++) { arr.push('x'.repeat(1024)); } return arr.length;",
+                CodeExecLimits {
+                    memory_limit_bytes: 2 * 1024 * 1024,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(oom.is_error);
+
+        // 6. Enforces max_tool_calls limit
+        let capped = gw
+            .execute_code(
+                "for (let i = 0; i < 5; i++) { await call('mock-time__get_current_time', { timezone: 'UTC' }); } return true;",
+                CodeExecLimits {
+                    max_tool_calls: 2,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(capped.is_error);
+        assert!(capped.content[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("max tool calls limit"));
+
+        // 7. Scratchpad readResult() inside Code Mode
+        let big_rows: Vec<Value> = (0..600)
+            .map(|i| json!({ "id": i, "label": format!("row-{i}-padding-text-for-threshold") }))
+            .collect();
+        let big_raw = serde_json::to_string(&json!({ "rows": big_rows })).unwrap();
+        let rid = gw.scratchpad().store(
+            "mock__big",
+            big_raw.clone(),
+            serde_json::from_str(&big_raw).ok(),
+        );
+        let filtered = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({
+                    "code": format!(
+                        "const d = await readResult('{rid}'); return d.rows.filter(r => r.id >= 598);"
+                    )
+                }),
+            )
+            .await;
+        assert!(!filtered.is_error);
+        let filtered_json: Value =
+            serde_json::from_str(filtered.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(filtered_json.as_array().unwrap().len(), 2);
+        assert_eq!(filtered_json[0]["id"], 598);
+
+        // 8. Cross-turn saveVar / getVar / listVars / deleteVar
+        let save_res = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({ "code": "await saveVar('ids', [10, 20, 30]); return await listVars();" }),
+            )
+            .await;
+        assert!(!save_res.is_error);
+        assert_eq!(save_res.content[0].text.as_deref(), Some("[\"ids\"]"));
+
+        let get_res = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({ "code": "const v = await getVar('ids'); const ok = await deleteVar('ids'); return { v, ok };" }),
+            )
+            .await;
+        assert!(!get_res.is_error);
+        let get_val: Value =
+            serde_json::from_str(get_res.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(get_val["v"], json!([10, 20, 30]));
+        assert_eq!(get_val["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn search_tools_and_load_skill_emit_compact_payloads_and_raw_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
+        let (mock_time, _) = write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        let mut cfg = AppConfig::default();
+        cfg.custom_plugins.push(mock_time);
+        cfg.plugins.entry("mock-time".into()).or_default().enabled = true;
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        let long_desc = "A".repeat(300);
+        gw.db()
+            .replace_plugin_tools(
+                "mock-time",
+                &[ToolRecord {
+                    qualified_name: "mock-time__verbose_tool".into(),
+                    plugin_id: "mock-time".into(),
+                    tool_name: "verbose_tool".into(),
+                    description: long_desc,
+                    input_schema: json!({"type": "object"}),
+                    updated_at: "2026-12-14T00:00:00Z".into(),
+                }],
+            )
+            .unwrap();
+
+        let res = gw
+            .handle_meta_tool_call("search_tools", json!({"query": "verbose_tool"}))
+            .await;
+        assert!(!res.is_error);
+        let raw_text = res.content[0].text.as_deref().unwrap();
+        // Minified JSON (no pretty newlines)
+        assert!(!raw_text.contains('\n'));
+        let parsed: Value = serde_json::from_str(raw_text).unwrap();
+        // Empty skills omitted in kind == "all"
+        assert!(parsed.get("skills").is_none());
+        let t0 = &parsed["tools"][0];
+        assert_eq!(t0["qualified_name"], "mock-time__verbose_tool");
+        assert!(t0.get("plugin").is_none());
+        assert!(t0.get("tool_name").is_none());
+        assert!(t0.get("score").is_none());
+        assert!(t0["description"].as_str().unwrap().chars().count() <= 163);
+        assert!(t0["description"].as_str().unwrap().ends_with("..."));
+
+        // load_skill / skill:<name> returns raw Markdown instead of escaped JSON
+        gw.update_config(|c| {
+            c.plugins.entry("stripe".into()).or_default().enabled = true;
+        })
+        .unwrap();
+        gw.db().set_plugin_skills_availability("stripe", true).unwrap();
+        let md_res = gw
+            .handle_meta_tool_call("call_tool", json!({"name": "skill:stripe/stripe-best-practices"}))
+            .await;
+        assert!(!md_res.is_error);
+        let md = md_res.content[0].text.as_deref().unwrap();
+        assert!(md.starts_with("# stripe/stripe-best-practices\n\n"));
+        assert!(!md.starts_with('{'));
     }
 }

@@ -18,6 +18,8 @@ uuid.workspace = true
 rand.workspace = true
 which.workspace = true
 tracing.workspace = true
+futures-util.workspace = true
+rquickjs.workspace = true
 waystone-core = { path = "../waystone-core" }
 waystone-desktop = { path = "../waystone-desktop" }
 waystone-skills = { path = "../waystone-skills" }

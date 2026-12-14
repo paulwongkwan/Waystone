@@ -125,7 +125,7 @@ impl McpCallToolResult {
     }
 
     pub fn json_text(v: &Value) -> Self {
-        let s = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+        let s = serde_json::to_string(v).unwrap_or_else(|_| v.to_string());
         Self::text(s)
     }
 

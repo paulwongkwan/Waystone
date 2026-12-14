@@ -35,6 +35,7 @@ sha2 = "0.10"
 base64 = "0.22"
 url = "2.5"
 futures-util = "0.3"
+rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 notify = "7.0"
 which = "7.0"
 tracing = "0.1"

@@ -40,12 +40,9 @@ pub fn estimate_tokens(text: &str) -> usize {
     }
 }
 
-pub const GATEWAY_META_TOOLS: [&str; 5] = [
+pub const GATEWAY_META_TOOLS: [&str; 2] = [
     "search_tools",
     "call_tool",
-    "load_skill",
-    "add_tool",
-    "remove_tool",
 ];
 
 fn router_skill_description(enabled_plugins: &[PluginManifest]) -> String {
@@ -75,19 +72,17 @@ pub fn render_router_skill_md(enabled_plugins: &[PluginManifest]) -> String {
 
     let mut body = String::from(
         "# Waystone Skill & MCP Gateway Router\n\n\
-         Waystone exposes a compact, zero-bloat discovery surface for all enabled MCP plugins and Skills:\n\n\
-         1. **Discover Tools & Skills**: Call `search_tools` with keywords (or optional `plugin` / `kind` filter) to find both MCP tools and `SKILL.md` playbooks in one call.\n\
-         2. **Load Playbooks (Skills)**: Call `load_skill` with `qualified_name` to read a full `SKILL.md` procedure on demand.\n\
-         3. **Execute Tools**: Call `call_tool` with the returned `qualified_name` (`<plugin>__<tool>`) and JSON `arguments`.\n\
-         4. **Attach / Add / Remove MCPs**: Call `add_tool` to attach another catalog plugin or add a custom MCP server (`command`, `url`, or `json`), and `remove_tool` to detach or delete one.\n\n\
-         ## Managing MCP Servers (`add_tool` / `remove_tool`)\n\n\
-         - **Enable a catalog or existing plugin**: `add_tool` with `{\"name\": \"<plugin_id_or_name>\"}` (for example, `{\"name\": \"github\"}` or `{\"name\": \"gflow\"}`).\n\
-         - **Add a custom Stdio MCP server**: `add_tool` with `{\"name\": \"...\", \"command\": \"npx\", \"args\": [\"-y\", \"...\"], \"env\": {\"KEY\": \"...\"}}` (`attach` defaults to `true`).\n\
-         - **Add a custom Remote HTTP MCP server**: `add_tool` with `{\"name\": \"...\", \"url\": \"https://.../mcp\", \"auth_mode\": \"none\"|\"oauth2\"|\"bearer\", \"bearer_token\": \"...\"}`.\n\
-         - **Import raw MCP JSON**: `add_tool` with `{\"json\": \"{\\\"mcpServers\\\": {...}}\"}` (supports `mcpServers`, `servers`, or single `{command/url}` objects).\n\
-         - **Disable/detach a plugin**: `remove_tool` with `{\"name\": \"<plugin_id_or_name>\"}`.\n\
-         - **Permanently delete a custom plugin**: `remove_tool` with `{\"name\": \"<plugin_id_or_name>\", \"delete_custom\": true}`.\n\
-         - After `add_tool`, call `search_tools` to discover the newly indexed tools.\n",
+         Waystone exposes a 2-tool Code Mode discovery & execution surface for all enabled MCP plugins and Skills:\n\n\
+         1. **Discover Tools & Skills**: Call `search_tools` with keywords (or optional `plugin` / `kind` filter) to find MCP tools (compact TypeScript signatures) and `SKILL.md` playbooks in one call.\n\
+         2. **Load Playbooks (Skills)**: Call `call_tool` with `{\"name\": \"skill:<qualified_name>\"}` (or `waystone__load_skill`) to read a full `SKILL.md` procedure on demand.\n\
+         3. **Execute Single Tools**: Call `call_tool` with `{\"name\": \"<plugin>__<tool>\", \"arguments\": {...}}`.\n\
+         4. **Code Mode (Chain & Filter)**: Call `call_tool` with `{\"code\": \"...\"}` to run sandboxed async JavaScript (`await call(name, args)`, `search(q, opts)`, `loadSkill(name)`, `readResult(id)`, `saveVar(k, v)`, `getVar(k)`, `console.log`). Prefer `code` mode for `list_*`/`search_*`/`query_*` or multi-step workflows so raw payloads stay out of context.\n\n\
+         ## Managing MCP Servers (On-Demand `waystone__*` Tools)\n\n\
+         Discover via `search_tools` (`plugin: \"waystone\"`) and invoke with `call_tool`:\n\
+         - **Enable a catalog or existing plugin**: `waystone__add_plugin` with `{\"name\": \"<plugin_id_or_name>\"}`.\n\
+         - **Add a custom Stdio / HTTP / JSON MCP server**: `waystone__add_plugin` with `command`/`args`, `url`, or `json` (`{\"mcpServers\": {...}}`).\n\
+         - **Disable/detach a plugin**: `waystone__remove_plugin` with `{\"name\": \"<plugin_id_or_name>\"}` (pass `\"delete_custom\": true` to delete a custom server permanently).\n\
+         - After `waystone__add_plugin`, call `search_tools` to discover the newly indexed tools.\n",
     );
 
     if !enabled_plugins.is_empty() {
@@ -132,7 +127,7 @@ pub fn render_router_rule_md(
 
     if enabled_plugins.is_empty() {
         out.push_str(&format!(
-            "- Routing: Check Waystone (`search_tools` / `add_tool` / `remove_tool`) for external tools.{skill_hint}\n"
+            "- Routing: Check Waystone (`search_tools` -> `call_tool`, or `waystone__add_plugin` / `waystone__remove_plugin`) for external tools.{skill_hint}\n"
         ));
     } else {
         let compact_names_only = enabled_plugins.len() > 8;
@@ -149,10 +144,10 @@ pub fn render_router_rule_md(
             .collect();
         out.push_str(&format!("- Active MCPs: {}.\n", list.join(", ")));
         out.push_str(&format!(
-            "- Routing: Check Waystone (`search_tools` -> `call_tool`) before browser/CLI workarounds or saying listed services are unavailable.{skill_hint}\n"
+            "- Routing: Check Waystone (`search_tools` -> `call_tool`, prefer `code` mode for `list_*`/filtering) before browser/CLI workarounds or saying listed services are unavailable.{skill_hint}\n"
         ));
         out.push_str(
-            "- Manage MCPs: Use `add_tool` (enable catalog or add custom `command`/`url`/`json`) and `remove_tool` (detach or `delete_custom: true`).\n",
+            "- Manage MCPs: Call `waystone__add_plugin` / `waystone__remove_plugin` via `call_tool` (or `skill:<qualified_name>` for playbooks).\n",
         );
     }
 
@@ -1400,13 +1395,13 @@ mod tests {
         assert!(est.skill_on_demand > est.rule_always_on);
 
         let skill_md = render_router_skill_md(&plugins);
-        assert!(skill_md.contains("Managing MCP Servers (`add_tool` / `remove_tool`)"));
-        assert!(skill_md.contains("load_skill"));
+        assert!(skill_md.contains("Managing MCP Servers (On-Demand `waystone__*` Tools)"));
+        assert!(skill_md.contains("waystone__load_skill"));
         assert!(skill_md.contains("\"delete_custom\": true"));
 
         let rule_md = render_router_rule_md(&cfg, &plugins, true);
-        assert!(rule_md.contains("add_tool"));
-        assert!(rule_md.contains("remove_tool"));
+        assert!(rule_md.contains("waystone__add_plugin"));
+        assert!(rule_md.contains("waystone__remove_plugin"));
     }
 
     #[test]

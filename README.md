@@ -32,8 +32,8 @@ An **MCP Gateway** is a single local proxy and control plane that sits between y
 
 | Challenge Without a Gateway | With Waystone MCP Gateway |
 | :--- | :--- |
-| **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **On-Demand Discovery (`search_tools` + `load_skill`)** — Clients see just 5 compact, always-allowed meta-tools backed by hybrid **BM25 + SQLite FTS5** search and load schemas or playbooks only when needed. |
-| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or dynamically via `add_tool`/`remove_tool`) and 1-click connect up to **21 AI clients** (with automatic `.waystone.bak` backups). |
+| **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **2-Tool Code Mode (`search_tools` + `call_tool`)** — Clients see just 2 always-allowed meta-tools backed by hybrid **BM25 + SQLite FTS5** search with compact TypeScript signatures, an ephemeral >12 KB scratchpad, and a sandboxed **QuickJS** `code` runner (`saveVar`/`getVar`, `Promise.all`) to chain/filter calls in one turn. |
+| **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or on-demand via `waystone__add_plugin`/`waystone__remove_plugin`) and 1-click connect up to **21 AI clients** (with automatic `.waystone.bak` backups). |
 | **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
 | **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`), **macOS Keychain (AES-256-GCM)**, or **Linux Secret Service + AES-256-GCM**, alongside centralized OAuth 2.1 + PKCE sign-in. |
 | **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Playground & Logs** — Toggle **Safe Mode (Read-Only)**, disable or flag individual tools for **Interactive Human Approval**, test inputs in the **Tool Playground**, and inspect live `stderr` + SQLite audit logs. |
@@ -78,7 +78,7 @@ flowchart LR
     end
 
     subgraph GW["Waystone Gateway (127.0.0.1:18964/mcp & stdio)"]
-        DISC["search_tools & load_skill<br/>(BM25 + SQLite FTS5 + list_changed SSE)"]
+        DISC["search_tools & call_tool (Code Mode)<br/>(BM25 + TS Signatures + QuickJS Sandbox)"]
         SAFE["Safety Policy, Approval Modal<br/>& Tool Playground / Logs"]
         AUTH["Chrome OAuth 2.1 + PKCE<br/>Windows DPAPI / macOS Keychain Vault"]
         PROJ["Guidance Monitor (Skill / Rule)<br/>& Auto Skill Projection"]
