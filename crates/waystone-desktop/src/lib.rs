@@ -1,7 +1,11 @@
+pub mod atspi_core;
 pub mod backend;
 pub mod image_enc;
+pub mod jpeg_enc;
 pub mod keys;
 pub mod model;
+pub mod overlay_render;
+pub mod safety;
 pub mod session;
 pub mod tools;
 
@@ -45,5 +49,6 @@ impl DesktopPilotService {
 
     pub fn clear_cache(&self) {
         self.session.clear();
+        backend::clear_overlays();
     }
 }

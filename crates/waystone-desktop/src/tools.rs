@@ -1,48 +1,81 @@
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    self, CaptureScreenParams, ClickParams, DesktopConfig, DragParams, FocusWindowParams,
-    GetStateParams, MoveWindowParams, PressKeyParams, QueryParams, ScrollParams,
-    SecondaryActionParams, SetValueParams, TypeTextParams,
+    self, AnnotateAction, AnnotateParams, AnnotationItem, CaptureScreenParams, ClickParams,
+    DesktopConfig, DragParams, FocusWindowParams, GetStateParams, HoverParams, MoveWindowParams,
+    PressKeyParams, QueryParams, ScrollParams, SecondaryActionParams, SetValueParams,
+    TypeTextParams,
 };
 use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_BYTES};
+use crate::keys::Modifier;
 use crate::model::{
     format_snapshot_header, ActionReceipt, CoordSpace, DeliveryStatus, DesktopContent,
     DesktopError, DesktopToolDef, DesktopToolResult, Rect, ReturnStateMode, TextLimit,
 };
+use crate::overlay_render::AnnotationShape;
 use crate::session::SessionStore;
 
+type BoxedDesktopJob = Box<dyn FnOnce() + Send + 'static>;
+static DESKTOP_WORKER: Mutex<Option<mpsc::Sender<BoxedDesktopJob>>> = Mutex::new(None);
+static ALL_TOOLS: OnceLock<Vec<DesktopToolDef>> = OnceLock::new();
+
+/// Run blocking desktop/UIA/GDI work on a warm single worker thread that auto-exits after 30s idle.
+/// Keeping one thread preserves thread-local COM/UIA caches while ensuring 0 idle background threads.
+async fn run_desktop_blocking<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+    let job: BoxedDesktopJob = Box::new(move || {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = res_tx.send(out);
+    });
+
+    {
+        let mut guard = DESKTOP_WORKER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = Some(job);
+        if let Some(ref tx) = *guard {
+            if let Some(j) = pending.take() {
+                if let Err(mpsc::SendError(returned)) = tx.send(j) {
+                    pending = Some(returned);
+                }
+            }
+        }
+        if let Some(j) = pending {
+            let (tx, rx) = mpsc::channel::<BoxedDesktopJob>();
+            std::thread::Builder::new()
+                .name("waystone-desktop-worker".into())
+                .spawn(move || {
+                    while let Ok(task) = rx.recv_timeout(Duration::from_secs(30)) {
+                        task();
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn desktop worker: {e}"))?;
+            tx.send(j)
+                .map_err(|_| "Desktop worker channel closed immediately".to_string())?;
+            *guard = Some(tx);
+        }
+    }
+
+    match res_rx.await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err("Desktop worker panicked".to_string()),
+        Err(_) => Err("Desktop worker dropped result".to_string()),
+    }
+}
+
 pub fn is_tool_supported_on_current_os(name: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = name;
-        true
-    }
-    #[cfg(target_os = "linux")]
-    {
-        !matches!(
-            name,
-            "query_elements" | "perform_secondary_action" | "set_value"
-        )
-    }
-    #[cfg(target_os = "macos")]
-    {
-        !matches!(
-            name,
-            "capture_screen"
-                | "perform_secondary_action"
-                | "scroll"
-                | "set_value"
-                | "move_window"
-        )
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        let _ = name;
-        false
-    }
+    let _ = name;
+    cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    ))
 }
 
 pub fn tool_definitions() -> Vec<DesktopToolDef> {
@@ -53,10 +86,10 @@ pub fn tool_definitions() -> Vec<DesktopToolDef> {
 }
 
 pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
-    vec![
+    ALL_TOOLS.get_or_init(|| vec![
         DesktopToolDef {
             name: "list_displays".into(),
-            description: "Desktop monitor/display tool: list all active physical displays/screens on this computer (display id, primary status, virtual desktop bounds, work area, DPI, and scale_factor) plus overall virtual_bounds. All screen coordinates and bounds are physical pixels on the virtual desktop (which may include negative x/y), NOT logical DIPs.".into(),
+            description: "Desktop display tool: list physical displays/screens, virtual bounds, work areas, DPI, and scale_factor in physical screen pixels.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -65,17 +98,20 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "capture_screen".into(),
-            description: "Desktop screen capture tool: capture a screenshot of a specific physical display (e.g. \"display-1\", \"display-2\", \"primary\") or the entire multi-monitor virtual desktop (\"all\" / omitted), returning display bounds, scale_factor, and physical-pixel metadata.".into(),
+            description: "Capture a screenshot of a physical display or full multi-monitor virtual desktop.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "display": { "type": "string", "description": "Display id (e.g. display-1, display-2), 1-based index, \"primary\", monitor device name, or \"all\"/omitted for the full virtual desktop" },
+                    "display": { "type": "string", "description": "Display id (e.g. display-1), 1-based index, \"primary\", device name, or \"all\"/omitted" },
                     "max_image_edge": { "type": "integer", "minimum": 256, "description": "Max screenshot long edge in pixels (default 1280)" },
                     "image_format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Screenshot encoding format (default jpeg)" },
                     "max_image_bytes": { "type": "integer", "minimum": 16384, "maximum": 2000000, "description": "Adaptive raw image byte budget (default 110000)" },
+                    "since_image_hash": { "type": "string", "description": "Previous image_hash to check for visual changes" },
+                    "only_if_changed": { "type": "boolean", "default": false, "description": "Return unchanged: true when since_image_hash matches" },
+                    "private_app": { "type": "string", "description": "Optional app name/title/PID to isolate (compositing only that app's windows onto black)" },
                     "region": {
                         "type": "object",
-                        "description": "Optional crop rectangle in physical pixels relative to the captured display/virtual-desktop origin",
+                        "description": "Optional crop rectangle in physical pixels relative to the captured origin",
                         "properties": {
                             "x": { "type": "number" },
                             "y": { "type": "number" },
@@ -91,7 +127,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "list_apps".into(),
-            description: "List running desktop GUI applications on this computer (name, PID, executable, window count, foreground status, and Windows Taskbar entries).".into(),
+            description: "List running desktop GUI applications (name, PID, executable, window count, focus, Taskbar).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -100,12 +136,12 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "list_windows".into(),
-            description: "List an app's visible top-level and owned popup windows as JSON with window_id, title, physical-pixel bounds, display_id, scale_factor, and focus state. Returns empty `windows: []` when the app is running but has no windows on the requested display, or `[InvalidArgs]` for an unknown display.".into(),
+            description: "List an app's visible top-level and owned popup windows with window_id, title, bounds, display_id, scale_factor, and focus state.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID" },
-                    "display": { "type": "string", "description": "Optional display filter: display id (e.g. display-1), 1-based index, monitor device name, or \"primary\"" }
+                    "display": { "type": "string", "description": "Optional display filter: display id, 1-based index, device name, or \"primary\"" }
                 },
                 "required": ["app"],
                 "additionalProperties": false
@@ -113,14 +149,15 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "get_app_state".into(),
-            description: "Inspect a running desktop app window (by `app` and/or `window_id`): returns an indexed UI accessibility tree and/or an adaptive JPEG/PNG screenshot with scale metadata. For full-desktop or per-display screenshots, use `capture_screen`. Call this before element-targeted actions (Chrome renumbers indices after scrolling or navigation).".into(),
+            description: "Inspect a desktop app window: returns an indexed UI accessibility tree and/or resized screenshot with scale metadata.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, Taskbar, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows (works even after the window title changes)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows" },
                     "include_ax": { "type": "boolean", "default": true, "description": "Include accessibility tree, focus, and selection" },
-                    "include_screenshot": { "type": "boolean", "default": false, "description": "Capture and return a resized JPEG/PNG screen capture (default false to keep responses compact)" },
+                    "include_screenshot": { "type": "boolean", "default": false, "description": "Capture and return a resized screenshot (default false)" },
+                    "interactive_only": { "type": "boolean", "default": false, "description": "Omit non-interactive static/container nodes to save tokens" },
                     "text_limit": {
                         "anyOf": [
                             { "type": "integer", "minimum": 1 },
@@ -131,8 +168,18 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "max_tree_nodes": { "type": "integer", "minimum": 1, "description": "Max accessibility nodes (default 1200)" },
                     "max_tree_depth": { "type": "integer", "minimum": 1, "description": "Max accessibility tree depth (default 64)" },
                     "max_image_edge": { "type": "integer", "minimum": 256, "description": "Max screenshot long edge in pixels (default 1280)" },
-                    "image_format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Screenshot encoding format (default jpeg for compact delivery)" },
+                    "image_format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Screenshot format (default jpeg)" },
                     "max_image_bytes": { "type": "integer", "minimum": 16384, "maximum": 2000000, "description": "Adaptive raw image byte budget (default 110000)" },
+                    "since_tree_hash": {
+                        "anyOf": [
+                            { "type": "integer" },
+                            { "type": "string" }
+                        ],
+                        "description": "Previous tree_hash for delta/unchanged checks"
+                    },
+                    "since_image_hash": { "type": "string", "description": "Previous image_hash for delta/unchanged checks" },
+                    "only_if_changed": { "type": "boolean", "default": false, "description": "Return unchanged: true when hashes match" },
+                    "private_window_only": { "type": "boolean", "default": false, "description": "Capture only the target window surface without occluding windows" },
                     "region": {
                         "type": "object",
                         "description": "Optional crop rectangle in window-local pixels before encoding",
@@ -151,7 +198,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "query_elements".into(),
-            description: "Search a running app's accessibility elements by text, role, or automation_id without rendering the full tree or taking a screenshot. Returns reusable element_index handles.".into(),
+            description: "Search an app window's accessibility elements by text, role, or automation_id without rendering the full tree.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -168,7 +215,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "wait_for_state".into(),
-            description: "Desktop UI tool: poll accessibility-only window state (no screenshots) until target text/role appears or disappears or the app UI tree settles.".into(),
+            description: "Desktop UI tool: poll accessibility-only window state until target text/role appears, disappears, or settles.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -177,7 +224,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "wait_for_text": { "type": "string", "description": "Substring to wait for in the accessibility tree" },
                     "wait_for_role": { "type": "string", "description": "Role name to wait for" },
                     "absent": { "type": "boolean", "default": false, "description": "Wait until matching text/role disappears" },
-                    "settle_ms": { "type": "integer", "minimum": 50, "description": "Steady-tree settle window in ms when no text/role filter is given (default 150)" },
+                    "settle_ms": { "type": "integer", "minimum": 50, "description": "Steady-tree settle window in ms (default 150)" },
                     "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Max wait duration in ms (default 5000)" }
                 },
                 "additionalProperties": false
@@ -185,37 +232,60 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "click".into(),
-            description: "Desktop mouse click tool: click a UI element by element_index/element_id, or click coordinates (x, y) in window-local pixels by default (coord_space=\"screen\" uses physical virtual-desktop pixels, which may include negative x/y, NOT DIPs; coord_space=\"screenshot\" uses image pixels). Auto-refreshes live window bounds before coordinate clicks.".into(),
+            description: "Desktop mouse click: click an element by element_index/element_id or coordinates (x, y; window-local physical px by default).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows (works even after title changes)" },
-                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows" },
+                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
-                    "x": { "type": "number", "description": "X pixel coordinate (window-local by default; see coord_space)" },
-                    "y": { "type": "number", "description": "Y pixel coordinate (window-local by default; see coord_space)" },
-                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for (x, y): window (default, window-local physical px), screenshot (scaled/cropped image px), or screen (physical virtual-desktop px, may be negative, NOT DIPs)" },
-                    "screenshot_id": { "type": "string", "description": "Screenshot ID from get_app_state (required for coord_space=\"screenshot\" after a region crop)" },
+                    "x": { "type": "number", "description": "X coordinate" },
+                    "y": { "type": "number", "description": "Y coordinate" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space: window (default), normalized (0..=1000), screenshot, or screen (physical desktop px)" },
+                    "screenshot_id": { "type": "string", "description": "Screenshot ID from get_app_state (required for region-cropped screenshot coords)" },
                     "click_count": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Number of clicks (default 1)" },
                     "mouse_button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default left)" },
                     "click_method": { "type": "string", "enum": ["auto", "accessibility", "app_post", "global"], "description": "Click delivery method (default auto)" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh: ax (default), full (AX + screenshot), or none" }
+                    "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional modifier keys held during click" },
+                    "verify_patch": { "type": "boolean", "description": "Verify 16x16 visual patch matches cached screenshot before clicking" },
+                    "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh: ax (default), full, or none" }
+                },
+                "additionalProperties": false
+            }),
+        },
+        DesktopToolDef {
+            name: "hover".into(),
+            description: "Desktop mouse hover: move pointer over a window element or (x, y) without clicking to reveal tooltips or menus.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
+                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
+                    "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
+                    "x": { "type": "number", "description": "X coordinate" },
+                    "y": { "type": "number", "description": "Y coordinate" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for (x, y)" },
+                    "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\"" },
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "additionalProperties": false
             }),
         },
         DesktopToolDef {
             name: "perform_secondary_action".into(),
-            description: "Desktop UI tool: invoke an accessibility action on a window element (invoke, toggle, select, expand, collapse, focus, increment, decrement) with state verification.".into(),
+            description: "Desktop UI tool: invoke an accessibility action on a window element (invoke, toggle, select, expand, collapse, focus, increment, decrement).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
-                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
+                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
-                    "action": { "type": "string", "enum": ["invoke", "toggle", "select", "expand", "collapse", "focus", "increment", "decrement"], "description": "Accessibility action name" },
+                    "action": { "type": "string", "enum": ["invoke", "default_action", "toggle", "select", "expand", "collapse", "focus", "increment", "decrement"], "description": "Accessibility action name" },
+                    "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "required": ["action"],
@@ -224,20 +294,20 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "scroll".into(),
-            description: "Desktop mouse wheel tool: scroll a window UI element or coordinate (window-local pixels by default; coord_space=\"screen\" uses physical virtual-desktop pixels, NOT DIPs) up, down, left, or right by `pages` (~1 viewport page per unit; use 0.25 for small scrolls).".into(),
+            description: "Desktop mouse wheel: scroll a window element or coordinate up, down, left, or right by pages.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction" },
-                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
+                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Target element index" },
-                    "x": { "type": "number", "description": "X pixel coordinate (window-local by default; if element target omitted)" },
-                    "y": { "type": "number", "description": "Y pixel coordinate (window-local by default; if element target omitted)" },
-                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for (x, y): window (default), screenshot, or screen (physical virtual-desktop px, NOT DIPs)" },
-                    "screenshot_id": { "type": "string", "description": "Screenshot ID from get_app_state (required for coord_space=\"screenshot\" after a region crop)" },
-                    "pages": { "type": "number", "exclusiveMinimum": 0, "description": "Viewport pages to scroll (> 0, fractional supported, default 1)" },
+                    "x": { "type": "number", "description": "X coordinate (if element target omitted)" },
+                    "y": { "type": "number", "description": "Y coordinate (if element target omitted)" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for (x, y)" },
+                    "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\"" },
+                    "pages": { "type": "number", "exclusiveMinimum": 0, "description": "Viewport pages to scroll (> 0, default 1)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "required": ["direction"],
@@ -246,18 +316,22 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "drag".into(),
-            description: "Desktop mouse drag tool: drag from (from_x, from_y) to (to_x, to_y) in window-local pixels by default (coord_space=\"screen\" uses physical virtual-desktop pixels, which may be negative, NOT DIPs). Verifies title-bar window drags and updates cached window bounds automatically; for exact multi-monitor window placement, prefer `move_window`.".into(),
+            description: "Desktop mouse drag: drag from (from_x, from_y) to (to_x, to_y) in a window (window-local px by default; prefer move_window for exact placement).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "from_x": { "type": "number" },
                     "from_y": { "type": "number" },
                     "to_x": { "type": "number" },
                     "to_y": { "type": "number" },
-                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen"], "default": "window", "description": "Coordinate space for drag endpoints: window (default), screenshot, or screen (physical virtual-desktop px, NOT DIPs)" },
-                    "screenshot_id": { "type": "string", "description": "Screenshot ID from get_app_state (required for coord_space=\"screenshot\" after a region crop)" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for drag endpoints" },
+                    "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\"" },
+                    "mouse_button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left", "description": "Mouse button held during drag (default left)" },
+                    "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional modifier keys held during drag" },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Interpolation steps (default 12)" },
+                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Total drag duration in ms" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "required": ["from_x", "from_y", "to_x", "to_y"],
@@ -266,16 +340,17 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "type_text".into(),
-            description: "Desktop keyboard typing tool: type non-empty Unicode text into an app window's focused control or target element_index/element_id (uses global SendInput by default when enabled, with read-back verification; use set_value with \"\" to clear).".into(),
+            description: "Desktop keyboard typing: type non-empty text into a window's focused control or target element.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "text": { "type": "string", "minLength": 1, "description": "Non-empty literal text to type" },
-                    "element_id": { "type": "string", "description": "Element ID to focus before typing (observation-scoped; falls back to element_index if both are provided)" },
+                    "element_id": { "type": "string", "description": "Element ID to focus before typing" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Optional element index to focus before typing" },
                     "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto)" },
+                    "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags risky input" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "required": ["text"],
@@ -284,14 +359,15 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "press_key".into(),
-            description: "Desktop keyboard shortcut tool: press a key or key combination (e.g. Return, Tab, Escape, Ctrl+A, Ctrl+L, F5) in the target app window. In `auto` mode, unmodified single keys use background-safe WM_KEYDOWN/WM_KEYUP window messages while modifier chords use global SendInput (when enabled); pass `key_method: \"global\"` to force global SendInput for single keys too.".into(),
+            description: "Desktop keyboard shortcut: press a key or chord (e.g. Return, Escape, Ctrl+A) in the target app window (single keys use WM_KEYDOWN/WM_KEYUP in auto mode; chords/global use SendInput).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
-                    "key": { "type": "string", "description": "Key or key-combination (xdotool or friendly syntax)" },
-                    "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto: WM_KEYDOWN/WM_KEYUP for single keys, global SendInput for modifier chords; pass `global` for global SendInput on single keys)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
+                    "key": { "type": "string", "description": "Key or key-combination (e.g. Return, Ctrl+A)" },
+                    "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto)" },
+                    "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky shortcut" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "required": ["key"],
@@ -300,15 +376,16 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "set_value".into(),
-            description: "Desktop app window UI value tool: programmatically set and verify an element's value via ValuePattern or RangeValuePattern (polls up to 600ms; empty string clears).".into(),
+            description: "Desktop app window UI value: set and verify an element's value via ValuePattern or RangeValuePattern (\"\" clears).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
-                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows to target a specific window" },
-                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements (observation-scoped; falls back to element_index if both are provided)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
+                    "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
                     "value": { "type": "string", "description": "Value to assign" },
+                    "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "required": ["value"],
@@ -330,24 +407,93 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "move_window".into(),
-            description: "Exact window placement and optional resize in physical screen pixels on the virtual desktop (or relative to a `display` work area). Handles mixed-DPI monitor transitions and updates cached window bounds immediately.".into(),
+            description: "Move and optionally resize a window in physical screen pixels (or relative to a display work_area).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
-                    "x": { "type": "integer", "description": "Target X in physical pixels (virtual desktop origin, or relative to `display` work area when `display` is set)" },
-                    "y": { "type": "integer", "description": "Target Y in physical pixels (virtual desktop origin, or relative to `display` work area when `display` is set)" },
+                    "x": { "type": "integer", "description": "Target X in physical pixels" },
+                    "y": { "type": "integer", "description": "Target Y in physical pixels" },
                     "width": { "type": "integer", "minimum": 120, "description": "Optional target window width in physical pixels" },
                     "height": { "type": "integer", "minimum": 80, "description": "Optional target window height in physical pixels" },
-                    "display": { "type": "string", "description": "Optional target display id (e.g. display-2, primary); when set, (x, y) is offset from that display's work_area origin" },
+                    "display": { "type": "string", "description": "Optional target display id (offsets x, y from that display's work_area)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
                 },
                 "required": ["x", "y"],
                 "additionalProperties": false
             }),
         },
-    ]
+        DesktopToolDef {
+            name: "annotate_screen".into(),
+            description: "Desktop screen guide overlay: draw or clear click-through visual highlights (box, circle, arrow, badge) without stealing focus.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["draw", "clear"], "default": "draw", "description": "Whether to draw annotations or clear active overlays" },
+                    "duration_ms": { "type": "integer", "minimum": 250, "maximum": 30000, "description": "Auto-fade duration in ms (default 4000)" },
+                    "items": {
+                        "type": "array",
+                        "description": "Annotation shapes to render on-screen",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "app": { "type": "string" },
+                                "window_id": { "type": "integer", "minimum": 1 },
+                                "element_id": { "type": "string" },
+                                "element_index": { "type": "integer", "minimum": 1 },
+                                "shape": { "type": "string", "enum": ["box", "circle", "arrow", "badge"], "default": "box" },
+                                "label": { "type": "string" },
+                                "color": { "type": "string" },
+                                "step": { "type": "integer", "minimum": 1 },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "width": { "type": "number" },
+                                "height": { "type": "number" },
+                                "to_x": { "type": "number" },
+                                "to_y": { "type": "number" },
+                                "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window" },
+                                "screenshot_id": { "type": "string" }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        DesktopToolDef {
+            name: "batch_actions".into(),
+            description: "Desktop mouse and keyboard batch: run 1..=32 ordered UI steps in one app call with fail-fast errors and optional final snapshot.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Default target app name, window title, or PID" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Default target window_id" },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "description": "Ordered list of 1..=32 UI action steps",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string", "enum": ["click", "hover", "type_text", "press_key", "scroll", "drag", "perform_secondary_action", "set_value", "focus_window", "move_window", "wait"] },
+                                "args": { "type": "object" },
+                                "ms": { "type": "integer", "minimum": 10, "maximum": 10000, "description": "Wait duration in ms when tool=\"wait\"" }
+                            },
+                            "required": ["tool"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "include_state_after": { "type": "boolean", "default": true, "description": "Return a single settled accessibility snapshot after the batch completes" },
+                    "include_screenshot_after": { "type": "boolean", "default": false, "description": "Include screenshot in the final snapshot" }
+                },
+                "required": ["steps"],
+                "additionalProperties": false
+            }),
+        },
+    ]).clone()
 }
 
 fn req_str(args: &Value, key: &str) -> Result<String, DesktopError> {
@@ -446,6 +592,63 @@ fn parse_text_limit(args: &Value) -> Result<TextLimit, DesktopError> {
     ))
 }
 
+fn parse_modifiers(args: &Value) -> Result<Vec<Modifier>, DesktopError> {
+    let Some(val) = args.get("modifiers") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        DesktopError::invalid_args("`modifiers` must be an array of strings")
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            DesktopError::invalid_args("Each entry in `modifiers` must be a string")
+        })?;
+        let m = match s.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => Modifier::Ctrl,
+            "alt" | "option" => Modifier::Alt,
+            "shift" => Modifier::Shift,
+            "super" | "win" | "cmd" | "command" | "meta" => Modifier::Super,
+            other => {
+                return Err(DesktopError::invalid_args(format!(
+                    "Unsupported modifier `{other}`"
+                )));
+            }
+        };
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_u64_hash(args: &Value, key: &str) -> Result<Option<u64>, DesktopError> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = v.as_u64() {
+        return Ok(Some(n));
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim().trim_start_matches("0x");
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Ok(Some(n));
+        }
+        if let Ok(n) = u64::from_str_radix(trimmed, 16) {
+            return Ok(Some(n));
+        }
+    }
+    Err(DesktopError::invalid_args(format!(
+        "`{key}` must be an integer or hex hash string"
+    )))
+}
+
 fn snapshot_to_result(
     snap: crate::model::AppSnapshot,
     extra_prefix: Option<&ActionReceipt>,
@@ -487,11 +690,19 @@ fn snapshot_to_result(
 
 async fn finish_action(
     app: String,
+    action_sig: String,
     mut receipt: ActionReceipt,
     mode: ReturnStateMode,
     cfg: DesktopConfig,
     session: Arc<SessionStore>,
 ) -> DesktopToolResult {
+    let is_verified = receipt.delivery == DeliveryStatus::DeliveredVerified;
+    if session.record_action_outcome(receipt.window_id, action_sig, is_verified) {
+        receipt.message.push_str(
+            " [Warning: repeated identical unverified action had no observed effect — inspect state or try an alternative element/method.]",
+        );
+    }
+
     if mode == ReturnStateMode::None {
         return DesktopToolResult {
             content: vec![DesktopContent::Text(receipt.message.clone())],
@@ -517,19 +728,24 @@ async fn finish_action(
         image_format: ImageFormat::Jpeg,
         max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
         region: None,
+        since_tree_hash: None,
+        since_image_hash: None,
+        only_if_changed: false,
+        private_window_only: false,
+        interactive_only: false,
     };
 
     if receipt.settle_after_action {
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        tokio::time::sleep(Duration::from_millis(45)).await;
         let deadline = Instant::now() + Duration::from_millis(700);
         let mut saw_change = receipt.pre_action_tree_hash.is_none();
         let mut prev_hash: Option<u64> = None;
         let mut last_snap: Option<crate::model::AppSnapshot> = None;
         loop {
-            let want_shot = include_screenshot && Instant::now() + Duration::from_millis(90) >= deadline;
+            let want_shot = include_screenshot && Instant::now() + Duration::from_millis(45) >= deadline;
             let p = make_params(want_shot);
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::get_app_state(&p, &s2)).await {
+            match run_desktop_blocking(move || backend::get_app_state(&p, &s2)).await {
                 Ok(Ok(snap)) => {
                     let h = snap.tree_hash;
                     if receipt
@@ -548,7 +764,7 @@ async fn finish_action(
                         if include_screenshot && snap.screenshot_base64.is_none() {
                             let p2 = make_params(true);
                             let s3 = Arc::clone(&session);
-                            if let Ok(Ok(shot_snap)) = tokio::task::spawn_blocking(move || backend::get_app_state(&p2, &s3)).await {
+                            if let Ok(Ok(shot_snap)) = run_desktop_blocking(move || backend::get_app_state(&p2, &s3)).await {
                                 return snapshot_to_result(shot_snap, Some(&receipt));
                             }
                         }
@@ -581,13 +797,13 @@ async fn finish_action(
                     )))
                 }
             }
-            tokio::time::sleep(Duration::from_millis(90)).await;
+            tokio::time::sleep(Duration::from_millis(45)).await;
         }
     }
 
     let params = make_params(include_screenshot);
     let s2 = Arc::clone(&session);
-    match tokio::task::spawn_blocking(move || backend::get_app_state(&params, &s2)).await {
+    match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
         Ok(Ok(snap)) => {
             if receipt.allow_hash_verification
                 && receipt.delivery == DeliveryStatus::DeliveredUnverified
@@ -625,7 +841,7 @@ pub async fn execute_tool(
 ) -> DesktopToolResult {
     match tool_name {
         "list_displays" => {
-            let res = tokio::task::spawn_blocking(backend::list_displays).await;
+            let res = run_desktop_blocking(backend::list_displays).await;
             match res {
                 Ok(Ok(layout)) => {
                     let body = serde_json::to_string_pretty(&json!({
@@ -677,17 +893,27 @@ pub async fn execute_tool(
             } else {
                 None
             };
+            let since_image_hash = opt_str(&args, "since_image_hash");
+            let only_if_changed = args
+                .get("only_if_changed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let private_app = opt_str(&args, "private_app");
             let params = CaptureScreenParams {
                 display,
                 max_image_edge,
                 image_format,
                 max_image_bytes,
                 region,
+                since_image_hash,
+                only_if_changed,
+                private_app,
             };
-            match tokio::task::spawn_blocking(move || backend::capture_screen(&params)).await {
+            match run_desktop_blocking(move || backend::capture_screen(&params)).await {
                 Ok(Ok(cap)) => {
                     let meta_text = serde_json::to_string_pretty(&json!({
                         "display_id": cap.display_id,
+                        "unchanged": cap.unchanged,
                         "coordinate_space": "physical_screen_pixels",
                         "coordinate_note": "Bounds and screen coordinates are physical pixels on the virtual desktop (may include negative x/y), NOT logical DIPs.",
                         "bounds": cap.bounds,
@@ -696,14 +922,15 @@ pub async fn execute_tool(
                         "displays": cap.displays,
                     }))
                     .unwrap_or_else(|_| "{}".into());
+                    let mut content = vec![DesktopContent::Text(meta_text)];
+                    if !cap.unchanged && !cap.screenshot_base64.is_empty() {
+                        content.push(DesktopContent::Image {
+                            data: cap.screenshot_base64,
+                            mime_type: cap.image_meta.mime_type,
+                        });
+                    }
                     DesktopToolResult {
-                        content: vec![
-                            DesktopContent::Text(meta_text),
-                            DesktopContent::Image {
-                                data: cap.screenshot_base64,
-                                mime_type: cap.image_meta.mime_type,
-                            },
-                        ],
+                        content,
                         is_error: false,
                         structured_content: None,
                     }
@@ -713,7 +940,7 @@ pub async fn execute_tool(
             }
         }
         "list_apps" => {
-            let res = tokio::task::spawn_blocking(backend::list_apps).await;
+            let res = run_desktop_blocking(backend::list_apps).await;
             match res {
                 Ok(Ok(apps)) => {
                     let body = serde_json::to_string_pretty(&json!({ "apps": apps }))
@@ -732,7 +959,7 @@ pub async fn execute_tool(
             let display = opt_str(&args, "display");
             let display_copy = display.clone();
             let app_copy = app.clone();
-            let res = tokio::task::spawn_blocking(move || backend::list_windows(&app, display.as_deref())).await;
+            let res = run_desktop_blocking(move || backend::list_windows(&app, display.as_deref())).await;
             match res {
                 Ok(Ok(windows)) => {
                     let val = if windows.is_empty() {
@@ -839,6 +1066,24 @@ pub async fn execute_tool(
                 None
             };
 
+            let since_tree_hash = match parse_u64_hash(&args, "since_tree_hash") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let since_image_hash = opt_str(&args, "since_image_hash");
+            let only_if_changed = args
+                .get("only_if_changed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let private_window_only = args
+                .get("private_window_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let interactive_only = args
+                .get("interactive_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
             let params = GetStateParams {
                 app,
                 window_id,
@@ -851,9 +1096,14 @@ pub async fn execute_tool(
                 image_format,
                 max_image_bytes,
                 region,
+                since_tree_hash,
+                since_image_hash,
+                only_if_changed,
+                private_window_only,
+                interactive_only,
             };
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::get_app_state(&params, &s2)).await {
+            match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
                 Ok(Ok(snap)) => snapshot_to_result(snap, None),
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
@@ -879,7 +1129,7 @@ pub async fn execute_tool(
                 limit,
             };
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::query_elements(&params, &s2)).await {
+            match run_desktop_blocking(move || backend::query_elements(&params, &s2)).await {
                 Ok(Ok(res)) => {
                     let wb = res.window_bounds;
                     let matches_json: Vec<Value> = res
@@ -963,9 +1213,14 @@ pub async fn execute_tool(
                     image_format: ImageFormat::Jpeg,
                     max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
                     region: None,
+                    since_tree_hash: None,
+                    since_image_hash: None,
+                    only_if_changed: false,
+                    private_window_only: false,
+                    interactive_only: false,
                 };
                 let s2 = Arc::clone(&session);
-                let snap = match tokio::task::spawn_blocking(move || backend::get_app_state(&params, &s2)).await {
+                let snap = match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => return DesktopToolResult::from_error(&e),
                     Err(e) => return DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
@@ -1011,7 +1266,7 @@ pub async fn execute_tool(
                         "Timed out after {timeout_ms}ms waiting for state in `{app}`"
                     )));
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(45)).await;
             }
         }
         "click" => {
@@ -1079,6 +1334,24 @@ pub async fn execute_tool(
                     "`click_method` must be `auto`, `accessibility`, `app_post`, or `global` (got `{click_method}`)"
                 )));
             }
+            let modifiers = match parse_modifiers(&args) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let verify_patch = args.get("verify_patch").and_then(|v| v.as_bool());
+            let sig = format!(
+                "click:{}:{:?}:{:?}:{:?}:{:?}:{}",
+                app,
+                element_id,
+                element_index,
+                x.map(|v| v.round() as i64),
+                y.map(|v| v.round() as i64),
+                mouse_button
+            );
             let params = ClickParams {
                 app: app.clone(),
                 window_id,
@@ -1091,11 +1364,84 @@ pub async fn execute_tool(
                 click_count,
                 mouse_button,
                 click_method,
+                modifiers,
+                confirm,
+                verify_patch,
             };
-            let cfg2 = cfg.clone();
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::click(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::click(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "hover" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let element_id = opt_str(&args, "element_id");
+            let element_index = match opt_usize(&args, "element_index") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let x = match opt_f64(&args, "x") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let y = match opt_f64(&args, "y") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                ));
+            }
+            if element_index.is_none() && element_id.is_none() && (x.is_none() || y.is_none()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide `element_id`/`element_index` or both `x` and `y`",
+                ));
+            }
+            let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
+                Ok(cs) => cs,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let screenshot_id = opt_str(&args, "screenshot_id");
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let sig = format!(
+                "hover:{}:{:?}:{:?}:{:?}:{:?}",
+                app,
+                element_id,
+                element_index,
+                x.map(|v| v.round() as i64),
+                y.map(|v| v.round() as i64),
+            );
+            let params = HoverParams {
+                app: app.clone(),
+                window_id,
+                element_index,
+                element_id,
+                x,
+                y,
+                coord_space,
+                screenshot_id,
+                dwell_ms: args.get("dwell_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                hover_method: opt_str(&args, "hover_method").unwrap_or_else(|| "auto".into()),
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::hover(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1119,6 +1465,10 @@ pub async fn execute_tool(
                 Ok(a) => a,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let return_state = match ReturnStateMode::parse(
                 opt_str(&args, "return_state").as_deref(),
                 cfg.default_return_state,
@@ -1126,16 +1476,27 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let sig = format!(
+                "sec:{}:{}:{:?}:{}",
+                app, action, element_id, element_index
+            );
             let params = SecondaryActionParams {
                 app: app.clone(),
                 window_id,
                 element_index,
                 element_id,
                 action,
+                confirm,
             };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::perform_secondary_action(&params, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || {
+                backend::perform_secondary_action(&params, &cfg2, &s2)
+            })
+            .await
+            {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1189,6 +1550,10 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let sig = format!(
+                "scroll:{}:{}:{:?}:{:?}",
+                app, direction, element_index, pages
+            );
             let params = ScrollParams {
                 app: app.clone(),
                 window_id,
@@ -1201,10 +1566,11 @@ pub async fn execute_tool(
                 direction,
                 pages,
             };
-            let cfg2 = cfg.clone();
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::scroll(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::scroll(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1236,6 +1602,37 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let mouse_button = opt_str(&args, "mouse_button")
+                .unwrap_or_else(|| "left".into())
+                .to_ascii_lowercase();
+            if !matches!(mouse_button.as_str(), "left" | "right" | "middle") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`mouse_button` must be `left`, `right`, or `middle` (got `{mouse_button}`)"
+                )));
+            }
+            let modifiers = match parse_modifiers(&args) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let steps = args
+                .get("steps")
+                .and_then(|v| v.as_u64())
+                .map(|s| s.clamp(1, 60) as u32)
+                .unwrap_or(12);
+            let duration_ms = args
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .map(|d| d.min(5000))
+                .unwrap_or((steps as u64) * 15);
+            let sig = format!(
+                "drag:{}:{}:{}:{}:{}:{}",
+                app,
+                from_x.round() as i64,
+                from_y.round() as i64,
+                to_x.round() as i64,
+                to_y.round() as i64,
+                mouse_button
+            );
             let params = DragParams {
                 app: app.clone(),
                 window_id,
@@ -1245,11 +1642,17 @@ pub async fn execute_tool(
                 to_y,
                 coord_space,
                 screenshot_id,
+                mouse_button,
+                modifiers,
+                steps,
+                duration_ms,
+                confirm: false,
             };
-            let cfg2 = cfg.clone();
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::drag(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::drag(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1289,6 +1692,11 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sig = format!("type:{}:{}:{:?}", app, text, element_index);
             let params = TypeTextParams {
                 app: app.clone(),
                 window_id,
@@ -1296,11 +1704,13 @@ pub async fn execute_tool(
                 element_index,
                 element_id,
                 key_method,
+                confirm,
             };
-            let cfg2 = cfg.clone();
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::type_text(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::type_text(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1329,16 +1739,23 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sig = format!("key:{}:{}", app, key);
             let params = PressKeyParams {
                 app: app.clone(),
                 window_id,
                 key,
                 key_method,
+                confirm,
             };
-            let cfg2 = cfg.clone();
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::press_key(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::press_key(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1370,16 +1787,24 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sig = format!("setval:{}:{}:{}", app, element_index, value);
             let params = SetValueParams {
                 app: app.clone(),
                 window_id,
                 element_index,
                 element_id,
                 value,
+                confirm,
             };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::set_value(&params, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::set_value(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1396,10 +1821,11 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let sig = format!("focus:{}:{:?}", app, window_id);
             let params = FocusWindowParams { app: app.clone(), window_id };
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::focus_window(&params, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::focus_window(&params, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1435,6 +1861,7 @@ pub async fn execute_tool(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let sig = format!("move:{}:{}:{}", app, x, y);
             let params = MoveWindowParams {
                 app: app.clone(),
                 window_id,
@@ -1445,9 +1872,294 @@ pub async fn execute_tool(
                 display,
             };
             let s2 = Arc::clone(&session);
-            match tokio::task::spawn_blocking(move || backend::move_window(&params, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, receipt, return_state, cfg, session).await,
+            match run_desktop_blocking(move || backend::move_window(&params, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "annotate_screen" => {
+            let action_str = opt_str(&args, "action").unwrap_or_else(|| "draw".into());
+            let action = match action_str.to_ascii_lowercase().as_str() {
+                "draw" => AnnotateAction::Draw,
+                "clear" => AnnotateAction::Clear,
+                other => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                        "`action` must be `draw` or `clear` (got `{other}`)"
+                    )));
+                }
+            };
+            let duration_ms = args
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(250, 30_000);
+            let mut items = Vec::new();
+            if action == AnnotateAction::Draw {
+                let raw_items = args
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        DesktopError::invalid_args("`items` array is required when action is `draw`")
+                    });
+                let arr = match raw_items {
+                    Ok(a) if !a.is_empty() => a,
+                    Ok(_) => {
+                        return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                            "`items` must not be empty when action is `draw`",
+                        ));
+                    }
+                    Err(e) => return DesktopToolResult::from_error(&e),
+                };
+                for it in arr {
+                    let cs = match CoordSpace::parse(opt_str(it, "coord_space").as_deref()) {
+                        Ok(c) => c,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    items.push(AnnotationItem {
+                        app: opt_str(it, "app"),
+                        window_id: opt_i64(it, "window_id").ok().flatten(),
+                        element_index: opt_usize(it, "element_index").ok().flatten(),
+                        element_id: opt_str(it, "element_id"),
+                        shape: AnnotationShape::parse(opt_str(it, "shape").as_deref()),
+                        label: opt_str(it, "label"),
+                        color: opt_str(it, "color"),
+                        step: it.get("step").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        x: opt_f64(it, "x").ok().flatten(),
+                        y: opt_f64(it, "y").ok().flatten(),
+                        width: opt_f64(it, "width").ok().flatten(),
+                        height: opt_f64(it, "height").ok().flatten(),
+                        to_x: opt_f64(it, "to_x").ok().flatten(),
+                        to_y: opt_f64(it, "to_y").ok().flatten(),
+                        coord_space: cs,
+                        screenshot_id: opt_str(it, "screenshot_id"),
+                    });
+                }
+            }
+            let params = AnnotateParams {
+                action,
+                items,
+                duration_ms,
+            };
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::annotate_screen(&params, &s2)).await {
+                Ok(Ok(msg)) => DesktopToolResult {
+                    content: vec![DesktopContent::Text(msg)],
+                    is_error: false,
+                    structured_content: None,
+                },
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "batch_actions" => {
+            let default_app = opt_str(&args, "app");
+            let default_wid = opt_i64(&args, "window_id").ok().flatten();
+            let include_state_after = args
+                .get("include_state_after")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let include_screenshot_after = args
+                .get("include_screenshot_after")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Missing required `steps` array",
+                ));
+            };
+            if steps.is_empty() || steps.len() > 32 {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`steps` must contain 1..=32 entries (got {})",
+                    steps.len()
+                )));
+            }
+            const ALLOWED: &[&str] = &[
+                "click",
+                "hover",
+                "type_text",
+                "press_key",
+                "scroll",
+                "drag",
+                "perform_secondary_action",
+                "set_value",
+                "focus_window",
+                "move_window",
+                "wait",
+            ];
+            for (idx, step) in steps.iter().enumerate() {
+                let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                if !ALLOWED.contains(&tool) {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                        "Step {}: unsupported batch tool `{tool}`",
+                        idx + 1
+                    )));
+                }
+                if tool != "wait" {
+                    let step_args = step.get("args").and_then(|v| v.as_object());
+                    if step_args.is_none() {
+                        return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                            "Step {} (`{tool}`) requires an `args` object",
+                            idx + 1
+                        )));
+                    }
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            let mut monitor = backend::windows::ScopedInputMonitor::start();
+            let mut completed_steps = 0usize;
+            let mut last_app = default_app.clone().unwrap_or_default();
+            let mut last_wid = default_wid;
+
+            for (idx, step) in steps.iter().enumerate() {
+                #[cfg(target_os = "windows")]
+                if let Some(m) = monitor.as_mut() {
+                    if let Err(e) = m.check_user_takeover() {
+                        return DesktopToolResult {
+                            content: vec![DesktopContent::Text(format!(
+                                "Batch aborted at step {} (completed_steps={completed_steps}): {}",
+                                idx + 1,
+                                e.message
+                            ))],
+                            is_error: true,
+                            structured_content: Some(json!({
+                                "code": format!("{:?}", e.code),
+                                "completed_steps": completed_steps,
+                                "failed_step": idx + 1,
+                            })),
+                        };
+                    }
+                }
+                let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                if tool == "wait" {
+                    let ms = step
+                        .get("ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(200)
+                        .clamp(10, 10_000);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    completed_steps += 1;
+                    continue;
+                }
+                let mut step_args = step
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Some(obj) = step_args.as_object_mut() {
+                    if !obj.contains_key("app") {
+                        if let Some(ref a) = default_app {
+                            obj.insert("app".into(), json!(a));
+                        }
+                    }
+                    if !obj.contains_key("window_id") {
+                        if let Some(w) = default_wid {
+                            obj.insert("window_id".into(), json!(w));
+                        }
+                    }
+                    obj.insert("return_state".into(), json!("none"));
+                    if let Some(a) = obj.get("app").and_then(|v| v.as_str()) {
+                        last_app = a.to_string();
+                    }
+                    if let Some(w) = obj.get("window_id").and_then(|v| v.as_i64()) {
+                        last_wid = Some(w);
+                    }
+                }
+                let mut step_cfg = cfg.clone();
+                step_cfg.skip_post_sleep = true;
+                let res = Box::pin(execute_tool(
+                    tool,
+                    step_args,
+                    step_cfg,
+                    Arc::clone(&session),
+                ))
+                .await;
+                if res.is_error {
+                    let msg = res
+                        .content
+                        .iter()
+                        .filter_map(|c| match c {
+                            DesktopContent::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return DesktopToolResult {
+                        content: vec![DesktopContent::Text(format!(
+                            "Batch failed at step {} (`{tool}`, completed_steps={completed_steps}): {msg}",
+                            idx + 1
+                        ))],
+                        is_error: true,
+                        structured_content: Some(json!({
+                            "completed_steps": completed_steps,
+                            "failed_step": idx + 1,
+                            "failed_tool": tool,
+                        })),
+                    };
+                }
+                if let Some(sc) = res.structured_content.as_ref() {
+                    if let Some(wid) = sc.get("window_id").and_then(|v| v.as_i64()) {
+                        if wid > 0 {
+                            last_wid = Some(wid);
+                        }
+                    }
+                }
+                completed_steps += 1;
+            }
+            #[cfg(target_os = "windows")]
+            drop(monitor);
+
+            if !include_state_after || (last_app.is_empty() && last_wid.is_none()) {
+                return DesktopToolResult {
+                    content: vec![DesktopContent::Text(format!(
+                        "Completed {completed_steps} batch step(s)."
+                    ))],
+                    is_error: false,
+                    structured_content: Some(json!({
+                        "completed_steps": completed_steps,
+                        "window_id": last_wid,
+                    })),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let state_params = GetStateParams {
+                app: last_app,
+                window_id: last_wid,
+                include_ax: true,
+                include_screenshot: include_screenshot_after,
+                text_limit: TextLimit::Default500,
+                max_tree_nodes: 1200,
+                max_tree_depth: 64,
+                max_image_edge: cfg.default_max_image_edge,
+                image_format: ImageFormat::Jpeg,
+                max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                region: None,
+                since_tree_hash: None,
+                since_image_hash: None,
+                only_if_changed: false,
+                private_window_only: false,
+                interactive_only: false,
+            };
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::get_app_state(&state_params, &s2)).await {
+                Ok(Ok(snap)) => {
+                    let mut out = snapshot_to_result(snap, None);
+                    if let Some(DesktopContent::Text(ref mut t)) = out.content.first_mut() {
+                        *t = format!("Completed {completed_steps} batch step(s).\n\n{t}");
+                    }
+                    out
+                }
+                Ok(Err(e)) => DesktopToolResult {
+                    content: vec![DesktopContent::Text(format!(
+                        "Completed {completed_steps} batch step(s) (post-batch state unavailable: {}).",
+                        e.message
+                    ))],
+                    is_error: false,
+                    structured_content: Some(json!({
+                        "completed_steps": completed_steps,
+                        "window_id": last_wid,
+                    })),
+                },
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
         }
@@ -1462,28 +2174,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_16_tools_have_strict_object_schemas_and_global_default_on() {
+    fn all_19_tools_have_strict_object_schemas_and_global_default_on() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 19);
         for d in defs {
             assert_eq!(d.input_schema["type"], "object");
             assert_eq!(d.input_schema["additionalProperties"], false);
             assert!(!d.description.trim().is_empty());
         }
         let os_defs = tool_definitions();
-        #[cfg(target_os = "windows")]
-        assert_eq!(os_defs.len(), 16);
-        #[cfg(target_os = "linux")]
-        assert_eq!(os_defs.len(), 13);
-        #[cfg(target_os = "macos")]
-        assert_eq!(os_defs.len(), 11);
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        assert_eq!(os_defs.len(), 19);
 
         let default_cfg = DesktopConfig::from_env_map(&std::collections::BTreeMap::new());
         assert!(default_cfg.allow_global_input);
+        assert!(!default_cfg.safety_gate);
         let mut disabled_map = std::collections::BTreeMap::new();
         disabled_map.insert("WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT".into(), "0".into());
+        disabled_map.insert("WAYSTONE_DESKTOP_SAFETY_GATE".into(), "1".into());
         let disabled_cfg = DesktopConfig::from_env_map(&disabled_map);
         assert!(!disabled_cfg.allow_global_input);
+        assert!(disabled_cfg.safety_gate);
+    }
+
+    #[tokio::test]
+    async fn batch_actions_validation_and_annotate_clear_work() {
+        let svc_session = Arc::new(SessionStore::new());
+        let cfg = DesktopConfig::default();
+
+        let empty_batch = execute_tool(
+            "batch_actions",
+            json!({"app": "Notepad", "steps": []}),
+            cfg.clone(),
+            Arc::clone(&svc_session),
+        )
+        .await;
+        assert!(empty_batch.is_error);
+        assert_eq!(empty_batch.structured_content.unwrap()["code"], "INVALID_ARGS");
+
+        let bad_tool = execute_tool(
+            "batch_actions",
+            json!({"app": "Notepad", "steps": [{"tool": "capture_screen", "args": {}}]}),
+            cfg.clone(),
+            Arc::clone(&svc_session),
+        )
+        .await;
+        assert!(bad_tool.is_error);
+        assert_eq!(bad_tool.structured_content.unwrap()["code"], "INVALID_ARGS");
+
+        let wait_only = execute_tool(
+            "batch_actions",
+            json!({"steps": [{"tool": "wait", "ms": 15}], "include_state_after": false}),
+            cfg.clone(),
+            Arc::clone(&svc_session),
+        )
+        .await;
+        assert!(!wait_only.is_error);
+        assert_eq!(wait_only.structured_content.unwrap()["completed_steps"], 1);
+
+        let clear_res = execute_tool(
+            "annotate_screen",
+            json!({"action": "clear"}),
+            cfg,
+            svc_session,
+        )
+        .await;
+        assert!(!clear_res.is_error);
     }
 
     #[tokio::test]
@@ -1653,5 +2409,16 @@ mod tests {
         } else {
             assert_eq!(cap_res.content.len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn get_app_state_exposes_interactive_only_and_worker_reuses_thread() {
+        let defs = all_tool_definitions();
+        let get_state = defs.iter().find(|d| d.name == "get_app_state").unwrap();
+        assert!(get_state.input_schema["properties"].get("interactive_only").is_some());
+
+        let t1 = run_desktop_blocking(|| std::thread::current().id()).await.unwrap();
+        let t2 = run_desktop_blocking(|| std::thread::current().id()).await.unwrap();
+        assert_eq!(t1, t2);
     }
 }

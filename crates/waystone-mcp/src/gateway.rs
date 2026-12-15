@@ -59,7 +59,7 @@ pub fn is_write_or_destructive_tool(tool_name: &str) -> bool {
         "clear", "reset", "destroy", "kill", "close", "draft", "compose", "reply",
         "forward", "share", "grant", "set", "add", "execute", "exec", "eval", "click",
         "type", "fill", "submit", "navigate", "upload", "press", "drag", "scroll", "perform",
-        "focus",
+        "focus", "hover", "batch",
     ];
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -5225,6 +5225,7 @@ for line in sys.stdin:
         assert!(disabled_call.is_error);
 
         let expected_dp_count = waystone_desktop::tools::tool_definitions().len();
+        assert_eq!(expected_dp_count, 19);
 
         // Enable desktop-pilot -> supported tools indexed immediately in SQLite.
         gw.set_plugin_enabled("desktop-pilot", true).await.unwrap();
@@ -5314,6 +5315,8 @@ for line in sys.stdin:
         gw.set_plugin_read_only("desktop-pilot", true).unwrap();
         for action in [
             "click",
+            "hover",
+            "batch_actions",
             "press_key",
             "scroll",
             "drag",
@@ -5337,6 +5340,7 @@ for line in sys.stdin:
             "get_app_state",
             "query_elements",
             "wait_for_state",
+            "annotate_screen",
         ] {
             assert!(
                 gw.is_tool_blocked("desktop-pilot", obs).is_none(),

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -124,6 +124,10 @@ pub struct ImageMeta {
     #[serde(default)]
     pub is_region: bool,
     pub mime_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_hash: String,
+    #[serde(skip, default)]
+    pub patch_grid: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +149,8 @@ pub struct AppSnapshot {
     pub visited_nodes: usize,
     pub note: Option<String>,
     pub captured_at: Instant,
+    pub unchanged: bool,
+    pub ax_delta_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,6 +159,7 @@ pub enum CoordSpace {
     Window,
     Screenshot,
     Screen,
+    Normalized,
 }
 
 impl CoordSpace {
@@ -164,8 +171,9 @@ impl CoordSpace {
             "window" => Ok(Self::Window),
             "screenshot" => Ok(Self::Screenshot),
             "screen" => Ok(Self::Screen),
+            "normalized" => Ok(Self::Normalized),
             other => Err(DesktopError::invalid_args(format!(
-                "Invalid coord_space `{other}` (expected `window`, `screenshot`, or `screen`)"
+                "Invalid coord_space `{other}` (expected `window`, `screenshot`, `screen`, or `normalized`)"
             ))),
         }
     }
@@ -398,22 +406,222 @@ pub fn redact_if_password(value: &str, is_password: bool) -> String {
     if is_password {
         "[REDACTED]".to_string()
     } else {
-        value.to_string()
+        redact_secrets_in_text(value).into_owned()
     }
 }
 
-/// Short 8-hex-char SHA-256 digest of an element name for stable re-identification.
+fn is_tok_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+/// Linear-time zero-alloc-fast-path scrubber for accidental API keys, bearer tokens, JWTs,
+/// and URL credentials that may appear in accessibility labels or field values.
+pub fn redact_secrets_in_text(input: &str) -> Cow<'_, str> {
+    if input.len() < 12 {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    let mut copied_up_to = 0usize;
+
+    while i < bytes.len() {
+        let rem = &bytes[i..];
+        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+
+        // 1. URL credentials: scheme://user:pass@host
+        if rem.starts_with(b"://") {
+            let mut j = i + 3;
+            let mut at_pos = None;
+            let mut colon_pos = None;
+            while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+                if bytes[j] == b':' && colon_pos.is_none() {
+                    colon_pos = Some(j);
+                } else if bytes[j] == b'@' {
+                    at_pos = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let (Some(c), Some(a)) = (colon_pos, at_pos) {
+                if c > i + 3 && a > c + 1 {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[copied_up_to..i + 3]);
+                    buf.push_str("[REDACTED]");
+                    buf.push_str(&input[a..a + 1]);
+                    i = a + 1;
+                    copied_up_to = i;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Bearer / Basic <token>
+        if at_word_start && (rem.len() >= 7) {
+            let scheme_len = if rem.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"bearer"))
+                && bytes.get(i + 6).is_some_and(|b| b.is_ascii_whitespace())
+            {
+                Some(6)
+            } else if rem.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"basic"))
+                && bytes.get(i + 5).is_some_and(|b| b.is_ascii_whitespace())
+            {
+                Some(5)
+            } else {
+                None
+            };
+            if let Some(slen) = scheme_len {
+                let mut ws = i + slen;
+                while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                    ws += 1;
+                }
+                let mut end = ws;
+                while end < bytes.len() && is_tok_char(bytes[end]) {
+                    end += 1;
+                }
+                if end.saturating_sub(ws) >= 8 {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[copied_up_to..ws]);
+                    buf.push_str("[REDACTED]");
+                    i = end;
+                    copied_up_to = i;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Prefixed API keys & JWTs
+        if at_word_start {
+            let mut matched_len = 0usize;
+            if rem.starts_with(b"sk-") || rem.starts_with(b"vck_") {
+                let mut end = i + 3;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-') {
+                    end += 1;
+                }
+                let min_len = if rem.starts_with(b"vck_") { 20 } else { 15 };
+                if end - i >= min_len {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"AIza") {
+                let mut end = i + 4;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-') {
+                    end += 1;
+                }
+                if end - i >= 34 {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"ghp_")
+                || rem.starts_with(b"gho_")
+                || rem.starts_with(b"ghu_")
+                || rem.starts_with(b"ghs_")
+                || rem.starts_with(b"ghr_")
+            {
+                let mut end = i + 4;
+                while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                if end - i >= 24 {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"xoxb-")
+                || rem.starts_with(b"xoxp-")
+                || rem.starts_with(b"xoxa-")
+                || rem.starts_with(b"xoxr-")
+                || rem.starts_with(b"xoxs-")
+            {
+                let mut end = i + 5;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+                    end += 1;
+                }
+                if end - i >= 17 {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"eyJ") {
+                let mut end = i + 3;
+                let mut dots = 0usize;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-' || bytes[end] == b'.')
+                {
+                    if bytes[end] == b'.' {
+                        dots += 1;
+                    }
+                    end += 1;
+                }
+                if dots == 2 && end - i >= 24 {
+                    matched_len = end - i;
+                }
+            }
+
+            if matched_len > 0 {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[copied_up_to..i]);
+                buf.push_str("[REDACTED]");
+                i += matched_len;
+                copied_up_to = i;
+                continue;
+            }
+        }
+
+        // Advance by one UTF-8 char
+        let ch_len = input[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[copied_up_to..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+/// Computes a compact 1-line AX delta summary between two element snapshots.
+pub fn compute_ax_delta_summary(prev: &[ElementRecord], curr: &[ElementRecord]) -> String {
+    use std::collections::HashMap;
+    let mut prev_map: HashMap<&str, &ElementRecord> = HashMap::with_capacity(prev.len());
+    for e in prev {
+        if !e.element_id.is_empty() {
+            prev_map.insert(e.element_id.as_str(), e);
+        }
+    }
+    let mut curr_map: HashMap<&str, &ElementRecord> = HashMap::with_capacity(curr.len());
+    for e in curr {
+        if !e.element_id.is_empty() {
+            curr_map.insert(e.element_id.as_str(), e);
+        }
+    }
+    let mut added = 0usize;
+    let mut changed = 0usize;
+    for (id, c) in &curr_map {
+        match prev_map.get(id) {
+            None => added += 1,
+            Some(p) => {
+                if p.value != c.value || p.toggle_state != c.toggle_state || p.is_enabled != c.is_enabled {
+                    changed += 1;
+                }
+            }
+        }
+    }
+    let removed = prev_map.keys().filter(|id| !curr_map.contains_key(*id)).count();
+    if added == 0 && removed == 0 && changed == 0 {
+        "no structural changes".to_string()
+    } else {
+        format!("+{added} added, -{removed} removed, ~{changed} changed")
+    }
+}
+
+/// Short 8-hex-char FNV-1a digest of an element name for stable re-identification.
 pub fn name_digest(name: &str) -> String {
     if name.is_empty() {
         return String::new();
     }
-    let mut hasher = Sha256::new();
-    hasher.update(name.as_bytes());
-    let digest = hasher.finalize();
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    )
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let folded = ((h >> 32) ^ h) as u32;
+    format!("{folded:08x}")
 }
 
 /// Stable logical element identifier that survives layout shifts and UIA runtime_id
@@ -462,13 +670,75 @@ pub fn is_prunable_wrapper(
     )
 }
 
+/// Returns true for leaf static text nodes that duplicate their parent control's accessible label.
+pub fn is_redundant_child_text(
+    role: &str,
+    name: &str,
+    value: Option<&str>,
+    actions: &[String],
+    is_focused: bool,
+    parent_name: &str,
+) -> bool {
+    !is_focused
+        && actions.is_empty()
+        && value.unwrap_or("").is_empty()
+        && !parent_name.is_empty()
+        && matches!(role, "Text" | "AXStaticText")
+        && name.trim() == parent_name.trim()
+}
+
+/// Returns true for interactive, editable, selectable, or focused controls (used by `interactive_only`).
+pub fn is_interactive_or_stateful(
+    role: &str,
+    actions: &[String],
+    value: Option<&str>,
+    is_focused: bool,
+) -> bool {
+    is_focused
+        || !actions.is_empty()
+        || value.is_some_and(|v| !v.is_empty())
+        || matches!(
+            role,
+            "Button"
+                | "Edit"
+                | "CheckBox"
+                | "RadioButton"
+                | "ComboBox"
+                | "ListItem"
+                | "MenuItem"
+                | "TabItem"
+                | "Hyperlink"
+                | "Link"
+                | "Slider"
+                | "Spinner"
+                | "SplitButton"
+                | "TreeItem"
+                | "DataItem"
+                | "Terminal"
+                | "AXButton"
+                | "AXTextField"
+                | "AXTextArea"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXPopUpButton"
+                | "AXComboBox"
+                | "AXMenuItem"
+                | "AXLink"
+                | "AXSlider"
+        )
+}
+
 /// Formats one compact AX tree line for an element.
 pub fn format_element_line(depth: usize, rec: &ElementRecord, window_bounds: Rect) -> String {
     let indent = "  ".repeat(depth);
     let mut line = format!("{indent}[{}] {}", rec.index, rec.role);
     if !rec.name.is_empty() {
-        let clean = rec.name.replace(['\r', '\n'], " ");
-        line.push_str(&format!(" \"{clean}\""));
+        if rec.name.contains(['\r', '\n']) {
+            let clean = rec.name.replace(['\r', '\n'], " ");
+            line.push_str(&format!(" \"{clean}\""));
+        } else {
+            line.push_str(&format!(" \"{}\"", rec.name));
+        }
     }
     if let Some(ref val) = rec.value {
         let shown = redact_if_password(val, rec.is_password).replace(['\r', '\n'], " ");
@@ -514,7 +784,7 @@ pub fn format_snapshot_header(snap: &AppSnapshot) -> String {
         _ => String::new(),
     };
     out.push_str(&format!(
-        "App: {} (PID {})\nWindow: [{}] \"{}\" {{x:{:.0}, y:{:.0}, w:{:.0}, h:{:.0}}}{display_suffix} (tree bounds are window-local px)\n",
+        "App: {} (PID {})\nWindow: [{}] \"{}\" {{x:{:.0}, y:{:.0}, w:{:.0}, h:{:.0}}}{display_suffix} TreeHash:{:016x} (tree bounds are window-local px)\n",
         snap.app_name,
         snap.pid,
         snap.window.window_id,
@@ -523,7 +793,20 @@ pub fn format_snapshot_header(snap: &AppSnapshot) -> String {
         snap.window.bounds.y,
         snap.window.bounds.width,
         snap.window.bounds.height,
+        snap.tree_hash,
     ));
+    if snap.unchanged {
+        out.push_str(&format!(
+            "Unchanged: true (tree_hash={:016x})\n",
+            snap.tree_hash
+        ));
+        if let Some(ref img) = snap.image_meta {
+            if !img.image_hash.is_empty() {
+                out.push_str(&format!("ImageHash: {}\n", img.image_hash));
+            }
+        }
+        return out;
+    }
     if let Some(ref img) = snap.image_meta {
         let budget_note = if img.budget_scaled && img.max_image_bytes > 0 {
             format!(", downscaled to fit max_image_bytes={}", img.max_image_bytes)
@@ -535,9 +818,14 @@ pub fn format_snapshot_header(snap: &AppSnapshot) -> String {
         } else {
             format!(" [{}]", img.screenshot_id)
         };
+        let hash_tag = if img.image_hash.is_empty() {
+            String::new()
+        } else {
+            format!(", hash:{}", img.image_hash)
+        };
         let region_tag = if img.is_region { "region crop, " } else { "" };
         out.push_str(&format!(
-            "Screenshot{id_tag}: {}x{} {} ({region_tag}offset:{:.0},{:.0}, scale_x:{:.3}, scale_y:{:.3}, {} bytes{budget_note})\n",
+            "Screenshot{id_tag}: {}x{} {} ({region_tag}offset:{:.0},{:.0}, scale_x:{:.3}, scale_y:{:.3}, {} bytes{hash_tag}{budget_note})\n",
             img.width,
             img.height,
             img.mime_type,
@@ -547,6 +835,9 @@ pub fn format_snapshot_header(snap: &AppSnapshot) -> String {
             img.scale_y,
             img.raw_bytes
         ));
+    }
+    if let Some(ref delta) = snap.ax_delta_summary {
+        out.push_str(&format!("Delta: {delta}\n"));
     }
     if let Some(ref focus) = snap.focused_summary {
         out.push_str(&format!("Focused: {focus}\n"));
@@ -655,5 +946,28 @@ mod tests {
         };
         let line = format_element_line(1, &rec, win);
         assert_eq!(line, "  [3] Button \"Save\" {10,20,80,30} [invoke]");
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_tokens_and_preserves_normal_text() {
+        assert_eq!(
+            redact_secrets_in_text("Key: sk-proj-abc1234567890xyz"),
+            "Key: [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets_in_text("Auth Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456"),
+            "Auth Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets_in_text("https://alice:s3cr3tpass@example.com/api"),
+            "https://[REDACTED]@example.com/api"
+        );
+        let clean_ok = redact_secrets_in_text("Save & Continue (12 items)");
+        assert!(matches!(clean_ok, Cow::Borrowed(_)));
+        assert_eq!(clean_ok, "Save & Continue (12 items)");
+        assert_eq!(CoordSpace::parse(Some("normalized")).unwrap(), CoordSpace::Normalized);
+        assert_eq!(name_digest("Save").len(), 8);
+        assert!(is_redundant_child_text("Text", "Save", None, &[], false, "Save"));
+        assert!(!is_redundant_child_text("Button", "Save", None, &[], false, "Save"));
     }
 }

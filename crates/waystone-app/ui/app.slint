@@ -461,6 +461,7 @@ component PluginConfigDrawer inherits Rectangle {
     in property <bool> is-filesystem;
     in property <bool> is-desktop-pilot: false;
     in-out property <bool> desktop-global-input: true;
+    in-out property <bool> desktop-safety-gate: false;
     in-out property <string> oauth-client-id-input;
     in-out property <string> oauth-client-secret-input;
     in-out property <string> google-json-input;
@@ -489,6 +490,7 @@ component PluginConfigDrawer inherits Rectangle {
     callback close-clicked();
     callback open-url-clicked(string);
     callback toggle-desktop-global-input(bool);
+    callback toggle-desktop-safety-gate(bool);
 
     property <bool> compact-config: root.window-width < 880px;
 
@@ -827,6 +829,19 @@ component PluginConfigDrawer inherits Rectangle {
                     text: Tr.zh-hk
                         ? "允許將視窗帶到最前、執行座標點擊及發送快捷鍵（如 Ctrl+L）。變更會立即生效，無須重新啟動。"
                         : "Allows foreground window activation, coordinate/fallback clicks, and keyboard shortcuts (e.g. Ctrl+L). Takes effect immediately without restarting.";
+                    font-size: 11px;
+                    color: root.text-muted;
+                    wrap: word-wrap;
+                }
+                Switch {
+                    checked <=> root.desktop-safety-gate;
+                    text: Tr.zh-hk ? "啟用確定性安全閘門 (Safety Gate)" : "Deterministic Safety Gate";
+                    toggled => { root.toggle-desktop-safety-gate(self.checked); }
+                }
+                Text {
+                    text: Tr.zh-hk
+                        ? "攔截混淆的破壞性終端指令，並要求高風險捷徑與操作傳入 confirm: true。變更會立即生效。"
+                        : "Blocks obfuscated destructive terminal commands and requires confirm: true on risky shortcuts/targets. Takes effect immediately.";
                     font-size: 11px;
                     color: root.text-muted;
                     wrap: word-wrap;
@@ -1385,6 +1400,7 @@ component PluginAuthActions inherits VerticalLayout {
     callback sign-out-plugin-oauth(string);
     callback open-plugin-config(string);
     callback toggle-desktop-global-input(bool);
+    callback toggle-desktop-safety-gate(bool);
 
     property <bool> split-oauth: root.ultra-compact && root.is-my-catalog && root.p.requires-oauth && root.p.oauth-signed-in;
 
@@ -1711,6 +1727,7 @@ component PluginServerCard inherits Rectangle {
     callback sign-out-plugin-oauth(string);
     callback open-plugin-config(string);
     callback toggle-desktop-global-input(bool);
+    callback toggle-desktop-safety-gate(bool);
     callback refresh-plugin-tools(string);
     callback inspect-plugin-tools(string);
     callback open-skill-link(string);
@@ -2435,6 +2452,7 @@ export component WaystoneWindow inherits Window {
     in-out property <bool> selected-plugin-is-filesystem: false;
     in-out property <bool> selected-plugin-is-desktop-pilot: false;
     in-out property <bool> selected-plugin-desktop-global-input: true;
+    in-out property <bool> selected-plugin-desktop-safety-gate: false;
     in-out property <string> selected-plugin-oauth-client-id: "";
     in-out property <string> selected-plugin-oauth-client-secret: "";
     in-out property <string> selected-plugin-google-json-input: "";
@@ -2571,6 +2589,7 @@ export component WaystoneWindow inherits Window {
     callback sign-out-plugin-oauth(string);
     callback open-plugin-config(string);
     callback toggle-desktop-global-input(bool);
+    callback toggle-desktop-safety-gate(bool);
     callback save-plugin-config(string, string, string, string, string, string, string, bool);
     callback confirm-plugin-auth-add(string);
     callback configure-plugin-auth-add(string);
@@ -2969,6 +2988,8 @@ export component WaystoneWindow inherits Window {
                     is-desktop-pilot: root.selected-plugin-is-desktop-pilot;
                     desktop-global-input <=> root.selected-plugin-desktop-global-input;
                     toggle-desktop-global-input(en) => { root.toggle-desktop-global-input(en); }
+                    desktop-safety-gate <=> root.selected-plugin-desktop-safety-gate;
+                    toggle-desktop-safety-gate(en) => { root.toggle-desktop-safety-gate(en); }
                     oauth-client-id-input <=> root.selected-plugin-oauth-client-id;
                     oauth-client-secret-input <=> root.selected-plugin-oauth-client-secret;
                     google-json-input <=> root.selected-plugin-google-json-input;

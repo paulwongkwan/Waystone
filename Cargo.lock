@@ -6523,13 +6523,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "image",
+ "libc",
  "png 0.17.16",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "windows 0.58.0",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]

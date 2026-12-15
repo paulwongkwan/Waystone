@@ -2058,6 +2058,53 @@ pub fn run_gui(
             }
         });
     }
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_desktop_safety_gate(move |enabled| {
+            let Some(w) = ui_weak.upgrade() else { return };
+            let zh_hk = is_zh_hk(&gw.config_snapshot().language);
+            let res = gw.update_config(|cfg| {
+                let entry = cfg.plugins.entry("desktop-pilot".to_string()).or_default();
+                entry.env.insert(
+                    "WAYSTONE_DESKTOP_SAFETY_GATE".to_string(),
+                    if enabled { "1" } else { "0" }.to_string(),
+                );
+            });
+            match res {
+                Ok(_) => {
+                    w.set_selected_plugin_desktop_safety_gate(enabled);
+                    w.set_banner_is_error(false);
+                    w.set_status_banner(
+                        if zh_hk {
+                            if enabled {
+                                "已啟用 Desktop Pilot 確定性安全閘門（立即生效）"
+                            } else {
+                                "已停用 Desktop Pilot 確定性安全閘門（立即生效）"
+                            }
+                        } else if enabled {
+                            "Desktop Pilot Deterministic Safety Gate enabled (active immediately)"
+                        } else {
+                            "Desktop Pilot Deterministic Safety Gate disabled (active immediately)"
+                        }
+                        .into(),
+                    );
+                }
+                Err(e) => {
+                    w.set_selected_plugin_desktop_safety_gate(!enabled);
+                    w.set_banner_is_error(true);
+                    w.set_status_banner(
+                        if zh_hk {
+                            format!("無法儲存 Desktop Pilot 設定：{e}")
+                        } else {
+                            format!("Failed to save Desktop Pilot setting: {e}")
+                        }
+                        .into(),
+                    );
+                }
+            }
+        });
+    }
 
     {
         let gw = Arc::clone(&gateway);
@@ -3637,9 +3684,22 @@ fn open_plugin_config_drawer(
             )
         })
         .unwrap_or(true);
+    let desktop_safety_gate = gw
+        .config_snapshot()
+        .plugins
+        .get("desktop-pilot")
+        .and_then(|p| p.env.get("WAYSTONE_DESKTOP_SAFETY_GATE"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
     w.set_selected_plugin_is_filesystem(pid == "filesystem");
     w.set_selected_plugin_is_desktop_pilot(pid == "desktop-pilot");
     w.set_selected_plugin_desktop_global_input(desktop_global_input);
+    w.set_selected_plugin_desktop_safety_gate(desktop_safety_gate);
     w.set_selected_plugin_oauth_client_id(existing_oauth_cid.into());
     w.set_selected_plugin_oauth_client_secret("".into());
     w.set_selected_plugin_secret_input("".into());

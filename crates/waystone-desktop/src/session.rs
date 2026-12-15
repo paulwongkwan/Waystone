@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model::{CoordSpace, DesktopError, ElementRecord, ImageMeta, Rect};
@@ -15,11 +15,13 @@ pub struct CachedAppState {
     pub pid: u32,
     pub window_id: i64,
     pub window_bounds: Rect,
-    pub image_meta: Option<ImageMeta>,
-    pub elements: Vec<ElementRecord>,
+    pub image_meta: Option<Arc<ImageMeta>>,
+    pub elements: Arc<Vec<ElementRecord>>,
     pub tree_hash: u64,
     pub ax_valid: bool,
     pub updated_at: Instant,
+    pub process_start_time: Option<u64>,
+    pub last_unverified_action_sig: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -122,7 +124,7 @@ impl SessionStore {
         if let Some(wid) = target_wid {
             if let Some(entry) = inner.by_window.get_mut(&wid) {
                 entry.ax_valid = false;
-                entry.elements.clear();
+                entry.elements = std::sync::Arc::new(Vec::new());
             }
         }
     }
@@ -134,7 +136,7 @@ impl SessionStore {
         _app: &str,
         window_id: i64,
         bounds: Rect,
-        image_meta: Option<ImageMeta>,
+        image_meta: Option<std::sync::Arc<ImageMeta>>,
     ) -> bool {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,6 +209,32 @@ impl SessionStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.by_window.clear();
         inner.last_window_by_app.clear();
+    }
+
+    pub fn get_fresh_tree_hash(&self, window_id: i64, max_age: Duration) -> Option<u64> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.by_window.get(&window_id)?;
+        if entry.ax_valid && entry.tree_hash != 0 && entry.updated_at.elapsed() <= max_age {
+            Some(entry.tree_hash)
+        } else {
+            None
+        }
+    }
+
+    /// Records the last action signature for `window_id` when no visible state change occurred.
+    /// Returns `true` if `sig` matches the previous unverified no-effect signature (duplicate retry).
+    pub fn record_action_outcome(&self, window_id: i64, sig: String, changed: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = inner.by_window.get_mut(&window_id) else {
+            return false;
+        };
+        if changed {
+            entry.last_unverified_action_sig = None;
+            return false;
+        }
+        let is_dup = entry.last_unverified_action_sig.as_deref() == Some(sig.as_str());
+        entry.last_unverified_action_sig = Some(sig);
+        is_dup
     }
 
     fn prune_expired_locked(inner: &mut StoreInner, now: Instant) {
@@ -282,6 +310,36 @@ pub fn resolve_point_to_screen(
             }
             Ok(screenshot_to_screen_point(x, y, bounds, Some(meta)))
         }
+        CoordSpace::Normalized => {
+            if !(0.0..=1000.0).contains(&x) || !(0.0..=1000.0).contains(&y) {
+                return Err(DesktopError::invalid_args(format!(
+                    "Normalized coordinate ({x:.1}, {y:.1}) must be within 0..=1000"
+                )));
+            }
+            let nx = x / 1000.0;
+            let ny = y / 1000.0;
+            if let Some(sid) = screenshot_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let meta = image_meta.ok_or_else(|| {
+                    DesktopError::state_unavailable(
+                        "No cached screenshot for `screenshot_id` with `coord_space: \"normalized\"`.",
+                    )
+                })?;
+                if meta.screenshot_id != sid {
+                    return Err(DesktopError::stale(format!(
+                        "Screenshot id `{sid}` does not match latest screenshot `{}` for this window.",
+                        meta.screenshot_id
+                    )));
+                }
+                let region_w = meta.width as f64 * meta.scale_x.max(0.01);
+                let region_h = meta.height as f64 * meta.scale_y.max(0.01);
+                Ok((
+                    bounds.x + meta.offset_x + nx * region_w,
+                    bounds.y + meta.offset_y + ny * region_h,
+                ))
+            } else {
+                Ok((bounds.x + nx * bounds.width, bounds.y + ny * bounds.height))
+            }
+        }
     }
 }
 
@@ -315,7 +373,7 @@ mod tests {
                 width: 1920.0,
                 height: 1080.0,
             },
-            image_meta: Some(ImageMeta {
+            image_meta: Some(Arc::new(ImageMeta {
                 width: 960,
                 height: 540,
                 scale_x: 2.0,
@@ -328,11 +386,15 @@ mod tests {
                 screenshot_id: "ss-1".into(),
                 is_region: false,
                 mime_type: "image/jpeg".into(),
-            }),
-            elements: Vec::new(),
+                image_hash: String::new(),
+                patch_grid: Vec::new(),
+            })),
+            elements: Arc::new(Vec::new()),
             tree_hash: 0,
             ax_valid: true,
             updated_at: now,
+            process_start_time: None,
+            last_unverified_action_sig: None,
         }
     }
 
@@ -368,7 +430,7 @@ mod tests {
         let now = Instant::now();
         let mut s1 = dummy_state("chrome", 100, now);
         s1.window_id = 1001;
-        s1.elements = vec![ElementRecord {
+        s1.elements = Arc::new(vec![ElementRecord {
             index: 1,
             element_id: "aid:Edit:first".into(),
             runtime_id: vec![],
@@ -386,10 +448,10 @@ mod tests {
             window_hwnd: 1001,
             bounds: None,
             actions: vec![],
-        }];
+        }]);
         let mut s2 = dummy_state("chrome", 200, now);
         s2.window_id = 2002;
-        s2.elements = vec![ElementRecord {
+        s2.elements = Arc::new(vec![ElementRecord {
             index: 1,
             element_id: "aid:Edit:second".into(),
             runtime_id: vec![],
@@ -407,7 +469,7 @@ mod tests {
             window_hwnd: 2002,
             bounds: None,
             actions: vec![],
-        }];
+        }]);
         store.put_ax_snapshot(s1);
         store.put_ax_snapshot(s2);
 
@@ -442,6 +504,8 @@ mod tests {
             screenshot_id: "ss-10".into(),
             is_region: false,
             mime_type: "image/png".into(),
+            image_hash: String::new(),
+            patch_grid: Vec::new(),
         };
         let (sx, sy) = screenshot_to_screen_point(300.0, 150.0, bounds, Some(&meta));
         assert!((sx - 700.0).abs() < 1e-6);
@@ -460,6 +524,8 @@ mod tests {
             screenshot_id: "ss-11".into(),
             is_region: true,
             mime_type: "image/jpeg".into(),
+            image_hash: String::new(),
+            patch_grid: Vec::new(),
         };
         let (cx, cy) = screenshot_to_screen_point(50.0, 25.0, bounds, Some(&cropped_meta));
         assert!((cx - 700.0).abs() < 1e-6);
@@ -517,7 +583,7 @@ mod tests {
         let store = SessionStore::new();
         let now = Instant::now();
         let mut s1 = dummy_state("waystone", 42, now);
-        s1.elements = vec![
+        s1.elements = Arc::new(vec![
             ElementRecord {
                 index: 1,
                 element_id: "el:Window:unnamed#1".into(),
@@ -538,13 +604,12 @@ mod tests {
                 actions: vec![],
             };
             5
-        ];
+        ]);
         store.put_ax_snapshot(s1);
 
         let mut s2 = dummy_state("waystone", 42, now);
         s2.image_meta = None;
-        s2.elements = s2.elements.into_iter().take(0).collect();
-        s2.elements.push(ElementRecord {
+        s2.elements = Arc::new(vec![ElementRecord {
             index: 1,
             element_id: "el:Window:unnamed#1".into(),
             runtime_id: vec![],
@@ -562,7 +627,7 @@ mod tests {
             window_hwnd: 42,
             bounds: None,
             actions: vec![],
-        });
+        }]);
         store.put_ax_snapshot(s2);
 
         let cur = store.get("waystone").unwrap();
@@ -571,5 +636,27 @@ mod tests {
 
         assert!(store.update_screenshot_only("waystone", 42, cur.window_bounds, None));
         assert_eq!(store.get("waystone").unwrap().elements.len(), 1);
+    }
+
+    #[test]
+    fn normalized_coords_and_duplicate_action_tracking_work() {
+        let bounds = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 2000.0,
+            height: 1000.0,
+        };
+        let (sx, sy) = resolve_point_to_screen(500.0, 250.0, CoordSpace::Normalized, None, bounds, None).unwrap();
+        assert!((sx - 1100.0).abs() < 1e-6);
+        assert!((sy - 300.0).abs() < 1e-6);
+
+        assert!(resolve_point_to_screen(1001.0, 10.0, CoordSpace::Normalized, None, bounds, None).is_err());
+
+        let store = SessionStore::new();
+        store.put(dummy_state("app", 77, Instant::now()));
+        assert!(!store.record_action_outcome(77, "click:10,20".into(), false));
+        assert!(store.record_action_outcome(77, "click:10,20".into(), false));
+        assert!(!store.record_action_outcome(77, "click:10,20".into(), true));
+        assert!(!store.record_action_outcome(77, "click:10,20".into(), false));
     }
 }

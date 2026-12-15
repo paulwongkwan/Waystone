@@ -1,16 +1,22 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{BSTR, VARIANT};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Foundation::{
+    BOOL, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK,
+    WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
     GetDC, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR,
-    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, SRCCOPY,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -21,62 +27,82 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
-    IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
-    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope,
-    TreeScope_Children, TreeScope_Element, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
-    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_IsRangeValuePatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
-    UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_RangeValuePatternId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
-    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationRangeValuePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope, TreeScope_Children,
+    TreeScope_Descendants, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId,
+    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsLegacyIAccessiblePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsRangeValuePatternAvailablePropertyId,
+    UIA_IsScrollPatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_RuntimeIdPropertyId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
     UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_SHIFT,
-    VK_TAB,
+    GetAsyncKeyState, GetKeyboardLayout, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD,
+    INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, ChildWindowFromPointEx, EnumWindows, GetClassNameW,
-    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PeekMessageW, PostMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, WindowFromPoint, ASFW_ANY,
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, GUITHREADINFO, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST,
-    MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, ChildWindowFromPointEx,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, EnumChildWindows,
+    EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PeekMessageW, PostMessageW, PostThreadMessageW,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, SwitchToThisWindow, TranslateMessage, UnhookWindowsHookEx,
+    UpdateLayeredWindow, WindowFromPoint, ASFW_ANY, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, GA_ROOT,
+    GUITHREADINFO, GW_OWNER, HC_ACTION, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CHAR,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::backend::{
-    ClickParams, DesktopConfig, DragParams, FocusWindowParams, GetStateParams, PressKeyParams,
-    QueryParams, QueryResult, ScrollParams, SecondaryActionParams, SetValueParams, TypeTextParams,
+    AnnotateAction, AnnotateParams, ClickParams, DesktopConfig, DragParams, FocusWindowParams,
+    GetStateParams, HoverParams, PressKeyParams, QueryParams, QueryResult, ScrollParams,
+    SecondaryActionParams, SetValueParams, TypeTextParams,
 };
-use crate::image_enc::{capture_to_encoded_image, ImageFormat};
+use crate::image_enc::{
+    capture_slice_to_encoded_image, capture_to_encoded_image, patch_cell_matches, ImageFormat,
+};
 use crate::keys::{parse_key_spec, to_windows_vk, KeyCode, Modifier};
 use crate::model::{
-    compute_logical_element_id, format_element_line, hash_tree_text, is_prunable_wrapper,
-    limit_text, name_digest, ActionReceipt, AppInfo, AppSnapshot, DeliveryStatus, DesktopError,
-    DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect, TextLimit, WindowInfo,
+    compute_ax_delta_summary, compute_logical_element_id, format_element_line, hash_tree_text,
+    is_interactive_or_stateful, is_prunable_wrapper, is_redundant_child_text, limit_text,
+    name_digest, redact_secrets_in_text, ActionReceipt, AppInfo, AppSnapshot, CoordSpace,
+    DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect,
+    TextLimit, WindowInfo,
 };
+use crate::overlay_render::ResolvedAnnotation;
+use crate::safety::{self, ArbiterDecision, InputArbiter, UserEvent, UserEventKind, EVENT_TAG};
 use crate::session::{resolve_point_to_screen, CachedAppState, SessionStore};
 
 const MAX_UIA_RAW_NODES: usize = 3000;
@@ -154,7 +180,9 @@ impl Drop for GdiObjGuard {
 #[derive(Debug, Clone)]
 struct RawWindow {
     hwnd: HWND,
+    uia_hwnd: HWND,
     pid: u32,
+    process_start_time: Option<u64>,
     title: String,
     class_name: String,
     exe_name: String,
@@ -200,15 +228,16 @@ fn get_class_name_str(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
-fn get_process_exe_name(pid: u32) -> (String, String) {
+fn get_process_meta(pid: u32) -> (String, String, Option<u64>) {
     if pid == 0 {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), None);
     }
-    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return (String::new(), String::new());
+    let Ok(proc_handle) = (unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid)
+    }) else {
+        return (String::new(), String::new(), None);
     };
-    let mut buf = [0u16; 512];
+    let mut buf = [0u16; 1024];
     let mut size = buf.len() as u32;
     let ok = unsafe {
         QueryFullProcessImageNameW(
@@ -218,11 +247,25 @@ fn get_process_exe_name(pid: u32) -> (String, String) {
             &mut size,
         )
     };
+    let alive = unsafe { WaitForSingleObject(proc_handle, 0) } == WAIT_TIMEOUT;
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let times_ok = alive
+        && unsafe { GetProcessTimes(proc_handle, &mut created, &mut exited, &mut kernel, &mut user) }
+            .is_ok();
     unsafe {
         let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
     }
+    let start_time = if times_ok {
+        let ticks = ((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64);
+        (ticks != 0).then_some(ticks)
+    } else {
+        None
+    };
     if ok.is_err() || size == 0 {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), start_time);
     }
     let full = String::from_utf16_lossy(&buf[..size as usize]);
     let file_name = std::path::Path::new(&full)
@@ -235,7 +278,43 @@ fn get_process_exe_name(pid: u32) -> (String, String) {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    (file_name, stem)
+    (file_name, stem, start_time)
+}
+
+fn resolve_uwp_core_window(
+    frame_hwnd: HWND,
+    frame_pid: u32,
+    frame_exe: &str,
+    class_name: &str,
+) -> (u32, HWND) {
+    if class_name != "ApplicationFrameWindow" || !frame_exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+        return (frame_pid, frame_hwnd);
+    }
+    struct ChildCtx {
+        frame_pid: u32,
+        found: Option<(u32, HWND)>,
+    }
+    unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut ChildCtx);
+        let cls = get_class_name_str(child);
+        if cls == "Windows.UI.Core.CoreWindow" {
+            let mut cpid = 0u32;
+            GetWindowThreadProcessId(child, Some(&mut cpid));
+            if cpid != 0 && cpid != ctx.frame_pid {
+                ctx.found = Some((cpid, child));
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = ChildCtx {
+        frame_pid,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumChildWindows(frame_hwnd, Some(child_proc), LPARAM(&mut ctx as *mut ChildCtx as isize));
+    }
+    ctx.found.unwrap_or((frame_pid, frame_hwnd))
 }
 
 fn is_window_cloaked(hwnd: HWND) -> bool {
@@ -253,7 +332,16 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
 
 fn get_hwnd_rect(hwnd: HWND) -> Option<Rect> {
     let mut r = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+    let got_dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut RECT).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if !got_dwm && unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
         return None;
     }
     Some(Rect {
@@ -414,6 +502,7 @@ fn enum_visible_windows() -> Vec<RawWindow> {
     struct EnumCtx {
         fg: HWND,
         displays: Vec<(isize, DisplayInfo)>,
+        pid_cache: HashMap<u32, (String, String, Option<u64>)>,
         items: Vec<RawWindow>,
     }
 
@@ -437,9 +526,23 @@ fn enum_visible_windows() -> Vec<RawWindow> {
         if !is_taskbar && !bounds.is_non_empty() {
             return BOOL(1);
         }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let (exe_name, exe_stem) = get_process_exe_name(pid);
+        let mut raw_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut raw_pid));
+        let (raw_exe_name, _, raw_st) = ctx
+            .pid_cache
+            .entry(raw_pid)
+            .or_insert_with(|| get_process_meta(raw_pid))
+            .clone();
+        let (pid, uia_hwnd) = resolve_uwp_core_window(hwnd, raw_pid, &raw_exe_name, &class_name);
+        let (exe_name, exe_stem, process_start_time) = if pid == raw_pid {
+            let entry = ctx.pid_cache.get(&raw_pid).unwrap();
+            (entry.0.clone(), entry.1.clone(), raw_st)
+        } else {
+            ctx.pid_cache
+                .entry(pid)
+                .or_insert_with(|| get_process_meta(pid))
+                .clone()
+        };
         let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
         let is_minimized = IsIconic(hwnd).as_bool();
         let is_maximized = IsZoomed(hwnd).as_bool();
@@ -459,7 +562,9 @@ fn enum_visible_windows() -> Vec<RawWindow> {
 
         ctx.items.push(RawWindow {
             hwnd,
+            uia_hwnd,
             pid,
+            process_start_time,
             title,
             class_name,
             exe_name,
@@ -481,7 +586,8 @@ fn enum_visible_windows() -> Vec<RawWindow> {
     let mut ctx = EnumCtx {
         fg,
         displays,
-        items: Vec::new(),
+        pid_cache: HashMap::with_capacity(32),
+        items: Vec::with_capacity(64),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
@@ -675,7 +781,97 @@ fn resolve_target_window_in(
     Ok(best)
 }
 
+fn inspect_single_hwnd(hwnd: HWND) -> Option<RawWindow> {
+    ensure_per_monitor_dpi_aware();
+    if unsafe { !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } || is_window_cloaked(hwnd) {
+        return None;
+    }
+    let class_name = get_class_name_str(hwnd);
+    let is_taskbar = class_name == "Shell_TrayWnd" || class_name == "Shell_SecondaryTrayWnd";
+    let bounds = get_hwnd_rect(hwnd)?;
+    if !is_taskbar && !bounds.is_non_empty() {
+        return None;
+    }
+    let title = get_window_text_str(hwnd);
+    let mut raw_pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut raw_pid)) };
+    let (raw_exe_name, raw_exe_stem, raw_st) = get_process_meta(raw_pid);
+    let (pid, uia_hwnd) = resolve_uwp_core_window(hwnd, raw_pid, &raw_exe_name, &class_name);
+    let (exe_name, exe_stem, process_start_time) = if pid == raw_pid {
+        (raw_exe_name, raw_exe_stem, raw_st)
+    } else {
+        get_process_meta(pid)
+    };
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default();
+    let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
+    let is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+    let is_focused = hwnd == unsafe { GetForegroundWindow() };
+    let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale_factor = (win_dpi > 0).then(|| (win_dpi as f64) / 96.0);
+    Some(RawWindow {
+        hwnd,
+        uia_hwnd,
+        pid,
+        process_start_time,
+        title,
+        class_name,
+        exe_name,
+        exe_stem,
+        bounds,
+        is_focused,
+        is_minimized,
+        is_maximized,
+        owner,
+        is_taskbar,
+        taskbar_label: is_taskbar.then(|| "Taskbar".to_string()),
+        display_id: None,
+        scale_factor,
+    })
+}
+
+fn enum_process_popups(target_pid: u32, main_hwnd: HWND) -> Vec<(HWND, String)> {
+    struct PopupCtx {
+        target_pid: u32,
+        main_hwnd: HWND,
+        out: Vec<(HWND, String)>,
+    }
+    unsafe extern "system" fn proc_fn(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut PopupCtx);
+        if hwnd == ctx.main_hwnd || !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != ctx.target_pid {
+            return BOOL(1);
+        }
+        if is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        let cls = get_class_name_str(hwnd);
+        if owner == ctx.main_hwnd || cls == "#32768" {
+            ctx.out.push((hwnd, get_window_text_str(hwnd)));
+        }
+        BOOL(1)
+    }
+    let mut ctx = PopupCtx {
+        target_pid,
+        main_hwnd,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(proc_fn), LPARAM(&mut ctx as *mut PopupCtx as isize));
+    }
+    ctx.out
+}
+
 fn resolve_target_window(query: &str, window_id: Option<i64>) -> Result<RawWindow, DesktopError> {
+    if let Some(wid) = window_id {
+        if let Some(win) = inspect_single_hwnd(i64_to_hwnd(wid)) {
+            return Ok(win);
+        }
+    }
     let all = enum_visible_windows();
     resolve_target_window_in(all, query, window_id)
 }
@@ -911,50 +1107,89 @@ pub fn capture_screen(
     let cap_w = (bounds.width.round() as i32).clamp(1, 16384) as u32;
     let cap_h = (bounds.height.round() as i32).clamp(1, 16384) as u32;
 
-    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
-    if screen_dc.0.is_invalid() {
-        return Err(DesktopError::state_unavailable("GetDC(NULL) failed"));
-    }
-    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
-    if mem_dc.0.is_invalid() {
-        return Err(DesktopError::state_unavailable("CreateCompatibleDC failed"));
-    }
-    let (hbmp, bits_ptr) =
-        create_top_down_dib(mem_dc.0, cap_w, cap_h).map_err(DesktopError::state_unavailable)?;
-    let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
-    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
-    let blt_ok = unsafe {
-        BitBlt(
-            mem_dc.0,
-            0,
-            0,
-            cap_w as i32,
-            cap_h as i32,
-            screen_dc.0,
-            cap_x,
-            cap_y,
-            SRCCOPY,
+    let (screenshot_base64, image_meta) = if let Some(ref priv_app) = params.private_app {
+        let bgra = capture_private_windows_bgra(priv_app, cap_x, cap_y, cap_w, cap_h)?;
+        capture_to_encoded_image(
+            bgra,
+            cap_w,
+            cap_h,
+            params.max_image_edge,
+            params.image_format,
+            params.max_image_bytes,
+            params.region,
         )
-    };
-    if blt_ok.is_err() {
-        unsafe { SelectObject(mem_dc.0, old_obj) };
-        return Err(DesktopError::state_unavailable(
-            "BitBlt desktop capture failed (workstation may be locked or on the secure desktop)",
-        ));
-    }
-    let byte_len = (cap_w as usize) * (cap_h as usize) * 4;
-    let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
-    unsafe { SelectObject(mem_dc.0, old_obj) };
+    } else {
+        let (blt_x, blt_y, blt_w, blt_h, reg_off_x, reg_off_y, is_reg) =
+            if let Some(reg) = params.region {
+                let rx = (reg.x.floor() as i64).clamp(0, cap_w as i64) as u32;
+                let ry = (reg.y.floor() as i64).clamp(0, cap_h as i64) as u32;
+                let rx2 = ((reg.x + reg.width).ceil() as i64).clamp(0, cap_w as i64) as u32;
+                let ry2 = ((reg.y + reg.height).ceil() as i64).clamp(0, cap_h as i64) as u32;
+                let cw = rx2.saturating_sub(rx);
+                let ch = ry2.saturating_sub(ry);
+                if cw < 24 || ch < 24 {
+                    return Err(DesktopError::invalid_args(format!(
+                        "Requested crop region is too small or outside display ({cw}x{ch})"
+                    )));
+                }
+                (cap_x + rx as i32, cap_y + ry as i32, cw, ch, rx as f64, ry as f64, true)
+            } else {
+                (cap_x, cap_y, cap_w, cap_h, 0.0, 0.0, false)
+            };
 
-    let (screenshot_base64, image_meta) = capture_to_encoded_image(
-        bgra,
-        cap_w,
-        cap_h,
-        params.max_image_edge,
-        params.image_format,
-        params.max_image_bytes,
-        params.region,
-    )
+        let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+        if screen_dc.0.is_invalid() {
+            return Err(DesktopError::state_unavailable("GetDC(NULL) failed"));
+        }
+        let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+        if mem_dc.0.is_invalid() {
+            return Err(DesktopError::state_unavailable("CreateCompatibleDC failed"));
+        }
+        let (hbmp, bits_ptr) =
+            create_top_down_dib(mem_dc.0, blt_w, blt_h).map_err(DesktopError::state_unavailable)?;
+        let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+        let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+        let blt_ok = unsafe {
+            BitBlt(
+                mem_dc.0,
+                0,
+                0,
+                blt_w as i32,
+                blt_h as i32,
+                screen_dc.0,
+                blt_x,
+                blt_y,
+                SRCCOPY,
+            )
+        };
+        if blt_ok.is_err() {
+            unsafe { SelectObject(mem_dc.0, old_obj) };
+            return Err(DesktopError::state_unavailable(
+                "BitBlt desktop capture failed (workstation may be locked or on the secure desktop)",
+            ));
+        }
+        let byte_len = (blt_w as usize) * (blt_h as usize) * 4;
+        let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+        let enc_res = capture_slice_to_encoded_image(
+            slice,
+            blt_w,
+            blt_h,
+            params.max_image_edge,
+            params.image_format,
+            params.max_image_bytes,
+            None,
+            true,
+        );
+        unsafe { SelectObject(mem_dc.0, old_obj) };
+        enc_res.map(|(b64, mut meta)| {
+            if is_reg {
+                meta.offset_x += reg_off_x;
+                meta.offset_y += reg_off_y;
+                meta.is_region = true;
+            }
+            (b64, meta)
+        })
+    }
     .map_err(|e| {
         if params.region.is_some() {
             DesktopError::invalid_args(e.to_string())
@@ -963,13 +1198,20 @@ pub fn capture_screen(
         }
     })?;
 
+    let unchanged = params.only_if_changed
+        && params
+            .since_image_hash
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && h == image_meta.image_hash);
+
     Ok(crate::backend::ScreenCapture {
         display_id,
         bounds,
         scale_factor,
         displays: layout.displays,
         image_meta,
-        screenshot_base64,
+        screenshot_base64: if unchanged { String::new() } else { screenshot_base64 },
+        unchanged,
     })
 }
 
@@ -1020,16 +1262,29 @@ fn control_type_name(id: i32) -> &'static str {
     }
 }
 
-fn create_uia_and_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest), DesktopError> {
-    let uia: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(|e| {
-            DesktopError::state_unavailable(format!("CoCreateInstance(CUIAutomation) failed: {e}"))
-        })?;
+struct TlsUiaEntry {
+    uia: IUIAutomation,
+    children_req: IUIAutomationCacheRequest,
+    subtree_req: IUIAutomationCacheRequest,
+    _com: ComGuard,
+}
+
+thread_local! {
+    static TLS_UIA: RefCell<Option<TlsUiaEntry>> = const { RefCell::new(None) };
+}
+
+fn build_uia_cache_request(
+    uia: &IUIAutomation,
+    scope: TreeScope,
+) -> Result<IUIAutomationCacheRequest, DesktopError> {
     let req = unsafe { uia.CreateCacheRequest() }.map_err(|e| {
         DesktopError::state_unavailable(format!("CreateCacheRequest failed: {e}"))
     })?;
     unsafe {
-        let _ = req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0));
+        let _ = req.SetTreeScope(scope);
+        if let Ok(cond) = uia.ControlViewCondition() {
+            let _ = req.SetTreeFilter(&cond);
+        }
         for prop in [
             UIA_NamePropertyId,
             UIA_ControlTypePropertyId,
@@ -1041,6 +1296,7 @@ fn create_uia_and_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest), 
             UIA_IsPasswordPropertyId,
             UIA_HasKeyboardFocusPropertyId,
             UIA_NativeWindowHandlePropertyId,
+            UIA_ProcessIdPropertyId,
             UIA_RuntimeIdPropertyId,
             UIA_ValueValuePropertyId,
             UIA_ToggleToggleStatePropertyId,
@@ -1051,11 +1307,50 @@ fn create_uia_and_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest), 
             UIA_IsExpandCollapsePatternAvailablePropertyId,
             UIA_IsScrollPatternAvailablePropertyId,
             UIA_IsRangeValuePatternAvailablePropertyId,
+            UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
         ] {
             let _ = req.AddProperty(prop);
         }
     }
-    Ok((uia, req))
+    Ok(req)
+}
+
+fn get_or_init_tls_uia() -> Result<(IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCacheRequest), DesktopError> {
+    TLS_UIA.with(|cell| {
+        if let Some(ref cached) = *cell.borrow() {
+            return Ok((
+                cached.uia.clone(),
+                cached.children_req.clone(),
+                cached.subtree_req.clone(),
+            ));
+        }
+        let com = ComGuard::init()?;
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(|e| {
+                DesktopError::state_unavailable(format!("CoCreateInstance(CUIAutomation) failed: {e}"))
+            })?;
+        let children_req =
+            build_uia_cache_request(&uia, TreeScope(TreeScope_Element.0 | TreeScope_Children.0))?;
+        let subtree_req = build_uia_cache_request(&uia, TreeScope_Subtree)?;
+        let res = (uia.clone(), children_req.clone(), subtree_req.clone());
+        *cell.borrow_mut() = Some(TlsUiaEntry {
+            uia,
+            children_req,
+            subtree_req,
+            _com: com,
+        });
+        Ok(res)
+    })
+}
+
+fn create_uia_and_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest), DesktopError> {
+    let (uia, children_req, _) = get_or_init_tls_uia()?;
+    Ok((uia, children_req))
+}
+
+fn create_uia_and_subtree_cache() -> Result<(IUIAutomation, IUIAutomationCacheRequest), DesktopError> {
+    let (uia, _, subtree_req) = get_or_init_tls_uia()?;
+    Ok((uia, subtree_req))
 }
 
 fn variant_bool(v: &VARIANT) -> bool {
@@ -1138,6 +1433,13 @@ fn read_cached_actions(el: &IUIAutomationElement) -> Vec<String> {
             }
         }
     }
+    if !actions.iter().any(|a| matches!(a.as_str(), "invoke" | "toggle" | "select")) {
+        if let Ok(v) = unsafe { el.GetCachedPropertyValue(UIA_IsLegacyIAccessiblePatternAvailablePropertyId) } {
+            if variant_bool(&v) {
+                actions.push("legacy_action".to_string());
+            }
+        }
+    }
     actions
 }
 
@@ -1152,7 +1454,7 @@ fn read_cached_value(el: &IUIAutomationElement, is_password: bool, limit: TextLi
     if s.is_empty() {
         None
     } else {
-        Some(limit_text(&s, limit))
+        Some(limit_text(&redact_secrets_in_text(&s), limit))
     }
 }
 
@@ -1180,6 +1482,11 @@ fn read_cached_toggle_state(
 fn walk_uia_tree(
     el: &IUIAutomationElement,
     req: &IUIAutomationCacheRequest,
+    use_subtree_cache: bool,
+    target_pid: u32,
+    under_password: bool,
+    interactive_only: bool,
+    parent_name: &str,
     window_hwnd: i64,
     window_bounds: Rect,
     depth: usize,
@@ -1189,7 +1496,7 @@ fn walk_uia_tree(
     visited: &mut usize,
     id_counts: &mut HashMap<String, usize>,
     elements: &mut Vec<ElementRecord>,
-    lines: &mut Vec<String>,
+    mut lines: Option<&mut Vec<String>>,
     truncated_by_nodes: &mut bool,
     truncated_by_depth: &mut bool,
 ) {
@@ -1203,6 +1510,16 @@ fn walk_uia_tree(
     }
     *visited += 1;
 
+    if target_pid != 0 && depth > 0 {
+        if let Ok(v) = unsafe { el.GetCachedPropertyValue(UIA_ProcessIdPropertyId) } {
+            if let Ok(el_pid) = i32::try_from(&v) {
+                if el_pid > 0 && (el_pid as u32) != target_pid {
+                    return;
+                }
+            }
+        }
+    }
+
     let is_offscreen = unsafe { el.GetCachedPropertyValue(UIA_IsOffscreenPropertyId) }
         .ok()
         .map(|v| variant_bool(&v))
@@ -1211,7 +1528,7 @@ fn walk_uia_tree(
     let name_raw = unsafe { el.CachedName() }
         .map(|b| b.to_string())
         .unwrap_or_default();
-    let name = limit_text(&name_raw, text_limit);
+    let name = limit_text(&redact_secrets_in_text(&name_raw), text_limit);
     let ctrl_id = unsafe { el.CachedControlType() }
         .map(|c| c.0)
         .unwrap_or(0);
@@ -1228,16 +1545,26 @@ fn walk_uia_tree(
     let is_focused = unsafe { el.CachedHasKeyboardFocus() }
         .map(|b| b.as_bool())
         .unwrap_or(false);
-    let is_password = unsafe { el.CachedIsPassword() }
-        .map(|b| b.as_bool())
-        .unwrap_or(false);
+    // Fail-closed: if CachedIsPassword fails, treat as password so we never leak secrets.
+    let is_password = under_password
+        || unsafe { el.CachedIsPassword() }
+            .map(|b| b.as_bool())
+            .unwrap_or(true);
     let native_hwnd = unsafe { el.CachedNativeWindowHandle() }
         .map(|h| h.0 as isize as i64)
         .unwrap_or(0);
     let bounds = read_cached_rect(el);
-    let actions = read_cached_actions(el);
+    let actions = if is_password {
+        Vec::new()
+    } else {
+        read_cached_actions(el)
+    };
     let value = read_cached_value(el, is_password, text_limit);
-    let toggle_state = read_cached_toggle_state(el, &actions, &role);
+    let toggle_state = if is_password {
+        None
+    } else {
+        read_cached_toggle_state(el, &actions, &role)
+    };
     let runtime_id = read_cached_runtime_id(el);
 
     let is_container_role = matches!(
@@ -1249,7 +1576,23 @@ fn walk_uia_tree(
     }
 
     let prune = depth > 0
-        && (is_offscreen || is_prunable_wrapper(&role, &name, value.as_deref(), &actions, is_focused));
+        && (is_offscreen
+            || is_prunable_wrapper(&role, &name, value.as_deref(), &actions, is_focused)
+            || is_redundant_child_text(
+                &role,
+                &name,
+                value.as_deref(),
+                &actions,
+                is_focused,
+                parent_name,
+            )
+            || (interactive_only
+                && !is_interactive_or_stateful(&role, &actions, value.as_deref(), is_focused)));
+    let next_parent_name = if !name.is_empty() {
+        name.clone()
+    } else {
+        parent_name.to_string()
+    };
 
     let child_depth = if prune {
         depth
@@ -1270,7 +1613,7 @@ fn walk_uia_tree(
             automation_id,
             name: name.clone(),
             name_digest: digest,
-            role,
+            role: role.clone(),
             class_name,
             value,
             is_enabled,
@@ -1282,12 +1625,24 @@ fn walk_uia_tree(
             bounds,
             actions,
         };
-        lines.push(format_element_line(depth, &rec, window_bounds));
+        if let Some(ref mut out_lines) = lines {
+            out_lines.push(format_element_line(depth, &rec, window_bounds));
+        }
         elements.push(rec);
         depth + 1
     };
 
-    if let Ok(children) = unsafe { el.GetCachedChildren() } {
+    if is_password || matches!(role.as_str(), "Text" | "Separator" | "Image" | "Thumb") {
+        return;
+    }
+
+    let children_res = if use_subtree_cache || depth == 0 {
+        unsafe { el.GetCachedChildren() }
+    } else {
+        unsafe { el.BuildUpdatedCache(req) }.and_then(|c| unsafe { c.GetCachedChildren() })
+    };
+
+    if let Ok(children) = children_res {
         let count = unsafe { children.Length() }.unwrap_or(0);
         if count > 0 && child_depth > max_depth {
             *truncated_by_depth = true;
@@ -1299,24 +1654,27 @@ fn walk_uia_tree(
                 break;
             }
             if let Ok(child) = unsafe { children.GetElement(i) } {
-                if let Ok(cached_child) = unsafe { child.BuildUpdatedCache(req) } {
-                    walk_uia_tree(
-                        &cached_child,
-                        req,
-                        window_hwnd,
-                        window_bounds,
-                        child_depth,
-                        max_depth,
-                        max_nodes,
-                        text_limit,
-                        visited,
-                        id_counts,
-                        elements,
-                        lines,
-                        truncated_by_nodes,
-                        truncated_by_depth,
-                    );
-                }
+                walk_uia_tree(
+                    &child,
+                    req,
+                    use_subtree_cache,
+                    target_pid,
+                    is_password,
+                    interactive_only,
+                    &next_parent_name,
+                    window_hwnd,
+                    window_bounds,
+                    child_depth,
+                    max_depth,
+                    max_nodes,
+                    text_limit,
+                    visited,
+                    id_counts,
+                    elements,
+                    lines.as_deref_mut(),
+                    truncated_by_nodes,
+                    truncated_by_depth,
+                );
             }
         }
     }
@@ -1410,6 +1768,182 @@ fn create_top_down_dib(
     Ok((hbmp, bits_ptr))
 }
 
+fn capture_window_print_bgra(hwnd: HWND, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    if w < 24 || h < 24 {
+        return Err(format!("Window bounds too small ({w}x{h})"));
+    }
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+    if screen_dc.0.is_invalid() {
+        return Err("GetDC(NULL) failed".to_string());
+    }
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+    if mem_dc.0.is_invalid() {
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+    let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, w, h)?;
+    let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let mut pw_ok = unsafe { PrintWindow(hwnd, mem_dc.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() };
+    let byte_len = (w as usize) * (h as usize) * 4;
+    if pw_ok {
+        let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+        if slice.iter().all(|&b| b == 0) {
+            pw_ok = false;
+        }
+    }
+    if !pw_ok {
+        unsafe { SelectObject(mem_dc.0, old_obj) };
+        return Err("PrintWindow returned empty/failed".to_string());
+    }
+    let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
+    unsafe { SelectObject(mem_dc.0, old_obj) };
+    Ok(bgra)
+}
+
+fn capture_private_windows_bgra(
+    app_query: &str,
+    cap_x: i32,
+    cap_y: i32,
+    cap_w: u32,
+    cap_h: u32,
+) -> Result<Vec<u8>, DesktopError> {
+    let target = resolve_target_window(app_query, None)?;
+    let mut wins: Vec<RawWindow> = enum_visible_windows()
+        .into_iter()
+        .filter(|w| w.pid == target.pid && !w.is_minimized && w.bounds.is_non_empty())
+        .collect();
+    if wins.is_empty() {
+        return Err(DesktopError::state_unavailable(
+            "No visible on-screen windows for private_app capture",
+        ));
+    }
+    // EnumWindows returns top-most first; paint bottom-to-top onto black canvas.
+    wins.reverse();
+    let mut canvas = vec![0u8; (cap_w as usize) * (cap_h as usize) * 4];
+    for px in canvas.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let mut painted_any = false;
+    for w in wins {
+        let ww = (w.bounds.width.round() as i32).clamp(1, 8192) as u32;
+        let wh = (w.bounds.height.round() as i32).clamp(1, 8192) as u32;
+        let Ok(src) = capture_window_print_bgra(w.hwnd, ww, wh) else {
+            continue;
+        };
+        painted_any = true;
+        let wx = w.bounds.x.round() as i32;
+        let wy = w.bounds.y.round() as i32;
+        let x0 = wx.max(cap_x);
+        let y0 = wy.max(cap_y);
+        let x1 = (wx + ww as i32).min(cap_x + cap_w as i32);
+        let y1 = (wy + wh as i32).min(cap_y + cap_h as i32);
+        for sy in y0..y1 {
+            let dst_y = (sy - cap_y) as usize;
+            let src_y = (sy - wy) as usize;
+            for sx in x0..x1 {
+                let dst_x = (sx - cap_x) as usize;
+                let src_x = (sx - wx) as usize;
+                let s_off = (src_y * ww as usize + src_x) * 4;
+                let d_off = (dst_y * cap_w as usize + dst_x) * 4;
+                canvas[d_off] = src[s_off];
+                canvas[d_off + 1] = src[s_off + 1];
+                canvas[d_off + 2] = src[s_off + 2];
+                canvas[d_off + 3] = 255;
+            }
+        }
+    }
+    if !painted_any {
+        return Err(DesktopError::state_unavailable(
+            "Private capture failed: PrintWindow could not render any window of the target app",
+        ));
+    }
+    Ok(canvas)
+}
+
+fn sample_live_cell_luma(hwnd: HWND, sx: i32, sy: i32, win_bounds: Rect) -> Option<u8> {
+    let cell_w = (win_bounds.width / 16.0).round().clamp(4.0, 64.0) as u32;
+    let cell_h = (win_bounds.height / 16.0).round().clamp(4.0, 64.0) as u32;
+    let left = sx - (cell_w as i32) / 2;
+    let top = sy - (cell_h as i32) / 2;
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+    if screen_dc.0.is_invalid() {
+        return None;
+    }
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+    if mem_dc.0.is_invalid() {
+        return None;
+    }
+    let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, cell_w, cell_h).ok()?;
+    let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let ok = unsafe {
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            cell_w as i32,
+            cell_h as i32,
+            screen_dc.0,
+            left,
+            top,
+            SRCCOPY,
+        )
+    };
+    if ok.is_err() || unsafe { !IsWindow(hwnd).as_bool() } {
+        unsafe { SelectObject(mem_dc.0, old_obj) };
+        return None;
+    }
+    let byte_len = (cell_w as usize) * (cell_h as usize) * 4;
+    let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+    let mut sum = 0u64;
+    let mut cnt = 0u64;
+    for px in slice.as_chunks::<4>().0.iter().step_by(4) {
+        let b = px[0] as u64;
+        let g = px[1] as u64;
+        let r = px[2] as u64;
+        sum += (r * 30 + g * 59 + b * 11) / 100;
+        cnt += 1;
+    }
+    unsafe { SelectObject(mem_dc.0, old_obj) };
+    Some((sum / cnt.max(1)) as u8)
+}
+
+fn is_window_unoccluded_on_screen(hwnd: HWND, bounds: Rect) -> bool {
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return false;
+    }
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } as f64;
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } as f64;
+    if bounds.x < vx
+        || bounds.y < vy
+        || bounds.x + bounds.width > vx + vw
+        || bounds.y + bounds.height > vy + vh
+    {
+        return false;
+    }
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return false;
+    }
+    let inset = 16.0_f64.min(bounds.width * 0.2).min(bounds.height * 0.2);
+    let pts = [
+        (bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5),
+        (bounds.x + inset, bounds.y + inset),
+        (bounds.x + bounds.width - inset, bounds.y + inset),
+        (bounds.x + inset, bounds.y + bounds.height - inset),
+        (bounds.x + bounds.width - inset, bounds.y + bounds.height - inset),
+    ];
+    for (px, py) in pts {
+        let hit = unsafe { WindowFromPoint(POINT { x: px.round() as i32, y: py.round() as i32 }) };
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        if hit != hwnd && root != hwnd {
+            return false;
+        }
+    }
+    true
+}
+
 fn capture_window_image(
     hwnd: HWND,
     bounds: Rect,
@@ -1417,6 +1951,7 @@ fn capture_window_image(
     format: ImageFormat,
     max_bytes: usize,
     region: Option<Rect>,
+    private_window_only: bool,
 ) -> Result<(String, ImageMeta), String> {
     let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
     if screen_dc.0.is_invalid() {
@@ -1427,27 +1962,73 @@ fn capture_window_image(
         return Err("CreateCompatibleDC failed".to_string());
     }
 
-    // First try full-window PrintWindow so maximized/negative-coord/partially off-screen
-    // multi-monitor windows retain exact 1:1 window-local origin & dimensions.
+    // Fast path: when foreground, unoccluded, and not private_window_only, BitBlt directly
+    // (cropping at BitBlt level if region is requested) and encode from the GDI DIB slice with zero copies.
     let full_w = (bounds.width.round() as i32).clamp(1, 8192) as u32;
     let full_h = (bounds.height.round() as i32).clamp(1, 8192) as u32;
-    if full_w >= 24 && full_h >= 24 {
-        let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, full_w, full_h)?;
-        let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
-        let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
-        let mut pw_ok = unsafe {
-            PrintWindow(hwnd, mem_dc.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+    if !private_window_only && full_w >= 24 && full_h >= 24 && is_window_unoccluded_on_screen(hwnd, bounds) {
+        let (blt_x, blt_y, blt_w, blt_h, reg_ox, reg_oy, is_reg) = if let Some(reg) = region {
+            let rx = (reg.x.floor() as i64).clamp(0, full_w as i64) as u32;
+            let ry = (reg.y.floor() as i64).clamp(0, full_h as i64) as u32;
+            let rx2 = ((reg.x + reg.width).ceil() as i64).clamp(0, full_w as i64) as u32;
+            let ry2 = ((reg.y + reg.height).ceil() as i64).clamp(0, full_h as i64) as u32;
+            let cw = rx2.saturating_sub(rx);
+            let ch = ry2.saturating_sub(ry);
+            if cw >= 24 && ch >= 24 {
+                (bounds.x.round() as i32 + rx as i32, bounds.y.round() as i32 + ry as i32, cw, ch, rx as f64, ry as f64, true)
+            } else {
+                (bounds.x.round() as i32, bounds.y.round() as i32, full_w, full_h, 0.0, 0.0, false)
+            }
+        } else {
+            (bounds.x.round() as i32, bounds.y.round() as i32, full_w, full_h, 0.0, 0.0, false)
         };
-        let byte_len = (full_w as usize) * (full_h as usize) * 4;
-        if pw_ok {
-            let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
-            if slice.iter().all(|&b| b == 0) {
-                pw_ok = false;
+        if let Ok((hbmp, bits_ptr)) = create_top_down_dib(mem_dc.0, blt_w, blt_h) {
+            let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+            let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+            let blt_ok = unsafe {
+                BitBlt(
+                    mem_dc.0,
+                    0,
+                    0,
+                    blt_w as i32,
+                    blt_h as i32,
+                    screen_dc.0,
+                    blt_x,
+                    blt_y,
+                    SRCCOPY,
+                )
+            };
+            if blt_ok.is_ok() {
+                let byte_len = (blt_w as usize) * (blt_h as usize) * 4;
+                let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+                let res = capture_slice_to_encoded_image(
+                    slice,
+                    blt_w,
+                    blt_h,
+                    max_edge,
+                    format,
+                    max_bytes,
+                    None,
+                    true,
+                );
+                unsafe { SelectObject(mem_dc.0, old_obj) };
+                if let Ok((b64, mut meta)) = res {
+                    if is_reg {
+                        meta.offset_x += reg_ox;
+                        meta.offset_y += reg_oy;
+                        meta.is_region = true;
+                    }
+                    return Ok((b64, meta));
+                }
+            } else {
+                unsafe { SelectObject(mem_dc.0, old_obj) };
             }
         }
-        if pw_ok {
-            let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
-            unsafe { SelectObject(mem_dc.0, old_obj) };
+    }
+
+    // PrintWindow fallback for occluded, off-screen, or private_window_only captures.
+    if full_w >= 24 && full_h >= 24 {
+        if let Ok(bgra) = capture_window_print_bgra(hwnd, full_w, full_h) {
             return capture_to_encoded_image(
                 bgra,
                 full_w,
@@ -1459,7 +2040,10 @@ fn capture_window_image(
             )
             .map_err(|e| e.to_string());
         }
-        unsafe { SelectObject(mem_dc.0, old_obj) };
+    }
+
+    if private_window_only {
+        return Err("Private window capture failed (PrintWindow unavailable; BitBlt fallback disabled in private_window_only mode)".to_string());
     }
 
     // Fallback: BitBlt against the virtual desktop intersection and preserve any clip offset.
@@ -1566,14 +2150,27 @@ pub fn get_app_state(
     let mut id_counts: HashMap<String, usize> = HashMap::new();
 
     if params.include_ax {
-        let (uia, req) = create_uia_and_cache()?;
-        let root = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) }.map_err(|e| {
+        let is_chromium = is_chromium_window(&win.exe_stem, &win.class_name);
+        let (uia, req, use_subtree) = if is_chromium {
+            let (u, r) = create_uia_and_cache()?;
+            (u, r, false)
+        } else {
+            let (u, r) = create_uia_and_subtree_cache()?;
+            (u, r, true)
+        };
+        let root = unsafe { uia.ElementFromHandleBuildCache(win.uia_hwnd, &req) }.map_err(|e| {
             DesktopError::state_unavailable(format!("ElementFromHandleBuildCache failed: {e}"))
         })?;
+        let uia_wid = hwnd_to_i64(win.uia_hwnd);
         walk_uia_tree(
             &root,
             &req,
-            wid,
+            use_subtree,
+            win.pid,
+            false,
+            params.interactive_only,
+            "",
+            uia_wid,
             win.bounds,
             0,
             params.max_tree_depth,
@@ -1582,7 +2179,7 @@ pub fn get_app_state(
             &mut visited,
             &mut id_counts,
             &mut elements,
-            &mut lines,
+            Some(&mut lines),
             &mut truncated_by_nodes,
             &mut truncated_by_depth,
         );
@@ -1591,13 +2188,13 @@ pub fn get_app_state(
         // chrome on the first UIA walk until WM_GETOBJECT / renderer accessibility warms up.
         if !truncated_by_nodes
             && !truncated_by_depth
-            && is_chromium_window(&win.exe_stem, &win.class_name)
+            && is_chromium
             && !elements.iter().any(|e| e.role == "Document")
         {
             warm_chromium_accessibility(win.hwnd);
             for delay_ms in [120u64, 180, 220, 280] {
                 std::thread::sleep(Duration::from_millis(delay_ms));
-                if let Ok(retry_root) = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) } {
+                if let Ok(retry_root) = unsafe { uia.ElementFromHandleBuildCache(win.uia_hwnd, &req) } {
                     elements.clear();
                     lines.clear();
                     id_counts.clear();
@@ -1607,7 +2204,12 @@ pub fn get_app_state(
                     walk_uia_tree(
                         &retry_root,
                         &req,
-                        wid,
+                        false,
+                        win.pid,
+                        false,
+                        params.interactive_only,
+                        "",
+                        uia_wid,
                         win.bounds,
                         0,
                         params.max_tree_depth,
@@ -1616,7 +2218,7 @@ pub fn get_app_state(
                         &mut visited,
                         &mut id_counts,
                         &mut elements,
-                        &mut lines,
+                        Some(&mut lines),
                         &mut truncated_by_nodes,
                         &mut truncated_by_depth,
                     );
@@ -1660,29 +2262,26 @@ pub fn get_app_state(
             })
             .collect();
 
-        let popups: Vec<RawWindow> = enum_visible_windows()
-            .into_iter()
-            .filter(|p| {
-                p.hwnd != win.hwnd
-                    && p.pid == win.pid
-                    && (p.owner == win.hwnd || p.class_name == "#32768")
-            })
-            .collect();
-        for pop in popups {
+        let popups = enum_process_popups(win.pid, win.hwnd);
+        for (pop_hwnd, pop_title) in popups {
             if elements.len() >= params.max_tree_nodes {
                 truncated_by_nodes = true;
                 break;
             }
-            if let Ok(pop_root) = unsafe { uia.ElementFromHandleBuildCache(pop.hwnd, &req) } {
+            if let Ok(pop_root) = unsafe { uia.ElementFromHandleBuildCache(pop_hwnd, &req) } {
                 let mut pvisited = 0usize;
                 let mut pop_elements = Vec::new();
-                let mut pop_lines = Vec::new();
                 let mut pop_id_counts: HashMap<String, usize> = HashMap::new();
                 let remaining = params.max_tree_nodes.saturating_sub(elements.len());
                 walk_uia_tree(
                     &pop_root,
                     &req,
-                    hwnd_to_i64(pop.hwnd),
+                    use_subtree,
+                    win.pid,
+                    false,
+                    params.interactive_only,
+                    "",
+                    hwnd_to_i64(pop_hwnd),
                     win.bounds,
                     0,
                     params.max_tree_depth,
@@ -1691,7 +2290,7 @@ pub fn get_app_state(
                     &mut pvisited,
                     &mut pop_id_counts,
                     &mut pop_elements,
-                    &mut pop_lines,
+                    None,
                     &mut truncated_by_nodes,
                     &mut truncated_by_depth,
                 );
@@ -1724,8 +2323,8 @@ pub fn get_app_state(
 
                 lines.push(format!(
                     "\nPopup window [{}] \"{}\":",
-                    hwnd_to_i64(pop.hwnd),
-                    pop.title
+                    hwnd_to_i64(pop_hwnd),
+                    pop_title
                 ));
                 for (mut el, sig) in deduped {
                     if elements.len() >= params.max_tree_nodes {
@@ -1814,6 +2413,7 @@ pub fn get_app_state(
                 params.image_format,
                 params.max_image_bytes,
                 params.region,
+                params.private_window_only,
             ) {
                 Ok((b64, meta)) => {
                     screenshot_base64 = Some(b64);
@@ -1834,6 +2434,29 @@ pub fn get_app_state(
 
     let tree_text = lines.join("\n");
     let tree_hash = hash_tree_text(&tree_text);
+    let prev_cached = session.get_by_window_id(wid);
+    let ax_delta_summary = if params.include_ax {
+        prev_cached
+            .as_ref()
+            .filter(|c| c.ax_valid && !c.elements.is_empty())
+            .map(|c| compute_ax_delta_summary(&c.elements, &elements))
+    } else {
+        None
+    };
+
+    let ax_matches = params.since_tree_hash.is_some_and(|h| params.include_ax && h == tree_hash);
+    let img_matches = match (params.since_image_hash.as_deref(), image_meta.as_ref()) {
+        (Some(sh), Some(im)) => !sh.is_empty() && sh == im.image_hash,
+        (None, None) => true,
+        (None, Some(_)) => !params.include_screenshot,
+        _ => false,
+    };
+    let unchanged = params.only_if_changed
+        && ((params.since_tree_hash.is_some() && ax_matches && img_matches)
+            || (params.since_tree_hash.is_none()
+                && params.since_image_hash.is_some()
+                && img_matches));
+
     let app_display = if let Some(ref tb) = win.taskbar_label {
         tb.clone()
     } else if !win.exe_stem.is_empty() {
@@ -1842,6 +2465,7 @@ pub fn get_app_state(
         params.app.clone()
     };
 
+    let image_meta_arc = image_meta.clone().map(Arc::new);
     if params.include_ax {
         session.put_ax_snapshot(CachedAppState {
             app_key: SessionStore::normalize_key(&params.app),
@@ -1849,24 +2473,28 @@ pub fn get_app_state(
             pid: win.pid,
             window_id: wid,
             window_bounds: win.bounds,
-            image_meta: image_meta.clone(),
-            elements: elements.clone(),
+            image_meta: image_meta_arc,
+            elements: Arc::new(elements.clone()),
             tree_hash,
             ax_valid: true,
             updated_at: Instant::now(),
+            process_start_time: win.process_start_time,
+            last_unverified_action_sig: prev_cached.and_then(|c| c.last_unverified_action_sig),
         });
-    } else if !session.update_screenshot_only(&params.app, wid, win.bounds, image_meta.clone()) {
+    } else if !session.update_screenshot_only(&params.app, wid, win.bounds, image_meta_arc.clone()) {
         session.put(CachedAppState {
             app_key: SessionStore::normalize_key(&params.app),
             app_name: app_display.clone(),
             pid: win.pid,
             window_id: wid,
             window_bounds: win.bounds,
-            image_meta: image_meta.clone(),
-            elements: Vec::new(),
+            image_meta: image_meta_arc,
+            elements: Arc::new(Vec::new()),
             tree_hash: 0,
             ax_valid: false,
             updated_at: Instant::now(),
+            process_start_time: win.process_start_time,
+            last_unverified_action_sig: None,
         });
     }
 
@@ -1888,11 +2516,11 @@ pub fn get_app_state(
         },
         focused_summary,
         selected_text,
-        tree_text,
+        tree_text: if unchanged { String::new() } else { tree_text },
         elements,
         image_meta,
-        screenshot_base64,
-        ax_included: params.include_ax,
+        screenshot_base64: if unchanged { None } else { screenshot_base64 },
+        ax_included: params.include_ax && !unchanged,
         tree_hash,
         truncated: truncated_by_nodes || truncated_by_depth,
         truncated_by_nodes,
@@ -1904,6 +2532,8 @@ pub fn get_app_state(
             Some(note_parts.join(" "))
         },
         captured_at: Instant::now(),
+        unchanged,
+        ax_delta_summary,
     })
 }
 
@@ -1915,21 +2545,31 @@ pub fn query_elements(
     let win = resolve_target_window(&params.app, params.window_id)?;
     assert_window_responds(win.hwnd, &params.app)?;
 
-    let (uia, req) = create_uia_and_cache()?;
-    let root = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) }.map_err(|e| {
+    let use_subtree = !is_chromium_window(&win.exe_stem, &win.class_name);
+    let (uia, req) = if use_subtree {
+        create_uia_and_subtree_cache()?
+    } else {
+        create_uia_and_cache()?
+    };
+    let root = unsafe { uia.ElementFromHandleBuildCache(win.uia_hwnd, &req) }.map_err(|e| {
         DesktopError::state_unavailable(format!("ElementFromHandleBuildCache failed: {e}"))
     })?;
 
     let mut all_elements = Vec::new();
-    let mut dummy_lines = Vec::new();
     let mut visited = 0usize;
     let mut walk_truncated_nodes = false;
     let mut walk_truncated_depth = false;
     let mut id_counts: HashMap<String, usize> = HashMap::new();
+    let uia_wid = hwnd_to_i64(win.uia_hwnd);
     walk_uia_tree(
         &root,
         &req,
-        hwnd_to_i64(win.hwnd),
+        use_subtree,
+        win.pid,
+        false,
+        false,
+        "",
+        uia_wid,
         win.bounds,
         0,
         64,
@@ -1938,7 +2578,7 @@ pub fn query_elements(
         &mut visited,
         &mut id_counts,
         &mut all_elements,
-        &mut dummy_lines,
+        None,
         &mut walk_truncated_nodes,
         &mut walk_truncated_depth,
     );
@@ -1951,9 +2591,8 @@ pub fn query_elements(
         warm_chromium_accessibility(win.hwnd);
         for delay_ms in [120u64, 180, 250] {
             std::thread::sleep(Duration::from_millis(delay_ms));
-            if let Ok(retry_root) = unsafe { uia.ElementFromHandleBuildCache(win.hwnd, &req) } {
+            if let Ok(retry_root) = unsafe { uia.ElementFromHandleBuildCache(win.uia_hwnd, &req) } {
                 all_elements.clear();
-                dummy_lines.clear();
                 id_counts.clear();
                 visited = 0;
                 walk_truncated_nodes = false;
@@ -1961,7 +2600,12 @@ pub fn query_elements(
                 walk_uia_tree(
                     &retry_root,
                     &req,
-                    hwnd_to_i64(win.hwnd),
+                    use_subtree,
+                    win.pid,
+                    false,
+                    false,
+                    "",
+                    uia_wid,
                     win.bounds,
                     0,
                     64,
@@ -1970,7 +2614,7 @@ pub fn query_elements(
                     &mut visited,
                     &mut id_counts,
                     &mut all_elements,
-                    &mut dummy_lines,
+                    None,
                     &mut walk_truncated_nodes,
                     &mut walk_truncated_depth,
                 );
@@ -2042,10 +2686,12 @@ pub fn query_elements(
         window_id: hwnd_to_i64(win.hwnd),
         window_bounds: win.bounds,
         image_meta: None,
-        elements: all_elements,
+        elements: Arc::new(all_elements),
         tree_hash: 0,
         ax_valid: true,
         updated_at: Instant::now(),
+        process_start_time: win.process_start_time,
+        last_unverified_action_sig: None,
     });
 
     Ok(QueryResult {
@@ -2059,6 +2705,29 @@ pub fn query_elements(
     })
 }
 
+fn matches_live_element_record(el: &IUIAutomationElement, record: &ElementRecord) -> bool {
+    let rid = read_cached_runtime_id(el);
+    if !record.runtime_id.is_empty() && rid == record.runtime_id {
+        return true;
+    }
+    let ctrl = unsafe { el.CachedControlType() }
+        .map(|c| control_type_name(c.0))
+        .unwrap_or("");
+    if ctrl != record.role {
+        return false;
+    }
+    let aid = unsafe { el.CachedAutomationId() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    if !record.automation_id.is_empty() && aid == record.automation_id {
+        return true;
+    }
+    let name = unsafe { el.CachedName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    !record.name_digest.is_empty() && name_digest(&name) == record.name_digest
+}
+
 fn find_live_element(
     uia: &IUIAutomation,
     req: &IUIAutomationCacheRequest,
@@ -2070,9 +2739,61 @@ fn find_live_element(
             "Observed window is no longer open; call `get_app_state` again.",
         ));
     }
+
+    // Fast path 1: O(1) direct native HWND lookup when element owns a distinct child HWND.
+    if record.native_hwnd != 0 && record.native_hwnd != record.window_hwnd {
+        let nhwnd = i64_to_hwnd(record.native_hwnd);
+        if unsafe { IsWindow(nhwnd) }.as_bool() {
+            if let Ok(el) = unsafe { uia.ElementFromHandleBuildCache(nhwnd, req) } {
+                if matches_live_element_record(&el, record) {
+                    return Ok(el);
+                }
+            }
+        }
+    }
+
+    // Fast path 2: O(1) hit-test at cached bounds center (+ up to 3 ControlView parents).
+    if let Some(b) = record.bounds {
+        if b.width > 1.0 && b.height > 1.0 {
+            let pt = POINT {
+                x: (b.x + b.width * 0.5).round() as i32,
+                y: (b.y + b.height * 0.5).round() as i32,
+            };
+            if let Ok(hit) = unsafe { uia.ElementFromPointBuildCache(pt, req) } {
+                if matches_live_element_record(&hit, record) {
+                    return Ok(hit);
+                }
+                if let Ok(walker) = unsafe { uia.ControlViewWalker() } {
+                    let mut cur = hit;
+                    for _ in 0..3 {
+                        let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&cur, req) }) else {
+                            break;
+                        };
+                        if matches_live_element_record(&parent, record) {
+                            return Ok(parent);
+                        }
+                        cur = parent;
+                    }
+                }
+            }
+        }
+    }
+
     let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, req) }.map_err(|_| {
         DesktopError::stale("Could not re-acquire observed window; call `get_app_state` again.")
     })?;
+
+    // Fast path 3: UIA-native AutomationId descendant lookup.
+    if !record.automation_id.is_empty() {
+        let val = VARIANT::from(record.automation_id.as_str());
+        if let Ok(cond) = unsafe { uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &val) } {
+            if let Ok(found) = unsafe { root.FindFirstBuildCache(TreeScope_Descendants, &cond, req) } {
+                if matches_live_element_record(&found, record) {
+                    return Ok(found);
+                }
+            }
+        }
+    }
 
     let mut stack = vec![root];
     let mut visited = 0usize;
@@ -2142,7 +2863,7 @@ fn find_live_element(
 }
 
 fn capture_live_tree_hash(hwnd: HWND, bounds: Rect) -> Option<u64> {
-    let (uia, req) = create_uia_and_cache().ok()?;
+    let (uia, req) = create_uia_and_subtree_cache().ok()?;
     let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, &req) }.ok()?;
     let mut elements = Vec::new();
     let mut lines = Vec::new();
@@ -2153,6 +2874,11 @@ fn capture_live_tree_hash(hwnd: HWND, bounds: Rect) -> Option<u64> {
     walk_uia_tree(
         &root,
         &req,
+        true,
+        0,
+        false,
+        false,
+        "",
         hwnd_to_i64(hwnd),
         bounds,
         0,
@@ -2162,11 +2888,29 @@ fn capture_live_tree_hash(hwnd: HWND, bounds: Rect) -> Option<u64> {
         &mut visited,
         &mut id_counts,
         &mut elements,
-        &mut lines,
+        Some(&mut lines),
         &mut tn,
         &mut td,
     );
     Some(hash_tree_text(&lines.join("\n")))
+}
+
+fn fast_pre_action_hash(
+    session: &SessionStore,
+    window_id: i64,
+    uia_hwnd: HWND,
+    bounds: Rect,
+) -> Option<u64> {
+    session
+        .get_fresh_tree_hash(window_id, Duration::from_millis(1500))
+        .or_else(|| capture_live_tree_hash(uia_hwnd, bounds))
+}
+
+#[inline]
+fn post_action_pause(cfg: &DesktopConfig, ms: u64) {
+    if !cfg.skip_post_sleep {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 fn lookup_cached_element(
@@ -2250,6 +2994,14 @@ fn require_cached_element(
             "No active observation for `{app}` window [{wid}] (observations expire after 10 minutes); call `get_app_state` with include_ax=true or `query_elements` first."
         ))
     })?;
+    if let (Some(expected_st), Some(live_st)) = (cached.process_start_time, win.process_start_time) {
+        if expected_st != live_st {
+            return Err(DesktopError::stale(format!(
+                "Target process PID {} restarted since last observation; call `get_app_state` again.",
+                win.pid
+            )));
+        }
+    }
     let rec = lookup_cached_element(&cached, app, element_index, element_id)?;
     Ok((cached, rec))
 }
@@ -2537,7 +3289,345 @@ fn screen_to_virtual_abs(sx: i32, sy: i32) -> (i32, i32) {
     map_virtual_screen_point(sx, sy, vx, vy, vw, vh)
 }
 
+fn modifier_vk(m: Modifier) -> VIRTUAL_KEY {
+    match m {
+        Modifier::Ctrl => VK_CONTROL,
+        Modifier::Alt => VK_MENU,
+        Modifier::Shift => VK_SHIFT,
+        Modifier::Super => VK_LWIN,
+    }
+}
+
+/// Checks physical modifier keys (explicitly excluding `VK_GAMEPAD_*` 0xC3..=0xDA)
+/// so global SendInput never collides with a modifier key the user is holding.
+fn ensure_no_user_modifiers_held(agent_held: &[VIRTUAL_KEY]) -> Result<(), DesktopError> {
+    const CHECK_MODS: [VIRTUAL_KEY; 12] = [
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_LMENU,
+        VK_RMENU,
+        VK_SHIFT,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+        VIRTUAL_KEY(0x5D), // VK_APPS
+    ];
+    let deadline = Instant::now() + Duration::from_millis(150);
+    loop {
+        let held_user = CHECK_MODS.iter().any(|&vk| {
+            if agent_held.contains(&vk) {
+                return false;
+            }
+            unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
+        });
+        if !held_user {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(DesktopError::action_failed(
+                "User is physically holding a modifier key (Ctrl/Alt/Shift/Win); refusing global SendInput to prevent unintended shortcuts.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct HeldModifiersGuard {
+    vks: Vec<VIRTUAL_KEY>,
+}
+
+impl HeldModifiersGuard {
+    fn press(modifiers: &[Modifier]) -> Result<Self, DesktopError> {
+        if modifiers.is_empty() {
+            return Ok(Self { vks: Vec::new() });
+        }
+        let vks: Vec<VIRTUAL_KEY> = modifiers.iter().copied().map(modifier_vk).collect();
+        ensure_no_user_modifiers_held(&[])?;
+        let inputs: Vec<INPUT> = vks
+            .iter()
+            .map(|&vk| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: EVENT_TAG,
+                    },
+                },
+            })
+            .collect();
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Err(DesktopError::action_failed("Failed to press modifier keys"));
+        }
+        Ok(Self { vks })
+    }
+}
+
+impl Drop for HeldModifiersGuard {
+    fn drop(&mut self) {
+        if self.vks.is_empty() {
+            return;
+        }
+        let inputs: Vec<INPUT> = self
+            .vks
+            .iter()
+            .rev()
+            .map(|&vk| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: EVENT_TAG,
+                    },
+                },
+            })
+            .collect();
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+static HOOK_SINK: OnceLock<Mutex<Option<mpsc::Sender<UserEvent>>>> = OnceLock::new();
+static HOOK_CLOCK: OnceLock<Instant> = OnceLock::new();
+static HOOK_LOST: AtomicBool = AtomicBool::new(false);
+
+fn hook_now_ms() -> u64 {
+    HOOK_CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn forward_hook_event(ev: UserEvent) {
+    if let Some(sink) = HOOK_SINK.get() {
+        if let Ok(guard) = sink.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let wp = wparam.0 as u32;
+        let kind = match wp {
+            WM_KEYDOWN | WM_SYSKEYDOWN => Some(UserEventKind::KeyDown {
+                escape: k.vkCode == 0x1B,
+            }),
+            WM_KEYUP | WM_SYSKEYUP => Some(UserEventKind::KeyUp),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            forward_hook_event(UserEvent {
+                kind,
+                tag: k.dwExtraInfo,
+                t_ms: hook_now_ms(),
+            });
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let wp = wparam.0 as u32;
+        let kind = match wp {
+            WM_MOUSEMOVE => Some(UserEventKind::MouseMove {
+                x: m.pt.x,
+                y: m.pt.y,
+            }),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => Some(UserEventKind::MouseDown),
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => Some(UserEventKind::MouseUp),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(UserEventKind::Scroll),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            forward_hook_event(UserEvent {
+                kind,
+                tag: m.dwExtraInfo,
+                t_ms: hook_now_ms(),
+            });
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Scoped low-level keyboard/mouse monitor active only during multi-step operations.
+/// Zero background threads when idle.
+pub struct ScopedInputMonitor {
+    rx: mpsc::Receiver<UserEvent>,
+    thread_id: u32,
+    arbiter: InputArbiter,
+}
+
+impl ScopedInputMonitor {
+    pub fn start() -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let sink = HOOK_SINK.get_or_init(|| Mutex::new(None));
+        *sink.lock().ok()? = Some(tx);
+        HOOK_LOST.store(false, Ordering::SeqCst);
+        hook_now_ms();
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
+        std::thread::Builder::new()
+            .name("waystone-desktop-monitor".into())
+            .spawn(move || unsafe {
+                let module = GetModuleHandleW(None)
+                    .ok()
+                    .map(|m| windows::Win32::Foundation::HINSTANCE(m.0))
+                    .unwrap_or_default();
+                let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), module, 0);
+                let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), module, 0);
+                let (kb, ms) = match (kb, ms) {
+                    (Ok(k), Ok(m)) => (k, m),
+                    (k, m) => {
+                        if let Ok(h) = k {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        if let Ok(h) = m {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        let _ = ready_tx.send(None);
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Some(GetCurrentThreadId()));
+                let mut msg = MSG::default();
+                loop {
+                    let gm = GetMessageW(&mut msg, None, 0, 0).0;
+                    if gm == 0 {
+                        break;
+                    }
+                    if gm == -1 {
+                        HOOK_LOST.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(kb);
+                let _ = UnhookWindowsHookEx(ms);
+            })
+            .ok()?;
+        let thread_id = ready_rx.recv_timeout(Duration::from_millis(500)).ok()??;
+        Some(Self {
+            rx,
+            thread_id,
+            arbiter: InputArbiter::new(),
+        })
+    }
+
+    pub fn set_expected_pointer(&mut self, x: i32, y: i32) {
+        self.arbiter.set_expected_pointer(x, y);
+    }
+
+    pub fn check_user_takeover(&mut self) -> Result<(), DesktopError> {
+        if HOOK_LOST.swap(false, Ordering::SeqCst) {
+            return Err(DesktopError::action_failed(
+                "Aborted: input safety hook stopped unexpectedly.",
+            ));
+        }
+        while let Ok(ev) = self.rx.try_recv() {
+            match self.arbiter.observe(ev, true) {
+                ArbiterDecision::Ignore => {}
+                ArbiterDecision::Interrupt => {
+                    return Err(DesktopError::action_failed(
+                        "Interrupted by user mouse/keyboard input.",
+                    ));
+                }
+                ArbiterDecision::KillAll => {
+                    return Err(DesktopError::action_failed(
+                        "Emergency stop: Esc pressed twice by user.",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScopedInputMonitor {
+    fn drop(&mut self) {
+        if let Some(sink) = HOOK_SINK.get() {
+            if let Ok(mut g) = sink.lock() {
+                *g = None;
+            }
+        }
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn align_cursor_before_click(sx: i32, sy: i32) -> Result<(), DesktopError> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return Ok(());
+    }
+    let dx = (pt.x - sx).abs();
+    let dy = (pt.y - sy).abs();
+    if dx <= 2 && dy <= 2 {
+        return Ok(());
+    }
+    if dx > 12 || dy > 12 {
+        return Err(DesktopError::action_failed(format!(
+            "Pointer moved off target before click (expected ({sx},{sy}), observed ({},{})); user may have taken over.",
+            pt.x, pt.y
+        )));
+    }
+    let (ax, ay) = screen_to_virtual_abs(sx, sy);
+    let inp = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: ax,
+                dy: ay,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: EVENT_TAG,
+            },
+        },
+    }];
+    unsafe {
+        let _ = SendInput(&inp, std::mem::size_of::<INPUT>() as i32);
+    }
+    Ok(())
+}
+
+fn resolve_uia_hit_element(uia: &IUIAutomation, sx: i32, sy: i32, root_hwnd: HWND) -> Option<(String, String)> {
+    let pt_hwnd = unsafe { WindowFromPoint(POINT { x: sx, y: sy }) };
+    if pt_hwnd.0.is_null() {
+        return None;
+    }
+    let pt_root = unsafe { GetAncestor(pt_hwnd, GA_ROOT) };
+    if pt_root != root_hwnd && pt_hwnd != root_hwnd {
+        return None;
+    }
+    let walker = unsafe { uia.ControlViewWalker() }.ok()?;
+    let mut el = unsafe { uia.ElementFromPoint(POINT { x: sx, y: sy }) }.ok()?;
+    for _ in 0..4 {
+        let ctrl = unsafe { el.CurrentControlType() }.map(|c| control_type_name(c.0)).unwrap_or("");
+        if ctrl != "Text" && ctrl != "Image" {
+            let name = unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default();
+            return Some((ctrl.to_string(), name));
+        }
+        el = unsafe { walker.GetParentElement(&el) }.ok()?;
+    }
+    None
+}
+
 fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), DesktopError> {
+    ensure_no_user_modifiers_held(&[])?;
     let (ax, ay) = screen_to_virtual_abs(sx, sy);
     let (down_flag, up_flag) = match button {
         "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -2550,8 +3640,7 @@ fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), D
         }
     };
 
-    let mut inputs = Vec::with_capacity(1 + (count.max(1) as usize) * 2);
-    inputs.push(INPUT {
+    let move_inp = [INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -2560,10 +3649,16 @@ fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), D
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: EVENT_TAG,
             },
         },
-    });
+    }];
+    if unsafe { SendInput(&move_inp, std::mem::size_of::<INPUT>() as i32) } == 0 {
+        return Err(DesktopError::action_failed("SendInput mouse move failed"));
+    }
+    align_cursor_before_click(sx, sy)?;
+
+    let mut inputs = Vec::with_capacity((count.max(1) as usize) * 2);
     for _ in 0..count.max(1) {
         inputs.push(INPUT {
             r#type: INPUT_MOUSE,
@@ -2574,7 +3669,7 @@ fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), D
                     mouseData: 0,
                     dwFlags: down_flag,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: EVENT_TAG,
                 },
             },
         });
@@ -2587,7 +3682,7 @@ fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), D
                     mouseData: 0,
                     dwFlags: up_flag,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: EVENT_TAG,
                 },
             },
         });
@@ -2620,9 +3715,12 @@ fn is_non_clickable_role(role: &str) -> bool {
 }
 
 fn has_clickable_action(actions: &[String]) -> bool {
-    actions
-        .iter()
-        .any(|a| matches!(a.as_str(), "invoke" | "toggle" | "select" | "expand_collapse"))
+    actions.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "invoke" | "toggle" | "select" | "expand_collapse" | "legacy_action"
+        )
+    })
 }
 
 fn click_verb(button: &str, count: u32) -> String {
@@ -2739,7 +3837,7 @@ fn resolve_fresh_coord_context(
     win: &RawWindow,
     coord_space: crate::model::CoordSpace,
     session: &SessionStore,
-) -> Result<(Rect, Option<ImageMeta>), DesktopError> {
+) -> Result<(Rect, Option<Arc<ImageMeta>>), DesktopError> {
     let wid = hwnd_to_i64(win.hwnd);
     let fresh_bounds = get_hwnd_rect(win.hwnd).unwrap_or(win.bounds);
     let cached = session.get_by_window_id(wid);
@@ -2897,6 +3995,9 @@ pub fn click(
             params.element_index,
             params.element_id.as_deref(),
         )?;
+        if cfg.safety_gate {
+            safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+        }
         assert_input_allowed_for_pid(cached.pid)?;
         let hwnd = i64_to_hwnd(cached.window_id);
         assert_window_responds(hwnd, &params.app)?;
@@ -2910,9 +4011,17 @@ pub fn click(
                 let _ = activate_window(hwnd);
             }
         }
-        let pre_hash = capture_live_tree_hash(hwnd, cached.window_bounds);
+        let pre_hash = fast_pre_action_hash(
+            session,
+            cached.window_id,
+            i64_to_hwnd(rec.window_hwnd),
+            cached.window_bounds,
+        );
 
-        if method == "accessibility" || (method == "auto" && params.mouse_button == "left" && params.click_count == 1) {
+        if (method == "accessibility"
+            || (method == "auto" && params.mouse_button == "left" && params.click_count == 1))
+            && params.modifiers.is_empty()
+        {
             let (uia, req) = create_uia_and_cache()?;
             let el = find_live_element(&uia, &req, &rec)?;
             let parent_combo = if rec.role.eq_ignore_ascii_case("ListItem") {
@@ -2922,7 +4031,7 @@ pub fn click(
             };
             if let Ok(inv) = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) } {
                 unsafe { inv.Invoke() }.map_err(|e| DesktopError::uncertain(format!("UIA Invoke failed: {e}")))?;
-                std::thread::sleep(Duration::from_millis(60));
+                post_action_pause(cfg, 30);
                 if let Some(receipt) = try_collapse_parent_combobox(
                     parent_combo,
                     &rec,
@@ -2991,6 +4100,34 @@ pub fn click(
                     settle_after_action: false,
                 });
             }
+            if !rec.is_password {
+                if let Ok(leg) = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    )
+                } {
+                    let has_def = unsafe { leg.CurrentDefaultAction() }
+                        .is_ok_and(|a| !a.is_empty());
+                    if has_def {
+                        unsafe { leg.DoDefaultAction() }.map_err(|e| {
+                            DesktopError::uncertain(format!("UIA LegacyIAccessible DoDefaultAction failed: {e}"))
+                        })?;
+                        post_action_pause(cfg, 30);
+                        return Ok(ActionReceipt {
+                            delivery: DeliveryStatus::DeliveredUnverified,
+                            via: "uia_legacy_default".into(),
+                            message: format!(
+                                "Clicked [{}] {} via UIA LegacyIAccessible DoDefaultAction.",
+                                rec.index, rec.role
+                            ),
+                            window_id: cached.window_id,
+                            pre_action_tree_hash: pre_hash,
+                            allow_hash_verification: true,
+                            settle_after_action: false,
+                        });
+                    }
+                }
+            }
             if method == "accessibility" {
                 return Err(DesktopError::not_supported(format!(
                     "Element [{}] ({}) does not expose an accessibility click pattern",
@@ -3027,13 +4164,14 @@ pub fn click(
                 let _ = activate_window(hwnd);
             }
             verify_global_point(hwnd, cached.window_bounds, cx.round() as i32, cy.round() as i32)?;
+            let _mods = HeldModifiersGuard::press(&params.modifiers)?;
             send_global_click(
                 cx.round() as i32,
                 cy.round() as i32,
                 &params.mouse_button,
                 params.click_count,
             )?;
-            std::thread::sleep(Duration::from_millis(60));
+            post_action_pause(cfg, 30);
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
                 via: "global".into(),
@@ -3052,7 +4190,7 @@ pub fn click(
             &params.mouse_button,
             params.click_count,
         )?;
-        std::thread::sleep(Duration::from_millis(60));
+        post_action_pause(cfg, 30);
         return Ok(ActionReceipt {
             delivery: DeliveryStatus::DeliveredUnverified,
             via: "app_post".into(),
@@ -3090,12 +4228,45 @@ pub fn click(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta.as_ref(),
+        img_meta.as_deref(),
     )?;
     let sxi = sx.round() as i32;
     let syi = sy.round() as i32;
+
+    if params.verify_patch.unwrap_or(cfg.verify_visual_patch)
+        && matches!(params.coord_space, CoordSpace::Screenshot | CoordSpace::Normalized)
+    {
+        if let Some(ref meta) = img_meta {
+            if meta.patch_grid.len() == 256 && bounds.width > 0.0 && bounds.height > 0.0 {
+                let norm_x = (sx - bounds.x) / bounds.width;
+                let norm_y = (sy - bounds.y) / bounds.height;
+                if let Some(live_luma) = sample_live_cell_luma(win_hwnd, sxi, syi, bounds) {
+                    if !patch_cell_matches(&meta.patch_grid, norm_x, norm_y, live_luma, 36) {
+                        return Err(DesktopError::stale(
+                            "Visual target under screenshot/normalized coordinates changed since last observation; call `get_app_state` again.",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let hit_info = create_uia_and_cache()
+        .ok()
+        .and_then(|(uia, _)| resolve_uia_hit_element(&uia, sxi, syi, win_hwnd));
+    if cfg.safety_gate {
+        if let Some((ref hit_role, ref hit_name)) = hit_info {
+            safety::check_target_element(hit_role, hit_name, &win.title, params.confirm)?;
+        }
+    }
+
     let verb = click_verb(&params.mouse_button, params.click_count);
-    let pre_hash = capture_live_tree_hash(win_hwnd, bounds);
+    let pre_hash = fast_pre_action_hash(session, wid, win.uia_hwnd, bounds);
+    let hit_suffix = hit_info
+        .as_ref()
+        .filter(|(_, n)| !n.is_empty())
+        .map(|(r, n)| format!(" [hit: {r} \"{}\"]", limit_text(&redact_secrets_in_text(n), TextLimit::Chars(32))))
+        .unwrap_or_default();
 
     if params.click_method == "global" || (params.click_method == "auto" && cfg.allow_global_input) {
         if !cfg.allow_global_input {
@@ -3107,12 +4278,13 @@ pub fn click(
             let _ = activate_window(win_hwnd);
         }
         verify_global_point(win_hwnd, bounds, sxi, syi)?;
+        let _mods = HeldModifiersGuard::press(&params.modifiers)?;
         send_global_click(sxi, syi, &params.mouse_button, params.click_count)?;
-        std::thread::sleep(Duration::from_millis(60));
+        post_action_pause(cfg, 30);
         return Ok(ActionReceipt {
             delivery: DeliveryStatus::DeliveredUnverified,
             via: "global".into(),
-            message: format!("{verb} ({x:.0}, {y:.0}) via global pointer."),
+            message: format!("{verb} ({x:.0}, {y:.0}) via global pointer.{hit_suffix}"),
             window_id: wid,
             pre_action_tree_hash: pre_hash,
             allow_hash_verification: true,
@@ -3121,11 +4293,132 @@ pub fn click(
     }
 
     post_client_click(win_hwnd, sxi, syi, &params.mouse_button, params.click_count)?;
-    std::thread::sleep(Duration::from_millis(60));
+    post_action_pause(cfg, 30);
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "app_post".into(),
-        message: format!("{verb} ({x:.0}, {y:.0}) via app_post."),
+        message: format!("{verb} ({x:.0}, {y:.0}) via app_post.{hit_suffix}"),
+        window_id: wid,
+        pre_action_tree_hash: pre_hash,
+        allow_hash_verification: true,
+        settle_after_action: false,
+    })
+}
+
+pub fn hover(
+    params: &HoverParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+
+    let (win_hwnd, uia_hwnd, wid, bounds, sx, sy) = if params.element_index.is_some()
+        || params.element_id.is_some()
+    {
+        let (cached, rec) = require_cached_element(
+            session,
+            &params.app,
+            params.window_id,
+            params.element_index,
+            params.element_id.as_deref(),
+        )?;
+        assert_input_allowed_for_pid(cached.pid)?;
+        let b = rec.bounds.ok_or_else(|| {
+            DesktopError::state_unavailable("Element has no bounding rectangle to hover")
+        })?;
+        let (cx, cy) = b.center();
+        (
+            i64_to_hwnd(cached.window_id),
+            i64_to_hwnd(rec.window_hwnd),
+            cached.window_id,
+            cached.window_bounds,
+            cx,
+            cy,
+        )
+    } else if let (Some(x), Some(y)) = (params.x, params.y) {
+        let win = resolve_target_window(&params.app, params.window_id)?;
+        let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
+        assert_input_allowed_for_pid(win.pid)?;
+        let (sx, sy) = resolve_point_to_screen(
+            x,
+            y,
+            params.coord_space,
+            params.screenshot_id.as_deref(),
+            bounds,
+            img_meta.as_deref(),
+        )?;
+        (
+            win.hwnd,
+            win.uia_hwnd,
+            hwnd_to_i64(win.hwnd),
+            bounds,
+            sx,
+            sy,
+        )
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`).",
+        ));
+    };
+
+    assert_window_responds(win_hwnd, &params.app)?;
+    let sxi = sx.round() as i32;
+    let syi = sy.round() as i32;
+    let pre_hash = fast_pre_action_hash(session, wid, uia_hwnd, bounds);
+
+    let use_global = params.hover_method == "global"
+        || (params.hover_method == "auto" && cfg.allow_global_input);
+    if use_global {
+        if !cfg.allow_global_input {
+            return Err(DesktopError::perm_denied(
+                "hover_method `global` is disabled; enable Global Physical Input & Shortcuts.",
+            ));
+        }
+        let (ax, ay) = screen_to_virtual_abs(sxi, syi);
+        let inp = [INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: EVENT_TAG,
+                },
+            },
+        }];
+        if unsafe { SendInput(&inp, std::mem::size_of::<INPUT>() as i32) } == 0 {
+            return Err(DesktopError::action_failed("SendInput hover move failed"));
+        }
+        if params.dwell_ms > 0 {
+            std::thread::sleep(Duration::from_millis(params.dwell_ms.min(5000)));
+        }
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: "global".into(),
+            message: format!("Hovered at ({sxi}, {syi}) via global pointer."),
+            window_id: wid,
+            pre_action_tree_hash: pre_hash,
+            allow_hash_verification: true,
+            settle_after_action: false,
+        });
+    }
+
+    let mut pt = POINT { x: sxi, y: syi };
+    unsafe {
+        let _ = ScreenToClient(win_hwnd, &mut pt);
+        let lp = LPARAM(((pt.y & 0xFFFF) << 16 | (pt.x & 0xFFFF)) as isize);
+        let _ = PostMessageW(win_hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
+    }
+    if params.dwell_ms > 0 {
+        std::thread::sleep(Duration::from_millis(params.dwell_ms.min(5000)));
+    }
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredUnverified,
+        via: "app_post".into(),
+        message: format!("Hovered at ({sxi}, {syi}) via WM_MOUSEMOVE."),
         window_id: wid,
         pre_action_tree_hash: pre_hash,
         allow_hash_verification: true,
@@ -3135,6 +4428,7 @@ pub fn click(
 
 pub fn perform_secondary_action(
     params: &SecondaryActionParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     let _com = ComGuard::init()?;
@@ -3145,18 +4439,51 @@ pub fn perform_secondary_action(
         Some(params.element_index),
         params.element_id.as_deref(),
     )?;
+    if cfg.safety_gate {
+        safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+    }
     assert_input_allowed_for_pid(cached.pid)?;
-    let hwnd = i64_to_hwnd(cached.window_id);
-    let pre_hash = capture_live_tree_hash(hwnd, cached.window_bounds);
+    let pre_hash = fast_pre_action_hash(
+        session,
+        cached.window_id,
+        i64_to_hwnd(rec.window_hwnd),
+        cached.window_bounds,
+    );
     let (uia, req) = create_uia_and_cache()?;
     let el = find_live_element(&uia, &req, &rec)?;
     let act = params.action.trim().to_ascii_lowercase();
 
     match act.as_str() {
         "invoke" | "press" => {
-            let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+            if let Ok(p) = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) } {
+                unsafe { p.Invoke() }.map_err(|e| DesktopError::uncertain(format!("Invoke failed: {e}")))?;
+            } else if !rec.is_password {
+                let leg = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                        UIA_LegacyIAccessiblePatternId,
+                    )
+                }
                 .map_err(|_| DesktopError::not_supported("Element does not support `invoke`"))?;
-            unsafe { p.Invoke() }.map_err(|e| DesktopError::uncertain(format!("Invoke failed: {e}")))?;
+                unsafe { leg.DoDefaultAction() }
+                    .map_err(|e| DesktopError::uncertain(format!("Legacy DoDefaultAction failed: {e}")))?;
+            } else {
+                return Err(DesktopError::not_supported("Element does not support `invoke`"));
+            }
+        }
+        "default_action" => {
+            if rec.is_password {
+                return Err(DesktopError::perm_denied(
+                    "Legacy default_action is disabled on password fields",
+                ));
+            }
+            let leg = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                )
+            }
+            .map_err(|_| DesktopError::not_supported("Element does not support `default_action`"))?;
+            unsafe { leg.DoDefaultAction() }
+                .map_err(|e| DesktopError::uncertain(format!("Legacy DoDefaultAction failed: {e}")))?;
         }
         "toggle" => {
             let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
@@ -3202,7 +4529,7 @@ pub fn perform_secondary_action(
         }
         other => {
             return Err(DesktopError::invalid_args(format!(
-                "Unsupported action `{other}` (supported: invoke, toggle, select, expand, collapse, focus, increment, decrement)"
+                "Unsupported action `{other}` (supported: invoke, default_action, toggle, select, expand, collapse, focus, increment, decrement)"
             )));
         }
     }
@@ -3327,7 +4654,7 @@ pub fn scroll(
             i64_to_hwnd(cached.window_id)
         };
         let top_hwnd = i64_to_hwnd(cached.window_id);
-        let pre_hash = capture_live_tree_hash(top_hwnd, cached.window_bounds);
+        let pre_hash = fast_pre_action_hash(session, cached.window_id, top_hwnd, cached.window_bounds);
         let (sx, sy) = rec
             .bounds
             .map(|b| b.center())
@@ -3362,7 +4689,7 @@ pub fn scroll(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta.as_ref(),
+        img_meta.as_deref(),
     )?;
     let sxi = sx.round() as i32;
     let syi = sy.round() as i32;
@@ -3373,7 +4700,7 @@ pub fn scroll(
             let _ = activate_window(hwnd);
         }
         if verify_global_point(hwnd, bounds, sxi, syi).is_ok() {
-            let pre_hash = capture_live_tree_hash(hwnd, bounds);
+            let pre_hash = fast_pre_action_hash(session, wid, hwnd, bounds);
             let (ax, ay) = screen_to_virtual_abs(sxi, syi);
             let (flag, signed_delta) = match dir.as_str() {
                 "up" => (MOUSEEVENTF_WHEEL, delta),
@@ -3390,7 +4717,7 @@ pub fn scroll(
                         mouseData: 0,
                         dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: EVENT_TAG,
                     },
                 },
             }];
@@ -3405,7 +4732,7 @@ pub fn scroll(
                         mouseData: signed_delta as u32,
                         dwFlags: flag,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: EVENT_TAG,
                     },
                 },
             }];
@@ -3422,7 +4749,7 @@ pub fn scroll(
         }
     }
 
-    let pre_hash = capture_live_tree_hash(hwnd, bounds);
+    let pre_hash = fast_pre_action_hash(session, wid, hwnd, bounds);
     post_wheel(hwnd, sxi, syi, &dir, delta)?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
@@ -3497,7 +4824,7 @@ pub fn drag(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta.as_ref(),
+        img_meta.as_deref(),
     )?;
     let (tx, ty) = resolve_point_to_screen(
         params.to_x,
@@ -3505,7 +4832,7 @@ pub fn drag(
         params.coord_space,
         params.screenshot_id.as_deref(),
         bounds,
-        img_meta.as_ref(),
+        img_meta.as_deref(),
     )?;
     let fxi = fx.round() as i32;
     let fyi = fy.round() as i32;
@@ -3513,6 +4840,7 @@ pub fn drag(
     let tyi = ty.round() as i32;
 
     if cfg.allow_global_input {
+        let _mods = HeldModifiersGuard::press(&params.modifiers)?;
         if !is_pid_or_hwnd_foreground(hwnd, pid) {
             let _ = activate_window(hwnd);
         }
@@ -3536,7 +4864,13 @@ pub fn drag(
             fyi >= before_rect.y.round() as i32 && (fyi - before_rect.y.round() as i32) <= 44;
         let is_titlebar_drag = hit_res == 2 || in_top_44px;
 
-        let pre_hash = capture_live_tree_hash(hwnd, bounds);
+        let (down_flag, up_flag) = match params.mouse_button.to_ascii_lowercase().as_str() {
+            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+
+        let pre_hash = fast_pre_action_hash(session, wid, hwnd, bounds);
         let uia_opt = create_uia_and_cache().ok();
         let pre_selection = uia_opt
             .as_ref()
@@ -3554,27 +4888,46 @@ pub fn drag(
                         mouseData: 0,
                         dwFlags: flags,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: EVENT_TAG,
                     },
                 },
             }];
             unsafe { SendInput(&inp, std::mem::size_of::<INPUT>() as i32) };
         };
+        let mut monitor = ScopedInputMonitor::start();
+        if let Some(m) = monitor.as_mut() {
+            m.set_expected_pointer(fxi, fyi);
+        }
         send_mouse(ax0, ay0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
         std::thread::sleep(Duration::from_millis(20));
-        send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN);
+        if let Some(m) = monitor.as_mut() {
+            m.check_user_takeover()?;
+        }
+        send_mouse(0, 0, down_flag);
         std::thread::sleep(Duration::from_millis(35));
-        let steps = 12;
+        let steps = params.steps.clamp(1, 60);
+        let total_ms = params.duration_ms.min(5000);
+        let step_delay = (total_ms / steps as u64).max(1);
         for s in 1..=steps {
             let t = s as f64 / steps as f64;
+            let px = (fxi as f64 + (txi - fxi) as f64 * t).round() as i32;
+            let py = (fyi as f64 + (tyi - fyi) as f64 * t).round() as i32;
+            if let Some(m) = monitor.as_mut() {
+                if let Err(err) = m.check_user_takeover() {
+                    send_mouse(0, 0, up_flag);
+                    return Err(err);
+                }
+                m.set_expected_pointer(px, py);
+            }
             let cx = (ax0 as f64 + (ax1 - ax0) as f64 * t).round() as i32;
             let cy = (ay0 as f64 + (ay1 - ay0) as f64 * t).round() as i32;
             send_mouse(cx, cy, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(step_delay));
         }
         std::thread::sleep(Duration::from_millis(25));
-        send_mouse(0, 0, MOUSEEVENTF_LEFTUP);
-        std::thread::sleep(Duration::from_millis(80));
+        send_mouse(0, 0, up_flag);
+        drop(monitor);
+        post_action_pause(cfg, 30);
 
         let after_rect = get_hwnd_rect(hwnd).unwrap_or(before_rect);
         let moved_x = after_rect.x - before_rect.x;
@@ -3652,11 +5005,16 @@ pub fn drag(
     }
     let lp0 = LPARAM(((p0.y & 0xFFFF) << 16 | (p0.x & 0xFFFF)) as isize);
     let lp1 = LPARAM(((p1.y & 0xFFFF) << 16 | (p1.x & 0xFFFF)) as isize);
+    let (wm_down, wm_up, wparam_down) = match params.mouse_button.to_ascii_lowercase().as_str() {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, 2usize),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, 16usize),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, 1usize),
+    };
     unsafe {
         let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lp0);
-        let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), lp0);
-        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(1), lp1);
-        let _ = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), lp1);
+        let _ = PostMessageW(hwnd, wm_down, WPARAM(wparam_down), lp0);
+        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(wparam_down), lp1);
+        let _ = PostMessageW(hwnd, wm_up, WPARAM(0), lp1);
     }
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
@@ -3678,7 +5036,7 @@ fn push_vk_tap(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
                 wScan: 0,
                 dwFlags: KEYBD_EVENT_FLAGS(0),
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: EVENT_TAG,
             },
         },
     });
@@ -3690,18 +5048,25 @@ fn push_vk_tap(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
                 wScan: 0,
                 dwFlags: KEYEVENTF_KEYUP,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: EVENT_TAG,
             },
         },
     });
 }
 
-fn send_global_unicode_text(text: &str) -> Result<(), DesktopError> {
+fn send_global_unicode_text(
+    text: &str,
+    mut monitor: Option<&mut ScopedInputMonitor>,
+) -> Result<(), DesktopError> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let chars: Vec<char> = normalized.chars().collect();
     let chunks: Vec<&[char]> = chars.chunks(40).collect();
-    let multi_chunk = chunks.len() > 1;
+    let num_chunks = chunks.len();
+    let multi_chunk = num_chunks > 1;
     for (idx, chunk) in chunks.into_iter().enumerate() {
+        if let Some(m) = monitor.as_deref_mut() {
+            m.check_user_takeover()?;
+        }
         let mut inputs = Vec::with_capacity(chunk.len() * 4);
         for &ch in chunk {
             match ch {
@@ -3721,7 +5086,7 @@ fn send_global_unicode_text(text: &str) -> Result<(), DesktopError> {
                                         wScan: u,
                                         dwFlags: KEYEVENTF_UNICODE,
                                         time: 0,
-                                        dwExtraInfo: 0,
+                                        dwExtraInfo: EVENT_TAG,
                                     },
                                 },
                             });
@@ -3735,7 +5100,7 @@ fn send_global_unicode_text(text: &str) -> Result<(), DesktopError> {
                                         wScan: u,
                                         dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                                         time: 0,
-                                        dwExtraInfo: 0,
+                                        dwExtraInfo: EVENT_TAG,
                                     },
                                 },
                             });
@@ -3750,7 +5115,7 @@ fn send_global_unicode_text(text: &str) -> Result<(), DesktopError> {
                                     wScan: u,
                                     dwFlags: KEYEVENTF_UNICODE,
                                     time: 0,
-                                    dwExtraInfo: 0,
+                                    dwExtraInfo: EVENT_TAG,
                                 },
                             },
                         });
@@ -3762,7 +5127,7 @@ fn send_global_unicode_text(text: &str) -> Result<(), DesktopError> {
                                     wScan: u,
                                     dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                                     time: 0,
-                                    dwExtraInfo: 0,
+                                    dwExtraInfo: EVENT_TAG,
                                 },
                             },
                         });
@@ -3776,7 +5141,7 @@ fn send_global_unicode_text(text: &str) -> Result<(), DesktopError> {
                 return Err(DesktopError::action_failed("SendInput type_text failed"));
             }
         }
-        if multi_chunk && idx + 1 < chars.chunks(40).len() {
+        if multi_chunk && idx + 1 < num_chunks {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -3843,6 +5208,10 @@ pub fn type_text(
         return Err(DesktopError::invalid_args(
             "`text` must not be empty; use `set_value` with \"\" to clear a field.",
         ));
+    }
+    if cfg.safety_gate {
+        let is_term = safety::is_terminal_context("", "", &params.app);
+        safety::check_type_text(&params.text, is_term, params.confirm)?;
     }
     ensure_per_monitor_dpi_aware();
     let _com = ComGuard::init()?;
@@ -3947,6 +5316,7 @@ pub fn type_text(
             "key_method `global` is disabled; enable Global Physical Input & Shortcuts in Waystone -> Desktop Pilot -> Setup / Configure (or unset WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=0).",
         ));
     }
+    ensure_no_user_modifiers_held(&[])?;
 
     if !ensure_foreground_with_retry(win_hwnd, pid)? {
         return Err(DesktopError::action_failed(
@@ -3982,7 +5352,13 @@ pub fn type_text(
         }
     }
 
-    send_global_unicode_text(&params.text)?;
+    let mut monitor = if params.text.chars().count() > 40 {
+        ScopedInputMonitor::start()
+    } else {
+        None
+    };
+    send_global_unicode_text(&params.text, monitor.as_mut())?;
+    drop(monitor);
 
     if let Some(ref el) = live_el {
         if !is_password {
@@ -4067,20 +5443,50 @@ pub fn type_text(
 pub fn press_key(
     params: &PressKeyParams,
     cfg: &DesktopConfig,
-    _session: &SessionStore,
+    session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_per_monitor_dpi_aware();
     let _com = ComGuard::init()?;
     let parsed = parse_key_spec(&params.key)?;
-    let vk = to_windows_vk(parsed.key).ok_or_else(|| {
-        DesktopError::invalid_args(format!("No Windows Virtual-Key mapping for `{}`", params.key))
-    })?;
+    let (vk, vk_needs_shift) = if let Some(v) = to_windows_vk(parsed.key) {
+        (v, false)
+    } else if let KeyCode::Char(c) = parsed.key {
+        let mut buf = [0u16; 2];
+        let units = c.encode_utf16(&mut buf);
+        if units.len() == 1 {
+            let hkl = unsafe { GetKeyboardLayout(0) };
+            let scan = unsafe { VkKeyScanExW(units[0], hkl) };
+            if scan != -1 {
+                let lo = (scan & 0xFF) as u16;
+                let hi = (scan >> 8) & 0xFF;
+                (lo, (hi & 1) != 0)
+            } else {
+                return Err(DesktopError::invalid_args(format!(
+                    "No Windows Virtual-Key mapping for `{}`",
+                    params.key
+                )));
+            }
+        } else {
+            return Err(DesktopError::invalid_args(format!(
+                "No Windows Virtual-Key mapping for `{}`",
+                params.key
+            )));
+        }
+    } else {
+        return Err(DesktopError::invalid_args(format!(
+            "No Windows Virtual-Key mapping for `{}`",
+            params.key
+        )));
+    };
 
     let w = resolve_target_window(&params.app, params.window_id)?;
+    if cfg.safety_gate {
+        safety::check_press_key(&parsed, None, Some(&w.title), params.confirm)?;
+    }
     let (hwnd, pid, win_bounds) = (w.hwnd, w.pid, w.bounds);
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(hwnd, &params.app)?;
-    let pre_hash = capture_live_tree_hash(hwnd, win_bounds);
+    let pre_hash = fast_pre_action_hash(session, hwnd_to_i64(hwnd), hwnd, win_bounds);
 
     let use_global = params.key_method == "global"
         || (params.key_method == "auto" && !parsed.modifiers.is_empty() && cfg.allow_global_input);
@@ -4090,12 +5496,13 @@ pub fn press_key(
                 "key_method `global` is disabled; enable Global Physical Input & Shortcuts in Waystone -> Desktop Pilot -> Setup / Configure (or unset WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=0).",
             ));
         }
+        ensure_no_user_modifiers_held(&[])?;
         if !ensure_foreground_with_retry(hwnd, pid)? {
             return Err(DesktopError::action_failed(
                 "Target app could not be brought to the foreground for global key press after retries; call `focus_window` first and retry.",
             ));
         }
-        let mod_vks: Vec<VIRTUAL_KEY> = parsed
+        let mut mod_vks: Vec<VIRTUAL_KEY> = parsed
             .modifiers
             .iter()
             .map(|m| match m {
@@ -4105,6 +5512,9 @@ pub fn press_key(
                 Modifier::Super => VK_LWIN,
             })
             .collect();
+        if vk_needs_shift && !mod_vks.contains(&VK_SHIFT) {
+            mod_vks.push(VK_SHIFT);
+        }
         let mut inputs = Vec::new();
         for &mvk in &mod_vks {
             inputs.push(INPUT {
@@ -4115,7 +5525,7 @@ pub fn press_key(
                         wScan: 0,
                         dwFlags: KEYBD_EVENT_FLAGS(0),
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: EVENT_TAG,
                     },
                 },
             });
@@ -4128,7 +5538,7 @@ pub fn press_key(
                     wScan: 0,
                     dwFlags: KEYBD_EVENT_FLAGS(0),
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: EVENT_TAG,
                 },
             },
         });
@@ -4140,7 +5550,7 @@ pub fn press_key(
                     wScan: 0,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: EVENT_TAG,
                 },
             },
         });
@@ -4153,7 +5563,7 @@ pub fn press_key(
                         wScan: 0,
                         dwFlags: KEYEVENTF_KEYUP,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: EVENT_TAG,
                     },
                 },
             });
@@ -4209,6 +5619,7 @@ pub fn press_key(
 
 pub fn set_value(
     params: &SetValueParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     let _com = ComGuard::init()?;
@@ -4219,6 +5630,13 @@ pub fn set_value(
         Some(params.element_index),
         params.element_id.as_deref(),
     )?;
+    if cfg.safety_gate {
+        safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+        if !params.value.is_empty() {
+            let is_term = safety::is_terminal_context(&rec.role, &rec.class_name, &cached.app_name);
+            safety::check_type_text(&params.value, is_term, params.confirm)?;
+        }
+    }
     assert_input_allowed_for_pid(cached.pid)?;
     let (uia, req) = create_uia_and_cache()?;
     let el = find_live_element(&uia, &req, &rec)?;
@@ -4294,6 +5712,245 @@ pub fn set_value(
     )))
 }
 
+static OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn clear_overlays() {
+    OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+fn virtual_screen_rect() -> Rect {
+    unsafe {
+        Rect {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN) as f64,
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN) as f64,
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as f64,
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as f64,
+        }
+    }
+}
+
+pub fn annotate_screen(
+    params: &AnnotateParams,
+    session: &SessionStore,
+) -> Result<String, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    if params.action == AnnotateAction::Clear {
+        clear_overlays();
+        return Ok("Cleared on-screen annotations.".into());
+    }
+    if params.items.is_empty() {
+        return Err(DesktopError::invalid_args(
+            "`items` must not be empty when action is `draw`",
+        ));
+    }
+
+    let vscreen = virtual_screen_rect();
+    let mut resolved = Vec::with_capacity(params.items.len());
+    let mut primary_wid = 0i64;
+
+    for item in &params.items {
+        let mut rect_opt = None;
+        let (bounds, img_meta, wid) = if let Some(ref app) = item.app {
+            if item.element_index.is_some() || item.element_id.is_some() {
+                let (cached, rec) = require_cached_element(
+                    session,
+                    app,
+                    item.window_id,
+                    item.element_index,
+                    item.element_id.as_deref(),
+                )?;
+                rect_opt = rec.bounds;
+                (cached.window_bounds, cached.image_meta.clone(), cached.window_id)
+            } else {
+                let win = resolve_target_window(app, item.window_id)?;
+                let (b, im) = resolve_fresh_coord_context(&win, item.coord_space, session)?;
+                (b, im, hwnd_to_i64(win.hwnd))
+            }
+        } else if let Some(wid) = item.window_id {
+            if let Some(cached) = session.get_by_window_id(wid) {
+                (cached.window_bounds, cached.image_meta.clone(), wid)
+            } else {
+                (vscreen, None, wid)
+            }
+        } else {
+            (vscreen, None, 0)
+        };
+        if primary_wid == 0 && wid != 0 {
+            primary_wid = wid;
+        }
+
+        let rect = if let Some(r) = rect_opt {
+            r
+        } else {
+            let x = item.x.ok_or_else(|| {
+                DesktopError::invalid_args("Annotation item requires (`x`, `y`) or (`app` + `element_index`/`element_id`)")
+            })?;
+            let y = item.y.ok_or_else(|| {
+                DesktopError::invalid_args("Annotation item requires (`x`, `y`) or (`app` + `element_index`/`element_id`)")
+            })?;
+            let (sx, sy) = resolve_point_to_screen(
+                x,
+                y,
+                item.coord_space,
+                item.screenshot_id.as_deref(),
+                bounds,
+                img_meta.as_deref(),
+            )?;
+            let (sw, sh) = match item.coord_space {
+                crate::model::CoordSpace::Normalized => (
+                    item.width.map(|w| w * bounds.width / 1000.0).unwrap_or(48.0),
+                    item.height.map(|h| h * bounds.height / 1000.0).unwrap_or(48.0),
+                ),
+                _ => (item.width.unwrap_or(48.0), item.height.unwrap_or(48.0)),
+            };
+            Rect {
+                x: sx,
+                y: sy,
+                width: sw.max(8.0),
+                height: sh.max(8.0),
+            }
+        };
+
+        let to_point = if let (Some(tx), Some(ty)) = (item.to_x, item.to_y) {
+            Some(resolve_point_to_screen(
+                tx,
+                ty,
+                item.coord_space,
+                item.screenshot_id.as_deref(),
+                bounds,
+                img_meta.as_deref(),
+            )?)
+        } else {
+            None
+        };
+
+        resolved.push(ResolvedAnnotation {
+            shape: item.shape,
+            rect,
+            to_point,
+            label: item.label.clone(),
+            step: item.step,
+            color: crate::overlay_render::parse_color_bgra(item.color.as_deref()),
+        });
+    }
+
+    let Some((ox, oy, canvas)) = crate::overlay_render::render_annotations(&resolved) else {
+        return Err(DesktopError::invalid_args("No drawable annotations"));
+    };
+
+    let my_gen = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let duration_ms = params.duration_ms.clamp(250, 30_000);
+
+    std::thread::Builder::new()
+        .name("waystone-desktop-overlay".into())
+        .spawn(move || unsafe {
+            let class_w: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title_w: Vec<u16> = "Waystone Guide Overlay\0".encode_utf16().collect();
+            let hinst = GetModuleHandleW(None)
+                .ok()
+                .map(|h| windows::Win32::Foundation::HINSTANCE(h.0))
+                .unwrap_or_default();
+            let ex_style = WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE;
+            let Ok(hwnd) = CreateWindowExW(
+                ex_style,
+                windows::core::PCWSTR(class_w.as_ptr()),
+                windows::core::PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                ox,
+                oy,
+                canvas.width as i32,
+                canvas.height as i32,
+                None,
+                None,
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+            let screen_dc = GetDC(None);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: canvas.width as i32,
+                    biHeight: -(canvas.height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            if let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                if !bits.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        canvas.bgra.as_ptr(),
+                        bits as *mut u8,
+                        canvas.bgra.len(),
+                    );
+                    let old = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+                    let pt_dst = POINT { x: ox, y: oy };
+                    let sz = SIZE {
+                        cx: canvas.width as i32,
+                        cy: canvas.height as i32,
+                    };
+                    let pt_src = POINT { x: 0, y: 0 };
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    let _ = UpdateLayeredWindow(
+                        hwnd,
+                        screen_dc,
+                        Some(&pt_dst),
+                        Some(&sz),
+                        mem_dc,
+                        Some(&pt_src),
+                        windows::Win32::Foundation::COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    );
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    SelectObject(mem_dc, old);
+                }
+                let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+
+            let deadline = Instant::now() + Duration::from_millis(duration_ms);
+            let mut msg = MSG::default();
+            while Instant::now() < deadline && OVERLAY_GEN.load(Ordering::SeqCst) == my_gen {
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_NOREMOVE).as_bool() {
+                    if !PeekMessageW(&mut msg, hwnd, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool() {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let _ = DestroyWindow(hwnd);
+        })
+        .map_err(|e| DesktopError::action_failed(format!("Failed to spawn overlay thread: {e}")))?;
+
+    let _ = primary_wid;
+    Ok(format!(
+        "Rendered {} annotation(s) on-screen for {}ms.",
+        resolved.len(),
+        duration_ms
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4301,7 +5958,9 @@ mod tests {
     fn mk_win(pid: u32, exe_stem: &str, title: &str, focused: bool) -> RawWindow {
         RawWindow {
             hwnd: HWND(pid as usize as *mut c_void),
+            uia_hwnd: HWND(pid as usize as *mut c_void),
             pid,
+            process_start_time: None,
             title: title.to_string(),
             class_name: String::new(),
             exe_name: format!("{exe_stem}.exe"),
@@ -4370,7 +6029,7 @@ mod tests {
                 height: 600.0,
             },
             image_meta: None,
-            elements: vec![ElementRecord {
+            elements: Arc::new(vec![ElementRecord {
                 index: 25,
                 element_id: "rt:42.456.4".into(),
                 runtime_id: vec![42, 456, 4],
@@ -4388,9 +6047,11 @@ mod tests {
                 window_hwnd: 456,
                 bounds: None,
                 actions: vec!["invoke".into()],
-            }],
+            }]),
             tree_hash: 1,
             ax_valid: true,
+            process_start_time: None,
+            last_unverified_action_sig: None,
             updated_at: Instant::now(),
         };
         store.put(state);
@@ -4415,6 +6076,16 @@ mod tests {
         let err_app =
             require_cached_element(&store, "NoSuchAppXYZ123", None, Some(1), None).unwrap_err();
         assert_eq!(err_app.code, crate::model::ErrorCode::AppNotFound);
+    }
+
+    #[test]
+    fn legacy_action_is_clickable_and_non_uwp_window_keeps_frame() {
+        assert!(has_clickable_action(&["legacy_action".to_string()]));
+        let h = HWND(99usize as *mut c_void);
+        assert_eq!(
+            resolve_uwp_core_window(h, 42, "notepad.exe", "Notepad"),
+            (42, h)
+        );
     }
 
     #[test]
@@ -4691,6 +6362,9 @@ mod tests {
             image_format: ImageFormat::Jpeg,
             max_image_bytes: 110_000,
             region: None,
+            since_image_hash: None,
+            only_if_changed: false,
+            private_app: None,
         });
         match cap_res {
             Ok(cap) => {

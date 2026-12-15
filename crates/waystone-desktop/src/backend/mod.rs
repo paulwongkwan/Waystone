@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
 use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_EDGE};
+use crate::keys::Modifier;
 use crate::model::{
     ActionReceipt, AppInfo, AppSnapshot, CoordSpace, DesktopError, DisplayInfo, DisplayLayout,
     ElementRecord, ImageMeta, Rect, ReturnStateMode, TextLimit, WindowInfo,
 };
+use crate::overlay_render::AnnotationShape;
 use crate::session::SessionStore;
 
 #[cfg(target_os = "windows")]
@@ -19,6 +21,9 @@ pub struct DesktopConfig {
     pub allow_global_input: bool,
     pub default_max_image_edge: u32,
     pub default_return_state: ReturnStateMode,
+    pub safety_gate: bool,
+    pub verify_visual_patch: bool,
+    pub skip_post_sleep: bool,
 }
 
 impl Default for DesktopConfig {
@@ -35,10 +40,15 @@ impl DesktopConfig {
         let max_edge = env_u32(env_map, "WAYSTONE_DESKTOP_MAX_IMAGE_EDGE")
             .filter(|&v| v >= 256)
             .unwrap_or(DEFAULT_MAX_IMAGE_EDGE);
+        let safety_gate = env_flag_opt(env_map, "WAYSTONE_DESKTOP_SAFETY_GATE").unwrap_or(false);
+        let verify_visual_patch = env_flag_opt(env_map, "WAYSTONE_DESKTOP_VERIFY_PATCH").unwrap_or(safety_gate);
         Self {
             allow_global_input: allow_global,
             default_max_image_edge: max_edge,
             default_return_state: ReturnStateMode::Ax,
+            safety_gate,
+            verify_visual_patch,
+            skip_post_sleep: false,
         }
     }
 }
@@ -77,6 +87,11 @@ pub struct GetStateParams {
     pub image_format: ImageFormat,
     pub max_image_bytes: usize,
     pub region: Option<Rect>,
+    pub since_tree_hash: Option<u64>,
+    pub since_image_hash: Option<String>,
+    pub only_if_changed: bool,
+    pub private_window_only: bool,
+    pub interactive_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +107,9 @@ pub struct CaptureScreenParams {
     pub image_format: ImageFormat,
     pub max_image_bytes: usize,
     pub region: Option<Rect>,
+    pub since_image_hash: Option<String>,
+    pub only_if_changed: bool,
+    pub private_app: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +120,7 @@ pub struct ScreenCapture {
     pub displays: Vec<DisplayInfo>,
     pub image_meta: ImageMeta,
     pub screenshot_base64: String,
+    pub unchanged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +169,23 @@ pub struct ClickParams {
     pub click_count: u32,
     pub mouse_button: String,
     pub click_method: String,
+    pub modifiers: Vec<Modifier>,
+    pub confirm: bool,
+    pub verify_patch: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HoverParams {
+    pub app: String,
+    pub window_id: Option<i64>,
+    pub element_index: Option<usize>,
+    pub element_id: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub coord_space: CoordSpace,
+    pub screenshot_id: Option<String>,
+    pub dwell_ms: u64,
+    pub hover_method: String,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +195,7 @@ pub struct SecondaryActionParams {
     pub element_index: usize,
     pub element_id: Option<String>,
     pub action: String,
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +222,11 @@ pub struct DragParams {
     pub to_y: f64,
     pub coord_space: CoordSpace,
     pub screenshot_id: Option<String>,
+    pub mouse_button: String,
+    pub modifiers: Vec<Modifier>,
+    pub steps: u32,
+    pub duration_ms: u64,
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +237,7 @@ pub struct TypeTextParams {
     pub element_index: Option<usize>,
     pub element_id: Option<String>,
     pub key_method: String,
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +246,7 @@ pub struct PressKeyParams {
     pub window_id: Option<i64>,
     pub key: String,
     pub key_method: String,
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +256,40 @@ pub struct SetValueParams {
     pub element_index: usize,
     pub element_id: Option<String>,
     pub value: String,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotateAction {
+    Draw,
+    Clear,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnnotationItem {
+    pub app: Option<String>,
+    pub window_id: Option<i64>,
+    pub element_index: Option<usize>,
+    pub element_id: Option<String>,
+    pub shape: AnnotationShape,
+    pub label: Option<String>,
+    pub color: Option<String>,
+    pub step: Option<u32>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub to_x: Option<f64>,
+    pub to_y: Option<f64>,
+    pub coord_space: CoordSpace,
+    pub screenshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnnotateParams {
+    pub action: AnnotateAction,
+    pub items: Vec<AnnotationItem>,
+    pub duration_ms: u64,
 }
 
 pub fn list_displays() -> Result<DisplayLayout, DesktopError> {
@@ -254,6 +332,15 @@ pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>,
             "Desktop Pilot is not supported on this OS",
         ))
     }
+}
+
+pub fn clear_overlays() {
+    #[cfg(target_os = "windows")]
+    windows::clear_overlays();
+    #[cfg(target_os = "macos")]
+    macos::clear_overlays();
+    #[cfg(target_os = "linux")]
+    linux::clear_overlays();
 }
 
 pub fn get_app_state(
@@ -316,17 +403,18 @@ pub fn click(
 
 pub fn perform_secondary_action(
     params: &SecondaryActionParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     #[cfg(target_os = "windows")]
-    return windows::perform_secondary_action(params, session);
+    return windows::perform_secondary_action(params, cfg, session);
     #[cfg(target_os = "macos")]
-    return macos::perform_secondary_action(params, session);
+    return macos::perform_secondary_action(params, cfg, session);
     #[cfg(target_os = "linux")]
-    return linux::perform_secondary_action(params, session);
+    return linux::perform_secondary_action(params, cfg, session);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (params, session);
+        let _ = (params, cfg, session);
         Err(DesktopError::not_supported(
             "Desktop Pilot is not supported on this OS",
         ))
@@ -415,17 +503,18 @@ pub fn press_key(
 
 pub fn set_value(
     params: &SetValueParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     #[cfg(target_os = "windows")]
-    return windows::set_value(params, session);
+    return windows::set_value(params, cfg, session);
     #[cfg(target_os = "macos")]
-    return macos::set_value(params, session);
+    return macos::set_value(params, cfg, session);
     #[cfg(target_os = "linux")]
-    return linux::set_value(params, session);
+    return linux::set_value(params, cfg, session);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (params, session);
+        let _ = (params, cfg, session);
         Err(DesktopError::not_supported(
             "Desktop Pilot is not supported on this OS",
         ))
@@ -477,6 +566,45 @@ pub fn move_window(
     return macos::move_window(params, session);
     #[cfg(target_os = "linux")]
     return linux::move_window(params, session);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (params, session);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn hover(
+    params: &HoverParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::hover(params, cfg, session);
+    #[cfg(target_os = "macos")]
+    return macos::hover(params, cfg, session);
+    #[cfg(target_os = "linux")]
+    return linux::hover(params, cfg, session);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (params, cfg, session);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn annotate_screen(
+    params: &AnnotateParams,
+    session: &SessionStore,
+) -> Result<String, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::annotate_screen(params, session);
+    #[cfg(target_os = "macos")]
+    return macos::annotate_screen(params, session);
+    #[cfg(target_os = "linux")]
+    return linux::annotate_screen(params, session);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (params, session);

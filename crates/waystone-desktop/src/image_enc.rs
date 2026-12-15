@@ -41,6 +41,94 @@ impl ImageFormat {
     }
 }
 
+/// Computes a 64-bit horizontal gradient perceptual dHash (16-char hex) from an RGBA buffer.
+pub fn compute_dhash_hex(rgba: &[u8], w: u32, h: u32) -> String {
+    if w < 9 || h < 8 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        return String::new();
+    }
+    let mut luma = [[0u16; 9]; 8];
+    for (row_idx, row) in luma.iter_mut().enumerate() {
+        let py = (((row_idx * 2 + 1) * h as usize) / 16).min(h as usize - 1);
+        let row_off = py * w as usize;
+        for (col_idx, cell) in row.iter_mut().enumerate() {
+            let px = (((col_idx * 2 + 1) * w as usize) / 18).min(w as usize - 1);
+            let off = (row_off + px) * 4;
+            let r = rgba[off] as u16;
+            let g = rgba[off + 1] as u16;
+            let b = rgba[off + 2] as u16;
+            *cell = (r * 30 + g * 59 + b * 11) / 100;
+        }
+    }
+    let mut bits = 0u64;
+    let mut bit_idx = 0u32;
+    for row in &luma {
+        for col_idx in 0..8 {
+            if row[col_idx] > row[col_idx + 1] {
+                bits |= 1u64 << bit_idx;
+            }
+            bit_idx += 1;
+        }
+    }
+    format!("{bits:016x}")
+}
+
+/// Computes a 256-byte (16x16) mean-luma grid from an RGBA buffer for fast TOCTOU patch checks.
+pub fn compute_luma_grid_16x16(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        return Vec::new();
+    }
+    let mut grid = Vec::with_capacity(256);
+    for gy in 0..16usize {
+        let y0 = (gy * h as usize) / 16;
+        let y1 = (((gy + 1) * h as usize) / 16).max(y0 + 1).min(h as usize);
+        for gx in 0..16usize {
+            let x0 = (gx * w as usize) / 16;
+            let x1 = (((gx + 1) * w as usize) / 16).max(x0 + 1).min(w as usize);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            let step_y = ((y1 - y0) / 4).max(1);
+            let step_x = ((x1 - x0) / 4).max(1);
+            let mut py = y0;
+            while py < y1 {
+                let mut px = x0;
+                while px < x1 {
+                    let off = (py * w as usize + px) * 4;
+                    let l = (rgba[off] as u64 * 30 + rgba[off + 1] as u64 * 59 + rgba[off + 2] as u64 * 11) / 100;
+                    sum += l;
+                    count += 1;
+                    px += step_x;
+                }
+                py += step_y;
+            }
+            grid.push((sum / count.max(1)) as u8);
+        }
+    }
+    grid
+}
+
+/// Checks whether `live_cell_luma` matches the cached 16x16 luma grid at `(norm_x, norm_y)` in `[0.0, 1.0]`,
+/// allowing a 3x3 neighborhood tolerance for sub-pixel/anti-aliasing shifts.
+pub fn patch_cell_matches(grid: &[u8], norm_x: f64, norm_y: f64, live_cell_luma: u8, max_diff: u8) -> bool {
+    if grid.len() != 256 {
+        return true;
+    }
+    let gx = ((norm_x.clamp(0.0, 0.999) * 16.0).floor() as isize).clamp(0, 15);
+    let gy = ((norm_y.clamp(0.0, 0.999) * 16.0).floor() as isize).clamp(0, 15);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let nx = gx + dx;
+            let ny = gy + dy;
+            if (0..16).contains(&nx) && (0..16).contains(&ny) {
+                let expected = grid[(ny as usize) * 16 + (nx as usize)];
+                if expected.abs_diff(live_cell_luma) <= max_diff {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Converts BGRA pixels in place to opaque RGBA pixels.
 pub fn bgra_to_rgba_in_place(buf: &mut [u8]) {
     for px in buf.as_chunks_mut::<4>().0 {
@@ -49,55 +137,128 @@ pub fn bgra_to_rgba_in_place(buf: &mut [u8]) {
     }
 }
 
-/// Fast zero-dependency bilinear downscaler for RGBA buffers.
+/// Single-pass fixed-point crop, optional BGRA->RGBA swizzle, and bilinear downscaler.
+#[allow(clippy::too_many_arguments)]
+fn crop_swizzle_downscale_to_rgba(
+    src: &[u8],
+    src_w: u32,
+    _src_h: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    max_edge: u32,
+    is_bgra: bool,
+) -> (Vec<u8>, u32, u32) {
+    let long = crop_w.max(crop_h);
+    let (dst_w, dst_h) = if max_edge == 0 || long <= max_edge {
+        (crop_w, crop_h)
+    } else {
+        let dw = ((crop_w as u64 * max_edge as u64 + (long as u64 / 2)) / long as u64).max(1) as u32;
+        let dh = ((crop_h as u64 * max_edge as u64 + (long as u64 / 2)) / long as u64).max(1) as u32;
+        (dw, dh)
+    };
+
+    let sw = src_w as usize;
+    let cw = crop_w as usize;
+    let ch = crop_h as usize;
+    let cx0 = crop_x as usize;
+    let cy0 = crop_y as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut dst = vec![0u8; dw * dh * 4];
+
+    if dst_w == crop_w && dst_h == crop_h {
+        let row_bytes = cw * 4;
+        for row in 0..ch {
+            let s_off = ((cy0 + row) * sw + cx0) * 4;
+            let d_off = row * row_bytes;
+            let s_row = &src[s_off..s_off + row_bytes];
+            let d_row = &mut dst[d_off..d_off + row_bytes];
+            if is_bgra {
+                for (sp, dp) in s_row.as_chunks::<4>().0.iter().zip(d_row.as_chunks_mut::<4>().0) {
+                    dp[0] = sp[2];
+                    dp[1] = sp[1];
+                    dp[2] = sp[0];
+                    dp[3] = 255;
+                }
+            } else {
+                d_row.copy_from_slice(s_row);
+            }
+        }
+        return (dst, dst_w, dst_h);
+    }
+
+    // Precompute horizontal fixed-point sample coordinates (8-bit weight 0..=256)
+    let mut x0_tab = Vec::with_capacity(dw);
+    let mut x1_tab = Vec::with_capacity(dw);
+    let mut wx_tab = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let num = (2 * dx + 1) * cw;
+        let den = 2 * dw;
+        // fx_256 = (num * 256 / den) - 128
+        let fx_256 = ((num as isize) * 256 / (den as isize)) - 128;
+        if fx_256 <= 0 {
+            x0_tab.push(cx0);
+            x1_tab.push(cx0);
+            wx_tab.push(0u32);
+        } else {
+            let x0 = (fx_256 as usize >> 8).min(cw - 1);
+            let x1 = (x0 + 1).min(cw - 1);
+            let wx = (fx_256 as u32) & 0xFF;
+            x0_tab.push(cx0 + x0);
+            x1_tab.push(cx0 + x1);
+            wx_tab.push(wx);
+        }
+    }
+
+    let (r_i, g_i, b_i) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+    for dy in 0..dh {
+        let num = (2 * dy + 1) * ch;
+        let den = 2 * dh;
+        let fy_256 = ((num as isize) * 256 / (den as isize)) - 128;
+        let (y0, y1, wy) = if fy_256 <= 0 {
+            (cy0, cy0, 0u32)
+        } else {
+            let y0 = (fy_256 as usize >> 8).min(ch - 1);
+            let y1 = (y0 + 1).min(ch - 1);
+            (cy0 + y0, cy0 + y1, (fy_256 as u32) & 0xFF)
+        };
+        let inv_wy = 256 - wy;
+        let row0 = &src[y0 * sw * 4..];
+        let row1 = &src[y1 * sw * 4..];
+        let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
+
+        for dx in 0..dw {
+            let i00 = x0_tab[dx] * 4;
+            let i10 = x1_tab[dx] * 4;
+            let wx = wx_tab[dx];
+            let inv_wx = 256 - wx;
+            let out_i = dx * 4;
+
+            for (dst_c, src_c) in [(0usize, r_i), (1, g_i), (2, b_i)] {
+                let p00 = row0[i00 + src_c] as u32;
+                let p10 = row0[i10 + src_c] as u32;
+                let p01 = row1[i00 + src_c] as u32;
+                let p11 = row1[i10 + src_c] as u32;
+                let top = p00 * inv_wx + p10 * wx;
+                let bot = p01 * inv_wx + p11 * wx;
+                dst_row[out_i + dst_c] = ((top * inv_wy + bot * wy + 32768) >> 16).min(255) as u8;
+            }
+            dst_row[out_i + 3] = 255;
+        }
+    }
+
+    (dst, dst_w, dst_h)
+}
+
+/// Fast integer bilinear downscaler for RGBA buffers.
 /// Returns `(pixels, out_w, out_h)` without copying if no downscaling is needed.
 pub fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_edge: u32) -> (Vec<u8>, u32, u32) {
     if max_edge == 0 || src_w.max(src_h) <= max_edge || src_w == 0 || src_h == 0 {
         return (src, src_w, src_h);
     }
-    let long = src_w.max(src_h) as f64;
-    let ratio = max_edge as f64 / long;
-    let dst_w = ((src_w as f64 * ratio).round() as u32).max(1);
-    let dst_h = ((src_h as f64 * ratio).round() as u32).max(1);
-
-    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-
-    for dy in 0..dh {
-        let fy = (dy as f64 + 0.5) * (sh as f64 / dh as f64) - 0.5;
-        let y0 = (fy.floor().max(0.0) as usize).min(sh - 1);
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = (fy - y0 as f64).clamp(0.0, 1.0);
-
-        for dx in 0..dw {
-            let fx = (dx as f64 + 0.5) * (sw as f64 / dw as f64) - 0.5;
-            let x0 = (fx.floor().max(0.0) as usize).min(sw - 1);
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = (fx - x0 as f64).clamp(0.0, 1.0);
-
-            let i00 = (y0 * sw + x0) * 4;
-            let i10 = (y0 * sw + x1) * 4;
-            let i01 = (y1 * sw + x0) * 4;
-            let i11 = (y1 * sw + x1) * 4;
-            let out_i = (dy * dw + dx) * 4;
-
-            for c in 0..3 {
-                let p00 = src[i00 + c] as f64;
-                let p10 = src[i10 + c] as f64;
-                let p01 = src[i01 + c] as f64;
-                let p11 = src[i11 + c] as f64;
-                let top = p00 + (p10 - p00) * wx;
-                let bot = p01 + (p11 - p01) * wx;
-                dst[out_i + c] = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
-            }
-            dst[out_i + 3] = 255;
-        }
-    }
-
-    (dst, dst_w, dst_h)
+    crop_swizzle_downscale_to_rgba(&src, src_w, src_h, 0, 0, src_w, src_h, max_edge, false)
 }
 
 pub fn encode_png_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
@@ -119,43 +280,7 @@ pub fn encode_png_base64(rgba: &[u8], width: u32, height: u32) -> Result<String>
 }
 
 pub fn encode_jpeg_bytes(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
-    let pixel_count = (width as usize) * (height as usize);
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in rgba.as_chunks::<4>().0.iter().take(pixel_count) {
-        rgb.push(px[0]);
-        rgb.push(px[1]);
-        rgb.push(px[2]);
-    }
-    let mut jpg_bytes = Vec::with_capacity(pixel_count / 6);
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_bytes, quality);
-    encoder.encode(&rgb, width, height, image::ExtendedColorType::Rgb8)?;
-    Ok(jpg_bytes)
-}
-
-pub fn crop_bgra(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    region: Rect,
-) -> Result<(Vec<u8>, u32, u32, f64, f64)> {
-    let rx = (region.x.floor() as i64).clamp(0, src_w as i64) as u32;
-    let ry = (region.y.floor() as i64).clamp(0, src_h as i64) as u32;
-    let rx2 = ((region.x + region.width).ceil() as i64).clamp(0, src_w as i64) as u32;
-    let ry2 = ((region.y + region.height).ceil() as i64).clamp(0, src_h as i64) as u32;
-    let cw = rx2.saturating_sub(rx);
-    let ch = ry2.saturating_sub(ry);
-    if cw < MIN_SCREENSHOT_DIM || ch < MIN_SCREENSHOT_DIM {
-        bail!("Requested crop region is too small or outside window ({cw}x{ch})");
-    }
-    let mut out = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
-    let src_stride = (src_w as usize) * 4;
-    let row_bytes = (cw as usize) * 4;
-    let x_off = (rx as usize) * 4;
-    for row in 0..ch as usize {
-        let start = (ry as usize + row) * src_stride + x_off;
-        out.extend_from_slice(&src[start..start + row_bytes]);
-    }
-    Ok((out, cw, ch, rx as f64, ry as f64))
+    Ok(crate::jpeg_enc::encode_rgba_to_jpeg(rgba, width, height, quality))
 }
 
 /// Validates dimensions, optionally crops a window-local region, converts BGRA -> RGBA,
@@ -169,8 +294,8 @@ pub fn capture_to_encoded_image(
     max_bytes: usize,
     region: Option<Rect>,
 ) -> Result<(String, ImageMeta)> {
-    capture_pixel_buffer_to_encoded_image(
-        bgra,
+    capture_slice_to_encoded_image(
+        &bgra,
         src_w,
         src_h,
         max_edge,
@@ -193,8 +318,8 @@ pub fn capture_rgba_to_encoded_image(
     max_bytes: usize,
     region: Option<Rect>,
 ) -> Result<(String, ImageMeta)> {
-    capture_pixel_buffer_to_encoded_image(
-        rgba,
+    capture_slice_to_encoded_image(
+        &rgba,
         src_w,
         src_h,
         max_edge,
@@ -205,9 +330,10 @@ pub fn capture_rgba_to_encoded_image(
     )
 }
 
+/// Zero-copy entry point for GDI/X11 pixel slices: crops, swizzles, and downscales in one pass.
 #[allow(clippy::too_many_arguments)]
-fn capture_pixel_buffer_to_encoded_image(
-    mut buf: Vec<u8>,
+pub fn capture_slice_to_encoded_image(
+    pixels: &[u8],
     src_w: u32,
     src_h: u32,
     max_edge: u32,
@@ -221,23 +347,29 @@ fn capture_pixel_buffer_to_encoded_image(
         bail!("Window screenshot is too small or degenerate ({src_w}x{src_h})");
     }
     let expected = (src_w as usize) * (src_h as usize) * 4;
-    if buf.len() < expected {
+    if pixels.len() < expected {
         bail!(
             "Screenshot buffer too small: got {} bytes, expected {expected}",
-            buf.len()
+            pixels.len()
         );
     }
-    buf.truncate(expected);
+    let slice = &pixels[..expected];
 
-    let (mut working, crop_w, crop_h, offset_x, offset_y) = if let Some(reg) = region {
-        crop_bgra(&buf, src_w, src_h, reg)?
+    let (crop_x, crop_y, crop_w, crop_h, offset_x, offset_y) = if let Some(reg) = region {
+        let rx = (reg.x.floor() as i64).clamp(0, src_w as i64) as u32;
+        let ry = (reg.y.floor() as i64).clamp(0, src_h as i64) as u32;
+        let rx2 = ((reg.x + reg.width).ceil() as i64).clamp(0, src_w as i64) as u32;
+        let ry2 = ((reg.y + reg.height).ceil() as i64).clamp(0, src_h as i64) as u32;
+        let cw = rx2.saturating_sub(rx);
+        let ch = ry2.saturating_sub(ry);
+        if cw < MIN_SCREENSHOT_DIM || ch < MIN_SCREENSHOT_DIM {
+            bail!("Requested crop region is too small or outside window ({cw}x{ch})");
+        }
+        (rx, ry, cw, ch, rx as f64, ry as f64)
     } else {
-        (buf, src_w, src_h, 0.0, 0.0)
+        (0, 0, src_w, src_h, 0.0, 0.0)
     };
 
-    if is_bgra {
-        bgra_to_rgba_in_place(&mut working);
-    }
     let budget = if max_bytes == 0 {
         usize::MAX
     } else {
@@ -248,23 +380,30 @@ fn capture_pixel_buffer_to_encoded_image(
     } else {
         max_edge
     };
-    let mut cur_w = crop_w;
-    let mut cur_h = crop_h;
-    let mut base_rgba = Some(working);
     let mut budget_scaled = false;
+    let mut working_rgba: Option<(Vec<u8>, u32, u32)> = None;
 
     loop {
-        let input_rgba = base_rgba.take().unwrap();
-        let (rgba, out_w, out_h) = downscale_rgba(input_rgba, cur_w, cur_h, cur_edge);
+        let (rgba, out_w, out_h) = match working_rgba.take() {
+            None => crop_swizzle_downscale_to_rgba(
+                slice,
+                src_w,
+                src_h,
+                crop_x,
+                crop_y,
+                crop_w,
+                crop_h,
+                cur_edge,
+                is_bgra,
+            ),
+            Some((prev, pw, ph)) => downscale_rgba(prev, pw, ph, cur_edge),
+        };
 
         let encoded = match format {
             ImageFormat::Jpeg => {
-                let mut best = Vec::new();
-                for q in [82u8, 72, 60, 48] {
-                    best = encode_jpeg_bytes(&rgba, out_w, out_h, q)?;
-                    if best.len() <= budget {
-                        break;
-                    }
+                let mut best = encode_jpeg_bytes(&rgba, out_w, out_h, 80)?;
+                if best.len() > budget {
+                    best = encode_jpeg_bytes(&rgba, out_w, out_h, 50)?;
                 }
                 best
             }
@@ -272,6 +411,8 @@ fn capture_pixel_buffer_to_encoded_image(
         };
 
         if encoded.len() <= budget || cur_edge <= MIN_ADAPTIVE_EDGE || out_w.max(out_h) <= MIN_ADAPTIVE_EDGE {
+            let image_hash = compute_dhash_hex(&rgba, out_w, out_h);
+            let patch_grid = compute_luma_grid_16x16(&rgba, out_w, out_h);
             let meta = ImageMeta {
                 width: out_w,
                 height: out_h,
@@ -285,15 +426,15 @@ fn capture_pixel_buffer_to_encoded_image(
                 screenshot_id: next_screenshot_id(),
                 is_region: region.is_some(),
                 mime_type: format.mime_type().to_string(),
+                image_hash,
+                patch_grid,
             };
             return Ok((STANDARD.encode(&encoded), meta));
         }
 
         budget_scaled = true;
         cur_edge = (((out_w.max(out_h) as f64) * 0.8).round() as u32).max(MIN_ADAPTIVE_EDGE);
-        cur_w = out_w;
-        cur_h = out_h;
-        base_rgba = Some(rgba);
+        working_rgba = Some((rgba, out_w, out_h));
     }
 }
 
@@ -408,5 +549,29 @@ mod tests {
         assert!((crop_meta.offset_y - 200.0).abs() < 1e-6);
         assert!((crop_meta.scale_x - 1.0).abs() < 1e-6);
         assert!((crop_meta.scale_y - 1.0).abs() < 1e-6);
+        assert_eq!(crop_meta.image_hash.len(), 16);
+        assert_eq!(crop_meta.patch_grid.len(), 256);
+    }
+
+    #[test]
+    fn dhash_and_luma_grid_detect_visual_changes() {
+        let mut a = vec![20u8; 64 * 64 * 4];
+        for px in a.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut b = a.clone();
+        // Flip top-left quadrant to bright white
+        for y in 0..32 {
+            for x in 0..32 {
+                let off = (y * 64 + x) * 4;
+                b[off] = 240;
+                b[off + 1] = 240;
+                b[off + 2] = 240;
+            }
+        }
+        assert_ne!(compute_dhash_hex(&a, 64, 64), compute_dhash_hex(&b, 64, 64));
+        let grid = compute_luma_grid_16x16(&a, 64, 64);
+        assert!(patch_cell_matches(&grid, 0.25, 0.25, 22, 24));
+        assert!(!patch_cell_matches(&grid, 0.25, 0.25, 240, 24));
     }
 }
