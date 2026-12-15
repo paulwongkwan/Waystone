@@ -167,7 +167,6 @@ extern "C" {
 }
 
 const kCFStringEncodingUTF8: u32 = 0x0800_0100;
-const kCFNumberSInt32Type: i32 = 3;
 const kCFNumberSInt64Type: i32 = 4;
 const kCFNumberFloat64Type: i32 = 6;
 const kAXValueCGPointType: u32 = 1;

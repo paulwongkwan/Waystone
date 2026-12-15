@@ -370,6 +370,43 @@ pub fn to_x11_keysym(parsed: &ParsedKey) -> Option<String> {
     Some(parts.join("+"))
 }
 
+/// Maps `KeyCode` to a numeric X11 keysym (`u32`) for `x11rb` XTest.
+#[allow(dead_code)]
+pub fn to_x11_keysym_code(key: KeyCode) -> Option<u32> {
+    let ks = match key {
+        KeyCode::Enter => 0xff0d,
+        KeyCode::Tab => 0xff09,
+        KeyCode::Backspace => 0xff08,
+        KeyCode::Escape => 0xff1b,
+        KeyCode::Space => 0x0020,
+        KeyCode::Delete => 0xffff,
+        KeyCode::Insert => 0xff63,
+        KeyCode::Home => 0xff50,
+        KeyCode::End => 0xff57,
+        KeyCode::PageUp => 0xff55,
+        KeyCode::PageDown => 0xff56,
+        KeyCode::Up => 0xff52,
+        KeyCode::Down => 0xff54,
+        KeyCode::Left => 0xff51,
+        KeyCode::Right => 0xff53,
+        KeyCode::CapsLock => 0xffe5,
+        KeyCode::PrintScreen => 0xff61,
+        KeyCode::Pause => 0xff13,
+        KeyCode::F(n) if (1..=24).contains(&n) => 0xffbd + (n as u32),
+        KeyCode::Numpad(n) if n <= 9 => 0xffb0 + (n as u32),
+        KeyCode::Char(c) => {
+            let cp = c as u32;
+            if (0x20..=0x7e).contains(&cp) || (0xa0..=0xff).contains(&cp) {
+                cp
+            } else {
+                0x0100_0000 | cp
+            }
+        }
+        _ => return None,
+    };
+    Some(ks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +446,9 @@ mod tests {
         assert!(parse_key_spec("").is_err());
         assert!(parse_key_spec("bogus_key_xyz").is_err());
         assert!(parse_key_spec("notakey").is_err());
+
+        assert_eq!(to_x11_keysym_code(KeyCode::Enter), Some(0xff0d));
+        assert_eq!(to_x11_keysym_code(KeyCode::F(5)), Some(0xffc2));
+        assert_eq!(to_x11_keysym_code(KeyCode::Char('a')), Some(0x61));
     }
 }

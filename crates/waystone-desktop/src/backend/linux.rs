@@ -32,7 +32,7 @@ use crate::image_enc::{
     capture_rgba_to_encoded_image, capture_to_encoded_image, patch_cell_matches, ImageFormat,
     DEFAULT_MAX_IMAGE_BYTES, MIN_SCREENSHOT_DIM,
 };
-use crate::keys::{parse_key_spec, to_x11_keysym, KeyCode, Modifier};
+use crate::keys::{parse_key_spec, to_x11_keysym, to_x11_keysym_code, KeyCode, Modifier};
 use crate::model::{
     compute_ax_delta_summary, hash_tree_text, ActionReceipt, AppInfo, AppSnapshot, CoordSpace,
     DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect,
@@ -337,7 +337,7 @@ fn x11_list_windows() -> Result<Vec<WindowInfo>, DesktopError> {
 
     let mut wins_ids = get_prop_u32_vec(&conn, root, atom_client_list, AtomEnum::WINDOW.into());
     if wins_ids.is_empty() {
-        if let Ok(tree) = conn.query_tree(root).and_then(|c| c.reply()) {
+        if let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
             wins_ids = tree.children;
         }
     }
@@ -850,7 +850,7 @@ fn wayland_portal_screenshot_rgba() -> Result<(Vec<u8>, u32, u32), DesktopError>
         .get("uri")
         .and_then(|v| String::try_from(v.clone()).ok())
         .ok_or_else(|| DesktopError::state_unavailable("Portal response missing `uri`"))?;
-    let path = uri.strip_prefix("file://").unwrap_or(uri);
+    let path = uri.strip_prefix("file://").unwrap_or(&uri);
     let file = std::fs::File::open(path)
         .map_err(|e| DesktopError::state_unavailable(format!("Cannot open portal PNG {path}: {e}")))?;
     let decoder = png::Decoder::new(BufReader::new(file));
@@ -1883,7 +1883,7 @@ pub fn press_key(
     if cfg.safety_gate {
         safety::check_press_key(&parsed, None, Some(&win.title), params.confirm)?;
     }
-    let keysym = to_x11_keysym(parsed.key).ok_or_else(|| {
+    let keysym = to_x11_keysym_code(parsed.key).ok_or_else(|| {
         DesktopError::invalid_args(format!("No X11 keysym mapping for `{}`", params.key))
     })?;
 
@@ -1917,8 +1917,9 @@ pub fn press_key(
     }
 
     let _ = KeyCode::Enter;
+    let xdo_key = to_x11_keysym(&parsed).unwrap_or_else(|| params.key.clone());
     let _ = Command::new("xdotool")
-        .args(["key", &params.key])
+        .args(["key", &xdo_key])
         .status()
         .map_err(|_| DesktopError::not_supported("`xdotool` is required for press_key fallback"))?;
     Ok(ActionReceipt {
