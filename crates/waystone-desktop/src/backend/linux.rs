@@ -881,6 +881,7 @@ fn wayland_portal_screenshot_rgba() -> Result<(Vec<u8>, u32, u32), DesktopError>
     Ok((rgba, info.width, info.height))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_region_encoded(
     bounds: Rect,
     window_xid: Option<u32>,
@@ -1335,7 +1336,7 @@ fn x11_keysym_to_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
         return None;
     }
     for (idx, chunk) in map.keysyms.chunks_exact(per).enumerate() {
-        if chunk.iter().any(|&ks| ks == keysym) {
+        if chunk.contains(&keysym) {
             return Some(min_kc + idx as u8);
         }
     }
