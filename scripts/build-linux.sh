@@ -28,7 +28,7 @@ DIST_DIR="$REPO_ROOT/dist"
 cd "$REPO_ROOT"
 
 echo "Building Waystone ($VERSION) for Linux ${ARCH_NAME}..."
-cargo build --release
+WAYSTONE_RELEASE_VERSION="$VERSION" cargo build --release
 
 BIN_PATH="$REPO_ROOT/target/release/waystone"
 if [[ ! -f "$BIN_PATH" ]]; then

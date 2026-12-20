@@ -1,0 +1,300 @@
+use crate::backend::{
+    AnnotateParams, AnnotationItem, CaptureScreenParams, ClickParams, DesktopConfig, DragParams,
+    FocusWindowParams, GetStateParams, HoverParams, MoveWindowParams, PressKeyParams, QueryParams,
+    QueryResult, ScreenCapture, ScrollParams, SecondaryActionParams, SetValueParams,
+    TypeTextParams,
+};
+use crate::image_enc::patch_cell_matches;
+use crate::model::{
+    ActionReceipt, AppInfo, AppSnapshot, CoordSpace, DesktopError, DisplayLayout, ElementRecord,
+    Rect, WindowInfo,
+};
+use crate::session::SessionStore;
+
+/// Cross-platform desktop automation backend contract.
+pub trait DesktopBackend: Send + Sync {
+    fn list_displays(&self) -> Result<DisplayLayout, DesktopError>;
+    fn list_apps(&self) -> Result<Vec<AppInfo>, DesktopError>;
+    fn list_windows(&self, app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>, DesktopError>;
+    fn get_app_state(
+        &self,
+        params: &GetStateParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<AppSnapshot, DesktopError>;
+    fn query_elements(
+        &self,
+        params: &QueryParams,
+        session: &SessionStore,
+    ) -> Result<QueryResult, DesktopError>;
+    fn click(
+        &self,
+        params: &ClickParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn secondary_action(
+        &self,
+        params: &SecondaryActionParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn scroll(
+        &self,
+        params: &ScrollParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn drag(
+        &self,
+        params: &DragParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn type_text(
+        &self,
+        params: &TypeTextParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn press_key(
+        &self,
+        params: &PressKeyParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn set_value(
+        &self,
+        params: &SetValueParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn focus_window(
+        &self,
+        params: &FocusWindowParams,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn capture_screen(&self, params: &CaptureScreenParams) -> Result<ScreenCapture, DesktopError>;
+    fn move_window(
+        &self,
+        params: &MoveWindowParams,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn hover(
+        &self,
+        params: &HoverParams,
+        cfg: &DesktopConfig,
+        session: &SessionStore,
+    ) -> Result<ActionReceipt, DesktopError>;
+    fn annotate_screen(
+        &self,
+        params: &AnnotateParams,
+        session: &SessionStore,
+    ) -> Result<String, DesktopError>;
+}
+
+/// Filters `elements` according to `QueryParams` while preserving each element's original `rec.index`.
+pub fn filter_query_elements(elements: &[ElementRecord], params: &QueryParams) -> Vec<ElementRecord> {
+    let text_needle = params
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let role_needle = params
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let auto_needle = params
+        .automation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut matches = Vec::new();
+    for rec in elements {
+        if let Some(rn) = role_needle {
+            let role_ok = if params.exact {
+                rec.role.eq_ignore_ascii_case(rn)
+            } else {
+                rec.role.to_ascii_lowercase().contains(&rn.to_ascii_lowercase())
+            };
+            if !role_ok {
+                continue;
+            }
+        }
+        if let Some(an) = auto_needle {
+            let auto_ok = if params.exact {
+                rec.automation_id.eq_ignore_ascii_case(an)
+            } else {
+                rec.automation_id
+                    .to_ascii_lowercase()
+                    .contains(&an.to_ascii_lowercase())
+            };
+            if !auto_ok {
+                continue;
+            }
+        }
+        if let Some(tn) = text_needle {
+            let val = rec.value.as_deref().unwrap_or("");
+            let text_ok = if params.exact {
+                rec.name.eq_ignore_ascii_case(tn) || val.eq_ignore_ascii_case(tn)
+            } else {
+                let low = tn.to_ascii_lowercase();
+                rec.name.to_ascii_lowercase().contains(&low)
+                    || val.to_ascii_lowercase().contains(&low)
+            };
+            if !text_ok {
+                continue;
+            }
+        }
+        matches.push(rec.clone());
+        if params.limit > 0 && matches.len() >= params.limit {
+            break;
+        }
+    }
+    matches
+}
+
+/// Verifies a TOCTOU patch cell against the cached `SessionStore` 16x16 luma grid.
+pub fn verify_patch_against_session(
+    session: &SessionStore,
+    screenshot_id: Option<&str>,
+    window_bounds: Rect,
+    screen_x: f64,
+    screen_y: f64,
+    live_cell_luma: u8,
+) -> Result<(), DesktopError> {
+    let Some(sid) = screenshot_id else {
+        return Ok(());
+    };
+    let Some(entry) = session.get_screenshot(sid) else {
+        return Err(DesktopError::observation_expired(format!(
+            "Screenshot `{sid}` expired or was not found; call `get_app_state` again."
+        )));
+    };
+    let Some(meta) = entry.image_meta.as_ref() else {
+        return Ok(());
+    };
+    if meta.patch_grid.len() != 256
+        || window_bounds.width <= 0.0
+        || window_bounds.height <= 0.0
+    {
+        return Ok(());
+    }
+    let norm_x = ((screen_x - window_bounds.x) / window_bounds.width).clamp(0.0, 0.999);
+    let norm_y = ((screen_y - window_bounds.y) / window_bounds.height).clamp(0.0, 0.999);
+    if !patch_cell_matches(&meta.patch_grid, norm_x, norm_y, live_cell_luma, 28) {
+        return Err(DesktopError::stale(
+            "Target visual patch changed since the referenced screenshot; call `get_app_state` again.",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves an `AnnotationItem`'s screen-space `(x, y, width, height)` using either a cached element
+/// or explicit coordinates in `CoordSpace`.
+pub fn resolve_annotation_bounds(
+    item: &AnnotationItem,
+    window_bounds: Rect,
+    session: &SessionStore,
+) -> Result<Rect, DesktopError> {
+    if let (Some(app), Some(idx)) = (item.app.as_deref(), item.element_index) {
+        if let Some(el) = session.find_element(app, item.window_id, idx, item.element_id.as_deref())
+        {
+            if let Some(b) = el.bounds {
+                return Ok(b);
+            }
+        }
+    }
+    let raw_x = item.x.unwrap_or(0.0);
+    let raw_y = item.y.unwrap_or(0.0);
+    let w = item.width.unwrap_or(40.0).max(1.0);
+    let h = item.height.unwrap_or(24.0).max(1.0);
+    let (sx, sy) = match item.coord_space {
+        CoordSpace::Screen => (raw_x, raw_y),
+        CoordSpace::Window => (window_bounds.x + raw_x, window_bounds.y + raw_y),
+        CoordSpace::Normalized => (
+            window_bounds.x + raw_x * window_bounds.width,
+            window_bounds.y + raw_y * window_bounds.height,
+        ),
+        CoordSpace::Screenshot => {
+            if let Some(sid) = item.screenshot_id.as_deref() {
+                if let Some(ss) = session.get_screenshot(sid) {
+                    if let Some(meta) = ss.image_meta.as_ref() {
+                        (
+                            window_bounds.x + meta.offset_x + raw_x * meta.scale_x,
+                            window_bounds.y + meta.offset_y + raw_y * meta.scale_y,
+                        )
+                    } else {
+                        (window_bounds.x + raw_x, window_bounds.y + raw_y)
+                    }
+                } else {
+                    (window_bounds.x + raw_x, window_bounds.y + raw_y)
+                }
+            } else {
+                (window_bounds.x + raw_x, window_bounds.y + raw_y)
+            }
+        }
+    };
+    Ok(Rect {
+        x: sx,
+        y: sy,
+        width: w,
+        height: h,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_rec(index: usize, role: &str, name: &str) -> ElementRecord {
+        ElementRecord {
+            index,
+            element_id: format!("id-{index}"),
+            runtime_id: vec![index as i32],
+            automation_id: format!("auto-{index}"),
+            name: name.into(),
+            name_digest: String::new(),
+            role: role.into(),
+            class_name: String::new(),
+            value: None,
+            is_enabled: true,
+            is_focused: false,
+            is_password: false,
+            toggle_state: None,
+            native_hwnd: 0,
+            window_hwnd: 1,
+            bounds: Some(Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 24.0,
+            }),
+            actions: vec!["invoke".into()],
+        }
+    }
+
+    #[test]
+    fn filter_query_elements_preserves_original_indices() {
+        let elements = vec![
+            sample_rec(0, "Text", "Header"),
+            sample_rec(1, "Button", "Save Draft"),
+            sample_rec(2, "Button", "Submit"),
+        ];
+        let params = QueryParams {
+            app: "MockApp".into(),
+            window_id: None,
+            text: Some("Submit".into()),
+            role: Some("Button".into()),
+            automation_id: None,
+            exact: true,
+            limit: 10,
+        };
+        let found = filter_query_elements(&elements, &params);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].index, 2);
+        assert_eq!(found[0].element_id, "id-2");
+    }
+}

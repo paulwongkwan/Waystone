@@ -1,0 +1,120 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { DoctorCheckRow } from "../models.slint";
+import { Tr } from "../i18n.slint";
+import { Theme } from "../theme.slint";
+
+export component DoctorDrawer inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> is-dark: true;
+    in property <[DoctorCheckRow]> checks;
+    in property <string> summary-text: "";
+    callback close();
+    callback run-checks();
+    callback export-diagnostics();
+
+    visible: root.open;
+    background: #00000066;
+
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    Rectangle {
+        width: min(560px, parent.width - 24px);
+        height: parent.height;
+        x: parent.width - self.width;
+        y: 0;
+        background: Theme.card(root.is-dark);
+        border-color: Theme.border(root.is-dark);
+        border-width: 1px;
+
+        TouchArea {
+            // Keep clicks inside drawer from closing
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: Tr.t("Waystone Doctor & Diagnostics", "Waystone 系統診斷");
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.fg(root.is-dark);
+                    horizontal-stretch: 1;
+                    accessible-label: "Waystone Doctor and Diagnostics";
+                }
+                Button {
+                    text: Tr.t("Close", "關閉");
+                    clicked => { root.close(); }
+                }
+            }
+
+            if root.summary-text != "" : Text {
+                text: root.summary-text;
+                font-size: 12px;
+                color: Theme.muted(root.is-dark);
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: Tr.t("Run Checks", "執行診斷");
+                    primary: true;
+                    clicked => { root.run-checks(); }
+                }
+                Button {
+                    text: Tr.t("Export Diagnostics ZIP", "匯出診斷 ZIP");
+                    clicked => { root.export-diagnostics(); }
+                }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 8px;
+                    for chk in root.checks : Rectangle {
+                        background: Theme.surface(root.is-dark);
+                        border-color: Theme.border(root.is-dark);
+                        border-width: 1px;
+                        border-radius: 8px;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: chk.status == "ok" ? "[OK]" : (chk.status == "warn" ? "[WARN]" : "[FAIL]");
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: chk.status == "ok"
+                                        ? Theme.ok-fg(root.is-dark)
+                                        : (chk.status == "warn" ? Theme.warn-fg(root.is-dark) : Theme.err-fg(root.is-dark));
+                                }
+                                Text {
+                                    text: chk.name;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Theme.fg(root.is-dark);
+                                    horizontal-stretch: 1;
+                                }
+                            }
+
+                            Text {
+                                text: chk.detail;
+                                font-size: 12px;
+                                color: Theme.muted(root.is-dark);
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

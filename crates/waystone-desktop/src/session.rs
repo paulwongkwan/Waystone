@@ -237,6 +237,38 @@ impl SessionStore {
         is_dup
     }
 
+    pub fn get_screenshot(&self, screenshot_id: &str) -> Option<CachedAppState> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut inner, Instant::now());
+        inner
+            .by_window
+            .values()
+            .find(|v| {
+                v.image_meta
+                    .as_ref()
+                    .is_some_and(|m| m.screenshot_id == screenshot_id)
+            })
+            .cloned()
+    }
+
+    pub fn find_element(
+        &self,
+        app: &str,
+        window_id: Option<i64>,
+        index: usize,
+        element_id: Option<&str>,
+    ) -> Option<ElementRecord> {
+        let state = window_id
+            .and_then(|wid| self.get_by_window_id(wid))
+            .or_else(|| self.get(app))?;
+        if let Some(eid) = element_id.filter(|s| !s.is_empty()) {
+            if let Some(found) = state.elements.iter().find(|e| e.element_id == eid) {
+                return Some(found.clone());
+            }
+        }
+        state.elements.iter().find(|e| e.index == index).cloned()
+    }
+
     fn prune_expired_locked(inner: &mut StoreInner, now: Instant) {
         inner
             .by_window
@@ -387,6 +419,8 @@ mod tests {
                 is_region: false,
                 mime_type: "image/jpeg".into(),
                 image_hash: String::new(),
+                changed_regions: Vec::new(),
+                changed_ratio: None,
                 patch_grid: Vec::new(),
             })),
             elements: Arc::new(Vec::new()),
@@ -505,6 +539,8 @@ mod tests {
             is_region: false,
             mime_type: "image/png".into(),
             image_hash: String::new(),
+            changed_regions: Vec::new(),
+            changed_ratio: None,
             patch_grid: Vec::new(),
         };
         let (sx, sy) = screenshot_to_screen_point(300.0, 150.0, bounds, Some(&meta));
@@ -525,6 +561,8 @@ mod tests {
             is_region: true,
             mime_type: "image/jpeg".into(),
             image_hash: String::new(),
+            changed_regions: Vec::new(),
+            changed_ratio: None,
             patch_grid: Vec::new(),
         };
         let (cx, cy) = screenshot_to_screen_point(50.0, 25.0, bounds, Some(&cropped_meta));

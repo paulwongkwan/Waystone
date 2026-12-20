@@ -89,16 +89,41 @@ impl WindowsJobObject {
         }
         Ok(())
     }
+
+    /// Unregisters a PGID immediately when `StdioClient::shutdown()` terminates the child,
+    /// preventing recycled PIDs from being signaled later on Drop.
+    pub fn unregister(&self, pid: u32) {
+        let target = pid as i32;
+        if let Ok(mut guard) = self.pgids.lock() {
+            guard.retain(|&pgid| pgid != target);
+        }
+    }
 }
 
 #[cfg(unix)]
 impl Drop for WindowsJobObject {
     fn drop(&mut self) {
-        if let Ok(pgids) = self.pgids.lock() {
-            for &pgid in pgids.iter() {
-                if pgid > 0 {
-                    unsafe {
-                        let _ = libc::killpg(pgid, libc::SIGTERM);
+        let pgids: Vec<i32> = if let Ok(mut guard) = self.pgids.lock() {
+            guard.drain(..).collect()
+        } else {
+            return;
+        };
+        let mut alive = Vec::new();
+        for pgid in pgids {
+            if pgid > 0 {
+                unsafe {
+                    if libc::killpg(pgid, libc::SIGTERM) == 0 {
+                        alive.push(pgid);
+                    }
+                }
+            }
+        }
+        if !alive.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for pgid in alive {
+                unsafe {
+                    if libc::killpg(pgid, 0) == 0 {
+                        let _ = libc::killpg(pgid, libc::SIGKILL);
                     }
                 }
             }
@@ -285,44 +310,55 @@ fn resolve_windows_npx_direct(resolved_npx: &Path) -> Option<(PathBuf, PathBuf)>
 }
 
 #[cfg(windows)]
-fn quote_cmd_arg(arg: &str) -> String {
+fn quote_cmd_arg(arg: &str) -> Result<String> {
+    if arg.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        anyhow::bail!("Disallowed control character in stdio command argument");
+    }
     if arg.is_empty() {
-        return "\"\"".to_string();
+        return Ok("\"\"".to_string());
     }
-    let needs_quotes = arg
-        .chars()
-        .any(|c| c == ' ' || c == '\t' || c == '"' || c == '&' || c == '|' || c == '<' || c == '>' || c == '^');
+    let needs_quotes = arg.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')'
+        )
+    });
     if !needs_quotes {
-        return arg.to_string();
+        return Ok(arg.to_string());
     }
-    let escaped = arg.replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    // Escape `%` and `!` outside quotes / double `"` for cmd.exe safety.
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '%' => out.push_str("%^"),
+            '!' => out.push_str("^!"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    Ok(out)
 }
 
 #[cfg(windows)]
-fn build_cmd_line(resolved: &Path, args: &[String]) -> String {
+fn build_cmd_line(resolved: &Path, args: &[String]) -> Result<String> {
     let mut parts = Vec::with_capacity(1 + args.len());
-    parts.push(quote_cmd_arg(&resolved.to_string_lossy()));
+    parts.push(quote_cmd_arg(&resolved.to_string_lossy())?);
     for a in args {
-        parts.push(quote_cmd_arg(a));
+        parts.push(quote_cmd_arg(a)?);
     }
-    parts.join(" ")
+    Ok(parts.join(" "))
 }
 
-#[cfg(windows)]
 fn neutral_npx_cwd() -> Option<PathBuf> {
-    let base = std::env::var_os("PUBLIC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
-    let dir = base.join("Waystone").join("npx-cwd");
+    let dir = waystone_core::waystone_data_dir().join("npx-cwd");
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
-}
-
-#[cfg(not(windows))]
-fn neutral_npx_cwd() -> Option<PathBuf> {
-    let dir = PathBuf::from("/tmp/waystone-npx-cwd");
-    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     Some(dir)
 }
 
@@ -366,7 +402,7 @@ pub fn spawn_hidden_stdio(
                 c
             } else {
                 let mut c = Command::new("cmd.exe");
-                let cmdline = build_cmd_line(&resolved, args);
+                let cmdline = build_cmd_line(&resolved, args)?;
                 c.raw_arg("/D /S /C");
                 c.raw_arg(format!("\"{cmdline}\""));
                 c.env("PATH", sanitize_windows_path(&raw_path, resolved.parent()));
@@ -380,7 +416,7 @@ pub fn spawn_hidden_stdio(
                 .unwrap_or_default();
             if ext == "cmd" || ext == "bat" {
                 let mut c = Command::new("cmd.exe");
-                let cmdline = build_cmd_line(&resolved, args);
+                let cmdline = build_cmd_line(&resolved, args)?;
                 c.raw_arg("/D /S /C");
                 c.raw_arg(format!("\"{cmdline}\""));
                 c.env("PATH", sanitize_windows_path(&raw_path, resolved.parent()));
@@ -474,7 +510,7 @@ mod tests {
         let uvx = resolve_command_in_path("uvx", &broken_path, &[]).unwrap();
         assert_eq!(uvx, uv_dir.join("uvx.exe"));
 
-        let quoted = build_cmd_line(&npx, &["-y".into(), "@playwright/mcp@latest".into()]);
+        let quoted = build_cmd_line(&npx, &["-y".into(), "@playwright/mcp@latest".into()]).unwrap();
         assert!(quoted.starts_with('"') && quoted.contains("npx.cmd\" -y @playwright/mcp@latest"));
     }
 

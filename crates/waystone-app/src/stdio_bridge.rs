@@ -107,8 +107,20 @@ pub fn run_stdio_bridge(port_override: Option<u16>) -> Result<()> {
             run_sse_forwarder(sse_client, sse_url, sse_session, sse_stdout_tx).await;
         });
 
+        const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if line.len() > MAX_STDIO_LINE_BYTES {
+                let err_json = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32600, "message": "JSON-RPC message exceeds 16 MiB limit" }
+                });
+                if stdout_tx.send(err_json.to_string()).is_err() {
+                    break;
+                }
+                continue;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;

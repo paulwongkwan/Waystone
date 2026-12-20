@@ -10,7 +10,70 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
-use waystone_core::{OAuthTokenBundle, SecretVault};
+use waystone_core::{OAuthTokenBundle, SecretVault, WAYSTONE_RELEASE_VERSION};
+
+const MAX_OAUTH_BODY_BYTES: usize = 1024 * 1024;
+const MAX_PENDING_OAUTH: usize = 64;
+const PENDING_OAUTH_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone)]
+pub enum RefreshError {
+    Permanent(String),
+    Transient(String),
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn validate_oauth_endpoint_url(raw: &str, label: &str) -> Result<Url> {
+    let parsed = Url::parse(raw).with_context(|| format!("Invalid {label} URL"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("{label} is missing host"))?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1";
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        other => anyhow::bail!("{label} must use https:// (got '{other}')"),
+    }
+    if !is_loopback {
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            if is_disallowed_ip(ip) {
+                anyhow::bail!("{label} targets a disallowed private/link-local IP");
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+async fn read_oauth_body_capped(mut resp: reqwest::Response) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len() + chunk.len() > MAX_OAUTH_BODY_BYTES {
+            anyhow::bail!("OAuth response exceeded 1 MiB limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingOAuth {
@@ -32,6 +95,8 @@ struct ProtectedResourceMeta {
 
 #[derive(Debug, Deserialize)]
 struct AuthServerMeta {
+    #[serde(default)]
+    issuer: Option<String>,
     authorization_endpoint: String,
     token_endpoint: String,
     #[serde(default)]
@@ -69,9 +134,10 @@ pub struct OAuthManager {
 impl OAuthManager {
     pub fn new(vault: SecretVault) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
-            .user_agent("Waystone/0.1")
+            .user_agent(format!("Waystone/{WAYSTONE_RELEASE_VERSION}"))
             .build()
             .unwrap_or_default();
         Self {
@@ -80,6 +146,12 @@ impl OAuthManager {
             pending: Arc::new(Mutex::new(HashMap::new())),
             refresh_locks: Arc::new(AsyncMutex::new(HashMap::new())),
         }
+    }
+
+    pub async fn prune_plugin(&self, plugin_id: &str) {
+        let prefix = format!("{plugin_id}:");
+        let mut map = self.refresh_locks.lock().await;
+        map.retain(|k, _| !k.starts_with(&prefix));
     }
 
     async fn refresh_lock_for(&self, plugin_id: &str, account: Option<&str>) -> Arc<AsyncMutex<()>> {
@@ -143,18 +215,16 @@ impl OAuthManager {
             .discover_auth_server(resource_url, configured_auth_ep, configured_token_ep)
             .await?;
 
-        let parsed_auth_ep = Url::parse(&meta.authorization_endpoint)
-            .context("Invalid OAuth authorization_endpoint URL")?;
+        let parsed_auth_ep =
+            validate_oauth_endpoint_url(&meta.authorization_endpoint, "authorization_endpoint")?;
+        let parsed_token_ep =
+            validate_oauth_endpoint_url(&meta.token_endpoint, "token_endpoint")?;
         let is_google_auth = parsed_auth_ep
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
-        let is_google_direct_token_ep = Url::parse(&meta.token_endpoint)
-            .ok()
-            .and_then(|u| {
-                u.host_str()
-                    .map(|h| h.eq_ignore_ascii_case("oauth2.googleapis.com"))
-            })
-            .unwrap_or(false);
+        let is_google_direct_token_ep = parsed_token_ep
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("oauth2.googleapis.com"));
 
         let cleaned_secret = configured_client_secret
             .map(str::trim)
@@ -218,8 +288,17 @@ impl OAuthManager {
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("OAuth pending lock poisoned"))?;
-            // Purge expired pending flows (> 10 minutes).
-            guard.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(600));
+            // Purge expired pending flows (> 10 minutes) and cap total pending entries.
+            guard.retain(|_, v| v.created_at.elapsed() < PENDING_OAUTH_TTL);
+            if guard.len() >= MAX_PENDING_OAUTH {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
             let account_clean = account
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -306,6 +385,15 @@ impl OAuthManager {
     /// Completes the loopback OAuth callback (`code` + `state`), exchanges for tokens,
     /// and persists them encrypted in the Windows DPAPI vault.
     pub async fn handle_callback(&self, code: &str, state: &str) -> Result<String> {
+        let (plugin_id, _) = self.handle_callback_with_account(code, state).await?;
+        Ok(plugin_id)
+    }
+
+    pub async fn handle_callback_with_account(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<(String, Option<String>)> {
         let pending = {
             let mut guard = self
                 .pending
@@ -314,6 +402,10 @@ impl OAuthManager {
             guard.remove(state)
         }
         .context("Unknown or expired OAuth state parameter")?;
+
+        if pending.created_at.elapsed() >= PENDING_OAUTH_TTL {
+            anyhow::bail!("OAuth state parameter has expired; please restart sign-in.");
+        }
 
         let mut form = vec![
             ("grant_type", "authorization_code".to_string()),
@@ -337,13 +429,13 @@ impl OAuthManager {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("OAuth token exchange failed ({status}): {body}");
+            let body = read_oauth_body_capped(resp).await.unwrap_or_default();
+            let snippet: String = body.chars().take(300).collect();
+            anyhow::bail!("OAuth token exchange failed ({status}): {snippet}");
         }
 
-        let tok: TokenEndpointResponse = resp
-            .json()
-            .await
+        let body_text = read_oauth_body_capped(resp).await?;
+        let tok: TokenEndpointResponse = serde_json::from_str(&body_text)
             .context("Invalid JSON from OAuth token endpoint")?;
 
         let expires_at_unix = tok
@@ -366,7 +458,7 @@ impl OAuthManager {
             pending.account.as_deref(),
             &bundle,
         )?;
-        Ok(pending.plugin_id)
+        Ok((pending.plugin_id, pending.account))
     }
 
     /// Returns a valid access token for `plugin_id`, refreshing automatically if near expiry.
@@ -406,9 +498,16 @@ impl OAuthManager {
             return Ok(Some(latest.access_token));
         }
 
-        Ok(Some(
-            self.perform_token_refresh(plugin_id, account, latest).await,
-        ))
+        match self.perform_token_refresh(plugin_id, account, latest).await {
+            Ok(tok) => Ok(Some(tok)),
+            Err(RefreshError::Permanent(msg)) => {
+                anyhow::bail!("OAuth token refresh rejected ({msg}); please sign in again.")
+            }
+            Err(RefreshError::Transient(msg)) => {
+                tracing::warn!("Transient OAuth refresh failure for `{plugin_id}`: {msg}");
+                Ok(None)
+            }
+        }
     }
 
     /// Forces an OAuth token refresh after a 401 Unauthorized, coalescing concurrent callers.
@@ -436,11 +535,17 @@ impl OAuthManager {
         }
 
         let old_token = latest.access_token.clone();
-        let refreshed = self.perform_token_refresh(plugin_id, account, latest).await;
-        if refreshed != old_token {
-            Ok(Some(refreshed))
-        } else {
-            Ok(None)
+        match self.perform_token_refresh(plugin_id, account, latest).await {
+            Ok(refreshed) if refreshed != old_token => Ok(Some(refreshed)),
+            Ok(_) => Ok(None),
+            Err(RefreshError::Permanent(msg)) => {
+                tracing::warn!("OAuth refresh permanently failed for `{plugin_id}`: {msg}");
+                Ok(None)
+            }
+            Err(RefreshError::Transient(msg)) => {
+                tracing::warn!("OAuth refresh transiently failed for `{plugin_id}`: {msg}");
+                Ok(None)
+            }
         }
     }
 
@@ -449,75 +554,91 @@ impl OAuthManager {
         plugin_id: &str,
         account: Option<&str>,
         bundle: OAuthTokenBundle,
-    ) -> String {
-        if let (Some(refresh_tok), Some(token_ep), Some(client_id)) = (
+    ) -> std::result::Result<String, RefreshError> {
+        let (Some(refresh_tok), Some(token_ep), Some(client_id)) = (
             bundle.refresh_token.as_deref(),
             bundle.token_endpoint.as_deref(),
             bundle.client_id.as_deref(),
-        ) {
-            let mut form = vec![
-                ("grant_type", "refresh_token".to_string()),
-                ("refresh_token", refresh_tok.to_string()),
-                ("client_id", client_id.to_string()),
-            ];
-            if let Some(ref sec) = bundle.client_secret {
-                form.push(("client_secret", sec.clone()));
-            }
-            match self
-                .http
-                .post(token_ep)
-                .header("Accept", "application/json")
-                .form(&form)
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<TokenEndpointResponse>().await {
-                        Ok(tok) => {
-                            let new_bundle = OAuthTokenBundle {
-                                access_token: tok.access_token.clone(),
-                                refresh_token: tok.refresh_token.or(bundle.refresh_token),
-                                token_type: tok.token_type.or(bundle.token_type),
-                                expires_at_unix: tok
-                                    .expires_in
-                                    .map(|secs| Utc::now().timestamp() + secs.max(0)),
-                                scope: tok.scope.or(bundle.scope),
-                                client_id: bundle.client_id,
-                                client_secret: bundle.client_secret,
-                                token_endpoint: bundle.token_endpoint,
-                                account_label: bundle.account_label,
-                            };
-                            if let Err(err) =
-                                self.vault
-                                    .set_oauth_token_for(plugin_id, account, &new_bundle)
-                            {
-                                tracing::warn!(
-                                    "OAuth token refresh for `{plugin_id}` succeeded but vault persist failed: {err}"
-                                );
-                            }
-                            return tok.access_token;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "OAuth token refresh parse error for `{plugin_id}`: {err}"
-                            );
-                        }
-                    }
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    tracing::warn!(
-                        "OAuth token refresh for `{plugin_id}` returned HTTP {status}: {body}"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!("OAuth token refresh network error for `{plugin_id}`: {err}");
-                }
-            }
+        ) else {
+            return Err(RefreshError::Permanent(
+                "missing refresh_token or token_endpoint".into(),
+            ));
+        };
+
+        if let Err(e) = validate_oauth_endpoint_url(token_ep, "token_endpoint") {
+            return Err(RefreshError::Permanent(e.to_string()));
         }
 
-        bundle.access_token
+        let mut form = vec![
+            ("grant_type", "refresh_token".to_string()),
+            ("refresh_token", refresh_tok.to_string()),
+            ("client_id", client_id.to_string()),
+        ];
+        if let Some(ref sec) = bundle.client_secret {
+            form.push(("client_secret", sec.clone()));
+        }
+        match self
+            .http
+            .post(token_ep)
+            .header("Accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let body_text = read_oauth_body_capped(resp)
+                    .await
+                    .map_err(|e| RefreshError::Transient(e.to_string()))?;
+                match serde_json::from_str::<TokenEndpointResponse>(&body_text) {
+                    Ok(tok) => {
+                        let new_bundle = OAuthTokenBundle {
+                            access_token: tok.access_token.clone(),
+                            refresh_token: tok.refresh_token.or(bundle.refresh_token),
+                            token_type: tok.token_type.or(bundle.token_type),
+                            expires_at_unix: tok
+                                .expires_in
+                                .map(|secs| Utc::now().timestamp() + secs.max(0)),
+                            scope: tok.scope.or(bundle.scope),
+                            client_id: bundle.client_id,
+                            client_secret: bundle.client_secret,
+                            token_endpoint: bundle.token_endpoint,
+                            account_label: bundle.account_label,
+                        };
+                        if let Err(err) = self
+                            .vault
+                            .set_oauth_token_for(plugin_id, account, &new_bundle)
+                        {
+                            tracing::warn!(
+                                "OAuth token refresh for `{plugin_id}` succeeded but vault persist failed: {err}"
+                            );
+                        }
+                        Ok(tok.access_token)
+                    }
+                    Err(err) => Err(RefreshError::Transient(format!(
+                        "OAuth token refresh parse error: {err}"
+                    ))),
+                }
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = read_oauth_body_capped(resp).await.unwrap_or_default();
+                let snippet: String = body.chars().take(300).collect();
+                tracing::warn!(
+                    "OAuth token refresh for `{plugin_id}` returned HTTP {status}: {snippet}"
+                );
+                if status.as_u16() == 400 || status.as_u16() == 401 {
+                    let lower = snippet.to_ascii_lowercase();
+                    if lower.contains("invalid_grant") || lower.contains("invalid_client") {
+                        return Err(RefreshError::Permanent(format!("HTTP {status}: {snippet}")));
+                    }
+                }
+                Err(RefreshError::Transient(format!("HTTP {status}")))
+            }
+            Err(err) => {
+                tracing::warn!("OAuth token refresh network error for `{plugin_id}`: {err}");
+                Err(RefreshError::Transient(err.to_string()))
+            }
+        }
     }
 
     async fn discover_auth_server(
@@ -527,14 +648,17 @@ impl OAuthManager {
         configured_token_ep: Option<&str>,
     ) -> Result<AuthServerMeta> {
         if let (Some(a), Some(t)) = (configured_auth_ep, configured_token_ep) {
+            validate_oauth_endpoint_url(a, "authorization_endpoint")?;
+            validate_oauth_endpoint_url(t, "token_endpoint")?;
             return Ok(AuthServerMeta {
+                issuer: None,
                 authorization_endpoint: a.to_string(),
                 token_endpoint: t.to_string(),
                 registration_endpoint: None,
             });
         }
 
-        let parsed = Url::parse(resource_url).context("Invalid remote MCP URL")?;
+        let parsed = validate_oauth_endpoint_url(resource_url, "remote MCP URL")?;
         let origin = format!(
             "{}://{}{}",
             parsed.scheme(),
@@ -592,10 +716,33 @@ impl OAuthManager {
             as_urls.push(format!("{issuer_trimmed}/.well-known/openid-configuration"));
 
             for as_url in as_urls {
+                if validate_oauth_endpoint_url(&as_url, "authorization_server_metadata").is_err() {
+                    continue;
+                }
                 if let Ok(resp) = self.http.get(&as_url).send().await {
                     if resp.status().is_success() {
-                        if let Ok(meta) = resp.json::<AuthServerMeta>().await {
-                            return Ok(meta);
+                        if let Ok(text) = read_oauth_body_capped(resp).await {
+                            if let Ok(meta) = serde_json::from_str::<AuthServerMeta>(&text) {
+                                // Verify RFC 8414 issuer match when provided
+                                if let Some(ref meta_iss) = meta.issuer {
+                                    if meta_iss.trim_end_matches('/') != issuer_trimmed {
+                                        continue;
+                                    }
+                                }
+                                if validate_oauth_endpoint_url(
+                                    &meta.authorization_endpoint,
+                                    "authorization_endpoint",
+                                )
+                                .is_ok()
+                                    && validate_oauth_endpoint_url(
+                                        &meta.token_endpoint,
+                                        "token_endpoint",
+                                    )
+                                    .is_ok()
+                                {
+                                    return Ok(meta);
+                                }
+                            }
                         }
                     }
                 }
@@ -612,6 +759,7 @@ impl OAuthManager {
         registration_endpoint: &str,
         redirect_uri: &str,
     ) -> Result<(String, Option<String>)> {
+        validate_oauth_endpoint_url(registration_endpoint, "registration_endpoint")?;
         let body = serde_json::json!({
             "client_name": "Waystone Gateway",
             "redirect_uris": [redirect_uri],
@@ -628,7 +776,8 @@ impl OAuthManager {
         if !resp.status().is_success() {
             anyhow::bail!("DCR failed with status {}", resp.status());
         }
-        let dcr: DcrResponse = resp.json().await?;
+        let body_text = read_oauth_body_capped(resp).await?;
+        let dcr: DcrResponse = serde_json::from_str(&body_text)?;
         Ok((dcr.client_id, dcr.client_secret))
     }
 }
@@ -785,6 +934,10 @@ pub fn parse_google_oauth_client_json(raw: &str) -> Result<(String, String)> {
 
 /// Opens `url` in Google Chrome (falling back to the OS default browser if missing).
 pub fn launch_in_chrome(url: &str, chrome_override: Option<&str>) -> Result<()> {
+    let parsed = Url::parse(url).context("Invalid browser launch URL")?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        anyhow::bail!("Refusing to open non-HTTP(S) URL in browser");
+    }
     #[cfg(windows)]
     {
         if let Some(chrome) = detect_chrome_path(chrome_override) {
@@ -793,10 +946,24 @@ pub fn launch_in_chrome(url: &str, chrome_override: Option<&str>) -> Result<()> 
                 .spawn()
                 .context("Failed to launch Google Chrome")?;
         } else {
-            std::process::Command::new("cmd.exe")
-                .args(["/C", "start", "", url])
-                .spawn()
-                .context("Failed to open browser URL")?;
+            use windows::core::PCWSTR;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(target.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (h.0 as usize) <= 32 {
+                anyhow::bail!("ShellExecuteW failed to open browser URL (code {:?})", h.0);
+            }
         }
         Ok(())
     }

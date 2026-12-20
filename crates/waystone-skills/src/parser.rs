@@ -20,6 +20,14 @@ struct RawFrontmatter {
     plugin: Option<String>,
     #[serde(default, alias = "sourceUrl", alias = "url")]
     source_url: Option<String>,
+    #[serde(default, alias = "requiresPlugins")]
+    requires_plugins: Vec<String>,
+    #[serde(default, alias = "requiresTools")]
+    requires_tools: Vec<String>,
+    #[serde(default, alias = "homepageUrl", alias = "homepage")]
+    homepage_url: Option<String>,
+    #[serde(default, alias = "pinnedCommit")]
+    pinned_commit: Option<String>,
     #[serde(default)]
     metadata: Option<RawMetadata>,
 }
@@ -42,7 +50,7 @@ pub fn parse_skill_markdown(
     available: bool,
     inline_content: Option<String>,
 ) -> Result<SkillIndexEntry> {
-    let fm = extract_frontmatter(content).unwrap_or_default();
+    let fm = extract_frontmatter(content)?.unwrap_or_default();
 
     let name = fm
         .name
@@ -98,14 +106,18 @@ pub fn parse_skill_markdown(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let resolved_plugin = fm
-        .plugin
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or(plugin_id);
+    // Caller-supplied `plugin_id` takes precedence so untrusted frontmatter cannot hijack a plugin namespace.
+    let resolved_plugin = plugin_id.or_else(|| {
+        fm.plugin
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
-    let resolved_source_url = fm
-        .source_url
+    // Frontmatter `homepage`/`sourceUrl` is informational only (`homepage_url`); user-approved
+    // sync URLs (`source_url`) are populated solely by explicit link/catalog sync callers.
+    let resolved_homepage = fm
+        .homepage_url
+        .or(fm.source_url)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
@@ -120,12 +132,16 @@ pub fn parse_skill_markdown(
         license: fm.license.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         plugin_id: resolved_plugin,
         source: source.to_string(),
-        source_url: resolved_source_url,
+        source_url: None,
         etag: None,
         skill_path,
         inline_content,
         available,
         files: Vec::new(),
+        requires_plugins: fm.requires_plugins,
+        requires_tools: fm.requires_tools,
+        homepage_url: resolved_homepage,
+        pinned_commit: fm.pinned_commit,
     })
 }
 
@@ -167,21 +183,39 @@ fn collect_files_manifest(
     current: &Path,
     out: &mut Vec<SkillFileEntry>,
 ) -> Result<()> {
+    const MAX_SIBLING_FILES: usize = 200;
+    const MAX_SIBLING_BYTES: u64 = 2 * 1024 * 1024;
     for entry in std::fs::read_dir(current)? {
+        if out.len() >= MAX_SIBLING_FILES {
+            break;
+        }
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             collect_files_manifest(root, &path, out)?;
-        } else if path.is_file() {
+        } else if meta.is_file() {
+            if meta.len() > MAX_SIBLING_BYTES {
+                continue;
+            }
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let meta = std::fs::metadata(&path)?;
-            let bytes = std::fs::read(&path)?;
+            let mut file = std::io::BufReader::new(std::fs::File::open(&path)?);
             let mut hasher = Sha256::new();
-            hasher.update(&bytes);
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = std::io::Read::read(&mut file, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
             let digest = format!("{:x}", hasher.finalize());
             out.push(SkillFileEntry {
                 rel_path: rel,
@@ -193,16 +227,52 @@ fn collect_files_manifest(
     Ok(())
 }
 
-fn extract_frontmatter(content: &str) -> Option<RawFrontmatter> {
+fn extract_frontmatter(content: &str) -> Result<Option<RawFrontmatter>> {
     let trimmed = content.trim_start_matches('\u{feff}');
-    let rest = trimmed.strip_prefix("---\r\n").or_else(|| trimmed.strip_prefix("---\n"))?;
+    let Some(rest) = trimmed.strip_prefix("---\r\n").or_else(|| trimmed.strip_prefix("---\n")) else {
+        return Ok(None);
+    };
     let end = rest
         .find("\n---\r\n")
         .or_else(|| rest.find("\n---\n"))
         .or_else(|| rest.find("\r\n---\r\n"))
-        .or_else(|| rest.find("\r\n---\n"))?;
-    let yaml_block = &rest[..end];
-    serde_yaml::from_str::<RawFrontmatter>(yaml_block).ok()
+        .or_else(|| rest.find("\r\n---\n"))
+        .or_else(|| {
+            let trimmed_end = rest.trim_end();
+            if trimmed_end.ends_with("\n---") {
+                Some(trimmed_end.len() - 4)
+            } else {
+                None
+            }
+        });
+    let Some(end_idx) = end else {
+        anyhow::bail!("Unterminated YAML frontmatter block");
+    };
+    let yaml_block = &rest[..end_idx];
+    let parsed = serde_yaml::from_str::<RawFrontmatter>(yaml_block)
+        .context("Invalid YAML frontmatter")?;
+    Ok(Some(parsed))
+}
+
+/// Lints a `SKILL.md` document and returns human-readable warnings/errors.
+pub fn lint_skill_markdown(content: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    match extract_frontmatter(content) {
+        Err(e) => issues.push(format!("Frontmatter error: {e}")),
+        Ok(None) => issues.push("Missing YAML frontmatter (`--- ... ---`).".into()),
+        Ok(Some(fm)) => {
+            if fm.name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                issues.push("Frontmatter is missing `name`.".into());
+            }
+            if fm.description.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                issues.push("Frontmatter is missing `description`.".into());
+            }
+        }
+    }
+    for finding in crate::security::scan_skill_security(content, &[]) {
+        issues.push(format!("[{}] {}", finding.code, finding.message));
+    }
+    issues
 }
 
 fn extract_first_paragraph(content: &str) -> String {

@@ -1,11 +1,44 @@
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use axum::response::Html;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
 
 use crate::AppState;
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn html_response(status: StatusCode, body: String) -> Response {
+    let mut resp = (status, Html(body)).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    resp
+}
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/oauth/callback", get(oauth_callback_handler))
@@ -22,34 +55,36 @@ struct OAuthCallbackQuery {
 async fn oauth_callback_handler(
     State(state): State<AppState>,
     Query(q): Query<OAuthCallbackQuery>,
-) -> (StatusCode, Html<String>) {
+) -> Response {
     if let Some(err) = q.error {
-        let desc = q.error_description.unwrap_or_default();
-        return (
+        let err_esc = html_escape(&err);
+        let desc_esc = html_escape(q.error_description.as_deref().unwrap_or(""));
+        return html_response(
             StatusCode::BAD_REQUEST,
-            Html(format!(
+            format!(
                 "<html><body style='font-family:Segoe UI,sans-serif;padding:40px;background:#18181b;color:#f4f4f5'>
                  <h2>Waystone Sign-In Cancelled or Failed</h2>
-                 <p>{err}: {desc}</p>
+                 <p>{err_esc}: {desc_esc}</p>
                  <p>You may close this Chrome tab and return to Waystone.</p>
                  </body></html>"
-            )),
+            ),
         );
     }
 
     let (Some(code), Some(oauth_state)) = (q.code, q.state) else {
-        return (
+        return html_response(
             StatusCode::BAD_REQUEST,
-            Html("<html><body><h3>Missing code or state parameter.</h3></body></html>".into()),
+            "<html><body><h3>Missing code or state parameter.</h3></body></html>".into(),
         );
     };
 
     match state.gateway.complete_oauth_callback(&code, &oauth_state).await {
         Ok((plugin_id, refresh_res)) => {
             let _ = state.oauth_events.send(plugin_id.clone());
+            let plugin_esc = html_escape(&plugin_id);
             let detail_line = match refresh_res {
                 Ok(count) => format!(
-                    "Indexed {count} tool(s) from <code>{plugin_id}</code> automatically. Waystone has updated in the background; you may close this Chrome tab."
+                    "Indexed {count} tool(s) from <code>{plugin_esc}</code> automatically. Waystone has updated in the background; you may close this Chrome tab."
                 ),
                 Err(ref err) => {
                     let vault_name = if cfg!(windows) {
@@ -59,30 +94,34 @@ async fn oauth_callback_handler(
                     } else {
                         "Linux encrypted vault"
                     };
+                    let err_esc = html_escape(&err.to_string());
                     format!(
-                        "OAuth token saved ({vault_name}), but automatic tool refresh reported an error: <code>{err}</code>"
+                        "OAuth token saved ({vault_name}), but automatic tool refresh reported an error: <code>{err_esc}</code>"
                     )
                 }
             };
-            (
+            html_response(
                 StatusCode::OK,
-                Html(format!(
+                format!(
                     "<html><body style='font-family:Segoe UI,sans-serif;padding:40px;background:#18181b;color:#f4f4f5'>
-                     <h2>Signed in to Waystone ({plugin_id})</h2>
+                     <h2>Signed in to Waystone ({plugin_esc})</h2>
                      <p>{detail_line}</p>
                      </body></html>"
-                )),
+                ),
             )
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Html(format!(
-                "<html><body style='font-family:Segoe UI,sans-serif;padding:40px;background:#18181b;color:#f4f4f5'>
-                 <h2>Waystone OAuth Error</h2>
-                 <p>{err}</p>
-                 </body></html>"
-            )),
-        ),
+        Err(err) => {
+            let err_esc = html_escape(&err.to_string());
+            html_response(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "<html><body style='font-family:Segoe UI,sans-serif;padding:40px;background:#18181b;color:#f4f4f5'>
+                     <h2>Waystone OAuth Error</h2>
+                     <p>{err_esc}</p>
+                     </body></html>"
+                ),
+            )
+        }
     }
 }
 

@@ -42,6 +42,9 @@ RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseTraditional.isl")
+Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -67,7 +70,17 @@ Filename: "{app}\waystone.exe"; Description: "{cm:LaunchProgram,Waystone}"; Flag
 procedure StopRunningWaystone();
 var
   ResultCode: Integer;
+  Http: Variant;
 begin
+  try
+    Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
+    Http.SetTimeouts(250, 250, 250, 500);
+    Http.Open('POST', 'http://127.0.0.1:41900/app/shutdown', False);
+    Http.Send('');
+    Sleep(600);
+  except
+    // Gateway not running or WinHttp unavailable; fall back to taskkill below.
+  end;
   Exec('taskkill.exe', '/F /IM waystone.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(400);
 end;

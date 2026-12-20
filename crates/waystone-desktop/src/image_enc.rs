@@ -41,22 +41,39 @@ impl ImageFormat {
     }
 }
 
-/// Computes a 64-bit horizontal gradient perceptual dHash (16-char hex) from an RGBA buffer.
+/// Computes a 64-bit horizontal gradient perceptual dHash (16-char hex) from an RGBA buffer
+/// using area-averaged 9x8 tiles to avoid single-pixel aliasing.
 pub fn compute_dhash_hex(rgba: &[u8], w: u32, h: u32) -> String {
     if w < 9 || h < 8 || rgba.len() < (w as usize) * (h as usize) * 4 {
         return String::new();
     }
     let mut luma = [[0u16; 9]; 8];
     for (row_idx, row) in luma.iter_mut().enumerate() {
-        let py = (((row_idx * 2 + 1) * h as usize) / 16).min(h as usize - 1);
-        let row_off = py * w as usize;
+        let y0 = (row_idx * h as usize) / 8;
+        let y1 = (((row_idx + 1) * h as usize) / 8).max(y0 + 1).min(h as usize);
+        let sy = ((y1 - y0) / 4).max(1);
         for (col_idx, cell) in row.iter_mut().enumerate() {
-            let px = (((col_idx * 2 + 1) * w as usize) / 18).min(w as usize - 1);
-            let off = (row_off + px) * 4;
-            let r = rgba[off] as u16;
-            let g = rgba[off + 1] as u16;
-            let b = rgba[off + 2] as u16;
-            *cell = (r * 30 + g * 59 + b * 11) / 100;
+            let x0 = (col_idx * w as usize) / 9;
+            let x1 = (((col_idx + 1) * w as usize) / 9).max(x0 + 1).min(w as usize);
+            let sx = ((x1 - x0) / 4).max(1);
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            let mut py = y0;
+            while py < y1 {
+                let row_off = py * w as usize;
+                let mut px = x0;
+                while px < x1 {
+                    let off = (row_off + px) * 4;
+                    let r = rgba[off] as u64;
+                    let g = rgba[off + 1] as u64;
+                    let b = rgba[off + 2] as u64;
+                    sum += (r * 30 + g * 59 + b * 11) / 100;
+                    cnt += 1;
+                    px += sx;
+                }
+                py += sy;
+            }
+            *cell = (sum / cnt.max(1)) as u16;
         }
     }
     let mut bits = 0u64;
@@ -70,6 +87,60 @@ pub fn compute_dhash_hex(rgba: &[u8], w: u32, h: u32) -> String {
         }
     }
     format!("{bits:016x}")
+}
+
+/// Paints solid black rectangles over password/sensitive fields in an RGBA8 buffer.
+pub fn mask_password_rects(rgba: &mut [u8], w: u32, h: u32, rects: &[Rect]) {
+    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    for r in rects {
+        let x0 = (r.x.floor() as i64).clamp(0, w as i64) as usize;
+        let y0 = (r.y.floor() as i64).clamp(0, h as i64) as usize;
+        let x1 = ((r.x + r.width).ceil() as i64).clamp(0, w as i64) as usize;
+        let y1 = ((r.y + r.height).ceil() as i64).clamp(0, h as i64) as usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let off = (py * w as usize + px) * 4;
+                rgba[off] = 0;
+                rgba[off + 1] = 0;
+                rgba[off + 2] = 0;
+                rgba[off + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Compares two 16x16 luma grids and returns `(changed_regions_in_image_coords, changed_ratio)`.
+pub fn compute_changed_regions(
+    prev_grid: &[u8],
+    curr_grid: &[u8],
+    img_w: u32,
+    img_h: u32,
+    threshold: u8,
+) -> (Vec<Rect>, f64) {
+    if prev_grid.len() != 256 || curr_grid.len() != 256 || img_w == 0 || img_h == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let tile_w = img_w as f64 / 16.0;
+    let tile_h = img_h as f64 / 16.0;
+    let mut regions = Vec::new();
+    let mut changed = 0usize;
+    for gy in 0..16usize {
+        for gx in 0..16usize {
+            let idx = gy * 16 + gx;
+            if prev_grid[idx].abs_diff(curr_grid[idx]) > threshold {
+                changed += 1;
+                regions.push(Rect {
+                    x: (gx as f64 * tile_w).floor(),
+                    y: (gy as f64 * tile_h).floor(),
+                    width: tile_w.ceil(),
+                    height: tile_h.ceil(),
+                });
+            }
+        }
+    }
+    (regions, changed as f64 / 256.0)
 }
 
 /// Computes a 256-byte (16x16) mean-luma grid from an RGBA buffer for fast TOCTOU patch checks.
@@ -262,15 +333,22 @@ pub fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_edge: u32) -> (V
 }
 
 pub fn encode_png_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    // Strip constant opaque alpha and encode 3-byte RGB for ~25% smaller payloads & faster deflate.
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
     let mut png_bytes = Vec::with_capacity((width as usize * height as usize) / 4);
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
-        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
         encoder.set_filter(png::FilterType::Sub);
         let mut writer = encoder.write_header()?;
-        writer.write_image_data(rgba)?;
+        writer.write_image_data(&rgb)?;
     }
     Ok(png_bytes)
 }
@@ -427,13 +505,22 @@ pub fn capture_slice_to_encoded_image(
                 is_region: region.is_some(),
                 mime_type: format.mime_type().to_string(),
                 image_hash,
+                changed_regions: Vec::new(),
+                changed_ratio: None,
                 patch_grid,
             };
             return Ok((STANDARD.encode(&encoded), meta));
         }
 
         budget_scaled = true;
-        cur_edge = (((out_w.max(out_h) as f64) * 0.8).round() as u32).max(MIN_ADAPTIVE_EDGE);
+        // Single-step budget scaling estimate using sqrt(budget / encoded.len()) with 0.92 safety margin.
+        let ratio = ((budget as f64 / encoded.len().max(1) as f64).sqrt() * 0.92).clamp(0.35, 0.85);
+        let next_edge = ((out_w.max(out_h) as f64 * ratio).round() as u32).max(MIN_ADAPTIVE_EDGE);
+        cur_edge = if next_edge >= out_w.max(out_h) {
+            (out_w.max(out_h).saturating_sub(32)).max(MIN_ADAPTIVE_EDGE)
+        } else {
+            next_edge
+        };
         working_rgba = Some((rgba, out_w, out_h));
     }
 }

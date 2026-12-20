@@ -6,6 +6,28 @@ use std::time::Duration;
 
 const RELEASES_LATEST_API: &str =
     "https://api.github.com/repos/paulwongkwan/Waystone/releases/latest";
+const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
+const MAX_INSTALLER_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn validate_trusted_github_url(raw: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .with_context(|| format!("Invalid update URL: {raw}"))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("Update URL must use HTTPS: {raw}");
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    ) || host.ends_with(".githubusercontent.com");
+    if !allowed {
+        anyhow::bail!("Untrusted update download host '{host}'");
+    }
+    Ok(parsed)
+}
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -190,31 +212,53 @@ pub async fn check_for_updates(current_version: &str) -> Result<UpdateCheckResul
 /// Downloads `SHA256SUMS.txt` and the setup executable to `%TEMP%\Waystone-Updates\`,
 /// verifies its SHA-256 digest before returning the local installer path, and cleans up on mismatch.
 pub async fn download_and_verify_installer(info: &UpdateInfo) -> Result<PathBuf> {
+    let checksums_url = validate_trusted_github_url(&info.checksums_url)?;
+    let installer_url = validate_trusted_github_url(&info.installer_url)?;
+
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
         .user_agent("Waystone-Updater/0.1")
         .build()?;
 
-    let sums_text = client
-        .get(&info.checksums_url)
+    let sums_resp = client
+        .get(checksums_url)
         .send()
         .await
         .context("Failed downloading SHA256SUMS.txt")?
-        .error_for_status()?
-        .text()
-        .await?;
+        .error_for_status()?;
+    if sums_resp
+        .content_length()
+        .is_some_and(|len| len > MAX_CHECKSUMS_BYTES as u64)
+    {
+        anyhow::bail!("SHA256SUMS.txt exceeds size limit");
+    }
+    let sums_bytes = sums_resp.bytes().await?;
+    if sums_bytes.len() > MAX_CHECKSUMS_BYTES {
+        anyhow::bail!("SHA256SUMS.txt exceeds size limit");
+    }
+    let sums_text = String::from_utf8(sums_bytes.to_vec())
+        .context("SHA256SUMS.txt is not valid UTF-8")?;
 
     let expected_hash = parse_sha256_for_file(&sums_text, &info.installer_name)
         .with_context(|| format!("No SHA-256 checksum entry found for {}", info.installer_name))?;
 
-    let installer_bytes = client
-        .get(&info.installer_url)
+    let inst_resp = client
+        .get(installer_url)
         .send()
         .await
         .context("Failed downloading installer")?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    if inst_resp
+        .content_length()
+        .is_some_and(|len| len > MAX_INSTALLER_BYTES as u64)
+    {
+        anyhow::bail!("Installer download exceeds 256 MiB size limit");
+    }
+    let installer_bytes = inst_resp.bytes().await?;
+    if installer_bytes.len() > MAX_INSTALLER_BYTES {
+        anyhow::bail!("Installer download exceeds 256 MiB size limit");
+    }
 
     if !verify_bytes_sha256(&installer_bytes, &expected_hash) {
         anyhow::bail!(
@@ -228,11 +272,19 @@ pub async fn download_and_verify_installer(info: &UpdateInfo) -> Result<PathBuf>
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
+    if safe_name.is_empty() {
+        anyhow::bail!("Invalid installer filename");
+    }
     let updates_dir = std::env::temp_dir().join("Waystone-Updates");
     std::fs::create_dir_all(&updates_dir)?;
-    let out_path = updates_dir.join(safe_name);
-    if let Err(err) = std::fs::write(&out_path, &installer_bytes) {
-        let _ = std::fs::remove_file(&out_path);
+    let out_path = updates_dir.join(&safe_name);
+    let tmp_path = updates_dir.join(format!("{safe_name}.{}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp_path, &installer_bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }
     Ok(out_path)

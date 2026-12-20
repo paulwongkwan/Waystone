@@ -34,6 +34,32 @@ fn main() -> Result<()> {
         .and_then(|pos| args.get(pos + 1))
         .and_then(|s| s.parse::<u16>().ok());
 
+    if matches!(
+        mode,
+        "--help" | "-h" | "help" | "--version" | "-V" | "version" | "status" | "doctor" | "export-diagnostics" | "sync-routers"
+    ) {
+        attach_parent_console();
+    }
+
+    if matches!(mode, "--help" | "-h" | "help") {
+        print_cli_help();
+        return Ok(());
+    }
+    if matches!(mode, "--version" | "-V" | "version") {
+        println!("waystone {}", CURRENT_RELEASE_VERSION);
+        return Ok(());
+    }
+    if mode == "status" {
+        return run_cli_status(port_override);
+    }
+    if mode == "doctor" {
+        return gui::doctor::run_cli_doctor(port_override);
+    }
+    if mode == "export-diagnostics" {
+        let out_arg = args.get(2).map(std::path::PathBuf::from);
+        return gui::doctor::run_cli_export_diagnostics(out_arg);
+    }
+
     if mode == "stdio" {
         return stdio_bridge::run_stdio_bridge(port_override);
     }
@@ -133,8 +159,14 @@ fn main() -> Result<()> {
                 .map(|(k, _)| k.as_str().to_string())
                 .collect();
             for (kind, action) in &actions {
-                if let waystone_agents::HealAction::Rewritten(why) = action {
-                    tracing::info!("Healed client {}: {why}", kind.as_str());
+                match action {
+                    waystone_agents::HealAction::Rewritten(why) => {
+                        tracing::info!("Healed client {}: {why}", kind.as_str());
+                    }
+                    waystone_agents::HealAction::Failed(err) => {
+                        tracing::warn!("Failed to heal client {}: {err}", kind.as_str());
+                    }
+                    waystone_agents::HealAction::MarkConnected => {}
                 }
             }
             if !mark.is_empty() {
@@ -295,10 +327,68 @@ fn main() -> Result<()> {
     res
 }
 
+fn attach_parent_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn print_cli_help() {
+    println!(
+        "Waystone v{} — Skill & MCP Gateway\n\n\
+         USAGE:\n\
+           waystone [COMMAND] [--port <PORT>]\n\n\
+         COMMANDS:\n\
+           gui (default)           Launch desktop dashboard & gateway\n\
+           daemon                  Run headless gateway daemon\n\
+           stdio                   Run stdio MCP bridge\n\
+           status                  Query running gateway /health status\n\
+           doctor                  Run configuration, database, vault & client checks\n\
+           export-diagnostics [p]  Write redacted diagnostics ZIP archive\n\
+           sync-routers            Sync connected AI client router skills & rules\n\
+           --version, -V           Print version\n\
+           --help, -h              Print this help",
+        CURRENT_RELEASE_VERSION
+    );
+}
+
+fn run_cli_status(port_override: Option<u16>) -> Result<()> {
+    let cfg = AppConfig::load_or_default();
+    let port = port_override.unwrap_or_else(|| cfg.effective_port());
+    let url = format!("http://127.0.0.1:{port}/health");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let resp = rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        client.get(&url).send().await?.text().await
+    });
+    match resp {
+        Ok(body) => {
+            println!("Waystone gateway is running on port {port}: {body}");
+            Ok(())
+        }
+        Err(err) => {
+            println!("Waystone gateway is not reachable on port {port}: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::env::var_os("WAYSTONE_DATA_DIR").is_none() {
+            let ts = chrono::Utc::now().to_rfc3339();
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed");
+            let line = format!("[{ts}] thread={name} {info}");
+            logging::append_crash_log(&line);
+
             let log_path = waystone_core::waystone_data_dir().join("crash.log");
             if let Ok(meta) = std::fs::metadata(&log_path) {
                 if meta.len() > 64 * 1024 {
@@ -311,10 +401,7 @@ fn install_panic_hook() {
                 .open(&log_path)
             {
                 use std::io::Write;
-                let ts = chrono::Utc::now().to_rfc3339();
-                let thread = std::thread::current();
-                let name = thread.name().unwrap_or("unnamed");
-                let _ = writeln!(f, "[{ts}] thread={name} {info}");
+                let _ = writeln!(f, "{line}");
             }
             let daily_dir = logging::logs_dir();
             let _ = std::fs::create_dir_all(&daily_dir);
@@ -325,9 +412,6 @@ fn install_panic_hook() {
                 .open(&daily_path)
             {
                 use std::io::Write;
-                let ts = chrono::Utc::now().to_rfc3339();
-                let thread = std::thread::current();
-                let name = thread.name().unwrap_or("unnamed");
                 let _ = writeln!(f, "[{ts}] PANIC thread={name} {info}");
             }
         }

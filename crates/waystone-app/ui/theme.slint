@@ -1,0 +1,29 @@
+export global Theme {
+    public pure function surface(dark: bool) -> color {
+        return dark ? #0d1117 : #f6f8fa;
+    }
+    public pure function card(dark: bool) -> color {
+        return dark ? #161b22 : #ffffff;
+    }
+    public pure function border(dark: bool) -> color {
+        return dark ? #30363d : #d0d7de;
+    }
+    public pure function fg(dark: bool) -> color {
+        return dark ? #e6edf3 : #1f2328;
+    }
+    public pure function muted(dark: bool) -> color {
+        return dark ? #8b949e : #656d76;
+    }
+    public pure function accent(dark: bool) -> color {
+        return dark ? #58a6ff : #0969da;
+    }
+    public pure function ok-fg(dark: bool) -> color {
+        return dark ? #3fb950 : #1a7f37;
+    }
+    public pure function warn-fg(dark: bool) -> color {
+        return dark ? #d29922 : #9a6700;
+    }
+    public pure function err-fg(dark: bool) -> color {
+        return dark ? #f85149 : #cf222e;
+    }
+}

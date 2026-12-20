@@ -1,0 +1,101 @@
+export struct AgentRow {
+    id: string,
+    display-name: string,
+    installed: bool,
+    connected: bool,
+    config-path: string,
+    transport: string,
+    endpoint-url: string,
+    stdio-command: string,
+    router-skill-installed: bool,
+    router-skill-supported: bool,
+    router-rule-installed: bool,
+    router-rule-supported: bool,
+    guidance-mode: string,
+    detection-reason: string,
+}
+
+export struct ToolInspectorRow {
+    qualified-name: string,
+    tool-name: string,
+    description: string,
+    enabled: bool,
+    is-write: bool,
+    sample-json: string,
+}
+
+export struct PluginRow {
+    id: string,
+    name: string,
+    description: string,
+    category: string,
+    runtime-label: string,
+    enabled: bool,
+    custom: bool,
+    keep-warm: bool,
+    running: bool,
+    runtime-found: bool,
+    requires-oauth: bool,
+    oauth-signed-in: bool,
+    has-secret-key: bool,
+    secret-required: bool,
+    secret-configured: bool,
+    has-setup-instructions: bool,
+    is-filesystem: bool,
+    indexed-tools: int,
+    bundled-skills: int,
+    source-url: string,
+    last-error: string,
+    read-only: bool,
+    disabled-tools-count: int,
+    active-oauth-account: string,
+}
+
+export struct SkillRow {
+    qualified-name: string,
+    name: string,
+    owner: string,
+    description: string,
+    category: string,
+    tags-csv: string,
+    source-url: string,
+    available: bool,
+    usage-count: int,
+}
+
+export struct FacetTagRow {
+    name: string,
+    count: int,
+    selected: bool,
+}
+
+export struct AuditRow {
+    ts: string,
+    kind: string,
+    target: string,
+    plugin: string,
+    duration-ms: int,
+    ok: bool,
+    message: string,
+}
+
+export struct DoctorCheckRow {
+    id: string,
+    name: string,
+    status: string, // "ok" | "warn" | "fail"
+    detail: string,
+}
+
+export struct ApprovalRow {
+    id: string,
+    plugin: string,
+    tool: string,
+    reason: string,
+    args-preview: string,
+}
+
+export struct ProfileRow {
+    name: string,
+    active: bool,
+    enabled-count: int,
+}

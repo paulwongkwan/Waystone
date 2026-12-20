@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod links;
 pub mod parser;
 pub mod project;
+pub mod security;
 pub mod watcher;
 
 pub use catalog::{
@@ -16,7 +17,7 @@ pub use links::{
     update_single_skill, update_single_skill_with_token, BulkUpdateReport, SkillLinkTarget,
     SkillSyncReport, SkillUpdateProgress, SkillUpdateResult,
 };
-pub use parser::{parse_skill_dir, parse_skill_markdown};
+pub use parser::{lint_skill_markdown, parse_skill_dir, parse_skill_markdown};
 pub use project::{
     project_skill_to_all_targets, project_skill_to_target, sync_all_active_skill_projections,
     unproject_all_for_skill, unproject_skill_from_target, ProjectionTarget,

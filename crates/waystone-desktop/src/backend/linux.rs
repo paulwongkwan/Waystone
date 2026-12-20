@@ -850,8 +850,27 @@ fn wayland_portal_screenshot_rgba() -> Result<(Vec<u8>, u32, u32), DesktopError>
         .get("uri")
         .and_then(|v| String::try_from(v.clone()).ok())
         .ok_or_else(|| DesktopError::state_unavailable("Portal response missing `uri`"))?;
-    let path = uri.strip_prefix("file://").unwrap_or(&uri);
-    let file = std::fs::File::open(path)
+    let raw_path = uri.strip_prefix("file://").unwrap_or(&uri);
+    let path = {
+        let b = raw_path.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                        out.push(byte);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let file = std::fs::File::open(&path)
         .map_err(|e| DesktopError::state_unavailable(format!("Cannot open portal PNG {path}: {e}")))?;
     let decoder = png::Decoder::new(BufReader::new(file));
     let mut reader = decoder
@@ -1185,6 +1204,9 @@ pub fn get_app_state(
             visited_nodes: 0,
             note: Some("State unchanged since provided hash.".into()),
             captured_at: Instant::now(),
+            cursor_pos: None,
+            cursor_shape: None,
+            caret_rect: None,
         });
     }
 
@@ -1212,6 +1234,9 @@ pub fn get_app_state(
             Some(notes.join(" "))
         },
         captured_at: Instant::now(),
+        cursor_pos: None,
+        cursor_shape: None,
+        caret_rect: None,
     })
 }
 
@@ -1237,40 +1262,14 @@ pub fn query_elements(
             only_if_changed: false,
             private_window_only: false,
             interactive_only: false,
+            include_ocr: false,
+            diff_crop: false,
         },
         session,
     )?;
     let visited = snap.elements.len();
-    let mut matches = Vec::new();
-    let mut truncated = false;
-    for mut rec in snap.elements {
-        if let Some(ref rq) = params.role {
-            if !rec.role.eq_ignore_ascii_case(rq) {
-                continue;
-            }
-        }
-        if let Some(ref tq) = params.text {
-            let hit = if params.exact {
-                rec.name == *tq || rec.value.as_deref() == Some(tq.as_str())
-            } else {
-                let l = tq.to_ascii_lowercase();
-                rec.name.to_ascii_lowercase().contains(&l)
-                    || rec
-                        .value
-                        .as_deref()
-                        .is_some_and(|v| v.to_ascii_lowercase().contains(&l))
-            };
-            if !hit {
-                continue;
-            }
-        }
-        if matches.len() >= params.limit {
-            truncated = true;
-            break;
-        }
-        rec.index = matches.len() + 1;
-        matches.push(rec);
-    }
+    let matches = crate::backend::common::filter_query_elements(&snap.elements, params);
+    let truncated = params.limit > 0 && matches.len() >= params.limit;
     Ok(QueryResult {
         app_name: snap.app_name,
         pid: snap.pid,
@@ -1832,12 +1831,18 @@ pub fn type_text(
             "`text` must not be empty; use `set_value` with \"\" to clear a field.",
         ));
     }
-    if cfg.safety_gate {
-        let is_term = safety::is_terminal_context("", "", &params.app);
-        safety::check_type_text(&params.text, is_term, params.confirm)?;
-    }
     ensure_display_session()?;
     let win = resolve_live_window(params.window_id, &params.app)?;
+    if cfg.safety_mode.is_active() {
+        let exe = read_proc_exe(win.pid);
+        if safety::is_sensitive_app_denylist(&exe, &win.title, &cfg.sensitive_app_denylist) {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Input blocked for sensitive credential/security application.",
+            ));
+        }
+        let is_term = safety::is_terminal_context("", &win.class_name, &exe);
+        safety::check_type_text(&params.text, is_term, params.confirm)?;
+    }
     if params.element_index.is_some() || params.element_id.is_some() {
         if let Some(cached) = session.get(&params.app) {
             if let Ok(rec) = lookup_cached_linux_element(
@@ -1858,10 +1863,23 @@ pub fn type_text(
             }
         }
     }
-    let _ = Command::new("xdotool")
-        .args(["type", "--delay", "2", "--", &params.text])
-        .status()
-        .map_err(|_| DesktopError::not_supported("`xdotool` is required for type_text on Linux"))?;
+    if has_wayland() && !has_x11() {
+        let status = Command::new("wtype")
+            .args(["--", &params.text])
+            .status()
+            .map_err(|_| DesktopError::not_supported("`wtype` is required for Wayland type_text"))?;
+        if !status.success() {
+            return Err(DesktopError::action_failed("`wtype` exited with non-zero status"));
+        }
+    } else {
+        let status = Command::new("xdotool")
+            .args(["type", "--delay", "2", "--", &params.text])
+            .status()
+            .map_err(|_| DesktopError::not_supported("`xdotool` is required for type_text on Linux"))?;
+        if !status.success() {
+            return Err(DesktopError::action_failed("`xdotool` type exited with non-zero status"));
+        }
+    }
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
@@ -1881,8 +1899,19 @@ pub fn press_key(
     ensure_display_session()?;
     let parsed = parse_key_spec(&params.key)?;
     let win = resolve_live_window(params.window_id, &params.app)?;
-    if cfg.safety_gate {
-        safety::check_press_key(&parsed, None, Some(&win.title), params.confirm)?;
+    if cfg.safety_mode.is_active() {
+        let exe = read_proc_exe(win.pid);
+        let is_sensitive = safety::is_sensitive_app_denylist(&exe, &win.title, &cfg.sensitive_app_denylist);
+        if is_sensitive {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Input blocked for sensitive credential/security application.",
+            ));
+        }
+        let is_term = safety::is_terminal_context("", &win.class_name, &exe);
+        safety::check_shortcut_exfiltration(&parsed, is_term || is_sensitive, cfg.safety_mode, params.confirm)?;
+        if cfg.safety_mode.is_strict() {
+            safety::check_press_key(&parsed, None, Some(&win.title), params.confirm)?;
+        }
     }
     let keysym = to_x11_keysym_code(parsed.key).ok_or_else(|| {
         DesktopError::invalid_args(format!("No X11 keysym mapping for `{}`", params.key))
@@ -2096,11 +2125,14 @@ pub fn move_window(
         let layout = list_displays()?;
         let disp = resolve_display_id(&layout, d_query)?;
         (
-            disp.work_area.x.round() as i32 + params.x,
-            disp.work_area.y.round() as i32 + params.y,
+            disp.work_area.x.round() as i32 + params.x.unwrap_or(0),
+            disp.work_area.y.round() as i32 + params.y.unwrap_or(0),
         )
     } else {
-        (params.x, params.y)
+        (
+            params.x.unwrap_or_else(|| win.bounds.x.round() as i32),
+            params.y.unwrap_or_else(|| win.bounds.y.round() as i32),
+        )
     };
     if has_x11() {
         if let Ok((conn, _)) = x11_connect() {
@@ -2324,4 +2356,130 @@ pub fn annotate_screen(
         resolved.len(),
         duration_ms
     ))
+}
+
+pub fn manage_window(
+    params: &crate::backend::ManageWindowParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    if params.action == "close" && cfg.safety_mode.is_active() && !params.confirm {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): closing a window.",
+        ));
+    }
+    ensure_display_session()?;
+    let win = resolve_live_window(params.window_id, &params.app)?;
+    let wid_arg = format!("0x{:x}", win.window_id);
+    match params.action.as_str() {
+        "minimize" => {
+            let _ = Command::new("xdotool").args(["windowminimize", &wid_arg]).status();
+        }
+        "maximize" => {
+            let _ = Command::new("wmctrl").args(["-i", "-r", &wid_arg, "-b", "add,maximized_vert,maximized_horz"]).status();
+        }
+        "restore" => {
+            let _ = Command::new("wmctrl").args(["-i", "-r", &wid_arg, "-b", "remove,maximized_vert,maximized_horz"]).status();
+        }
+        "close" => {
+            let _ = Command::new("wmctrl").args(["-i", "-c", &wid_arg]).status();
+        }
+        "snap_left" | "snap_right" | "center" => {
+            let layout = list_displays()?;
+            let disp = layout
+                .displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| layout.displays.first())
+                .ok_or_else(|| DesktopError::state_unavailable("No displays found"))?;
+            let wa = disp.work_area;
+            let (x, y, w, h) = match params.action.as_str() {
+                "snap_left" => (wa.x as i32, wa.y as i32, (wa.width / 2.0) as i32, wa.height as i32),
+                "snap_right" => ((wa.x + wa.width / 2.0) as i32, wa.y as i32, (wa.width / 2.0) as i32, wa.height as i32),
+                _ => (
+                    (wa.x + (wa.width - win.bounds.width) / 2.0) as i32,
+                    (wa.y + (wa.height - win.bounds.height) / 2.0) as i32,
+                    win.bounds.width as i32,
+                    win.bounds.height as i32,
+                ),
+            };
+            return move_window(
+                &MoveWindowParams {
+                    app: params.app.clone(),
+                    window_id: Some(win.window_id),
+                    x: Some(x),
+                    y: Some(y),
+                    width: Some(w),
+                    height: Some(h),
+                    display: None,
+                },
+                session,
+            );
+        }
+        other => {
+            return Err(DesktopError::invalid_args(format!(
+                "Unsupported manage_window action `{other}`"
+            )));
+        }
+    }
+    Ok(ActionReceipt {
+        delivery: DeliveryStatus::DeliveredUnverified,
+        via: format!("manage_window:{}", params.action),
+        message: format!("Requested Linux window action `{}` on [{}].", params.action, win.window_id),
+        window_id: win.window_id,
+        pre_action_tree_hash: None,
+        allow_hash_verification: false,
+        settle_after_action: false,
+    })
+}
+
+pub fn clipboard_op(
+    params: &crate::backend::ClipboardParams,
+    cfg: &DesktopConfig,
+) -> Result<String, DesktopError> {
+    match params.action.as_str() {
+        "read" => {
+            let out = if has_wayland() {
+                Command::new("wl-paste").arg("--no-newline").output()
+            } else {
+                Command::new("xclip").args(["-o", "-selection", "clipboard"]).output()
+            }
+            .map_err(|e| DesktopError::not_supported(format!("Clipboard read failed: {e}")))?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if cfg.safety_mode.is_active() {
+                Ok(crate::model::redact_secrets_in_text(&text).into_owned())
+            } else {
+                Ok(text)
+            }
+        }
+        "write" | "clear" => {
+            use std::io::Write;
+            let text = if params.action == "clear" {
+                ""
+            } else {
+                params.text.as_deref().unwrap_or("")
+            };
+            let mut child = if has_wayland() {
+                Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn()
+            } else {
+                Command::new("xclip")
+                    .args(["-i", "-selection", "clipboard"])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+            }
+            .map_err(|e| DesktopError::not_supported(format!("Clipboard write failed: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            Ok(if params.action == "clear" {
+                "Clipboard cleared.".into()
+            } else {
+                format!("Wrote {} char(s) to clipboard.", text.chars().count())
+            })
+        }
+        other => Err(DesktopError::invalid_args(format!(
+            "Unsupported clipboard action `{other}`"
+        ))),
+    }
 }

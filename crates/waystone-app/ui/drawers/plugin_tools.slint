@@ -1,0 +1,520 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    Palette,
+    ScrollView,
+    Switch,
+    TextEdit,
+} from "std-widgets.slint";
+import { Tr } from "../i18n.slint";
+import { ToolInspectorRow } from "../models.slint";
+import { Badge } from "../components/controls.slint";
+
+export component PluginToolsDrawer inherits Rectangle {
+    in property <string> plugin-id;
+    in property <string> plugin-name;
+    in-out property <bool> read-only-mode: false;
+    in-out property <int> active-subtab: 0; // 0 = Tools & Safety, 1 = Playground, 2 = Live Logs
+    in property <[ToolInspectorRow]> tools;
+    in-out property <string> playground-tool-name: "";
+    in-out property <string> playground-args-json: "{}";
+    in property <string> playground-output: "";
+    in property <bool> playground-is-error: false;
+    in property <bool> playground-busy: false;
+    in property <string> playground-duration: "";
+    in property <[string]> plugin-logs: [];
+    in property <length> max-drawer-height: 380px;
+    in property <length> window-width: 1000px;
+    in property <color> card-bg;
+    in property <color> card-alt-bg;
+    in property <color> card-border;
+    in property <color> accent-color;
+    in property <color> text-primary;
+    in property <color> text-muted;
+    in property <color> ok-bg;
+    in property <color> ok-fg;
+    in property <color> info-bg;
+    in property <color> info-fg;
+    in property <color> warn-bg;
+    in property <color> warn-fg;
+    in property <color> err-bg;
+    in property <color> err-fg;
+    callback close-clicked();
+    callback toggle-read-only(string, bool);
+    callback restart-server(string);
+    callback toggle-tool-enabled(string, string, bool);
+    callback select-playground-tool(string, string);
+    callback run-playground-tool(string, string, string);
+    callback refresh-logs(string);
+    callback clear-logs(string);
+    callback copy-output(string);
+
+    property <bool> compact-header: root.window-width < 920px;
+    property <bool> compact-tool-row: root.window-width < 940px;
+    property <bool> compact-playground: root.window-width < 900px;
+    property <length> header-chrome: root.compact-header ? 144px : 110px;
+
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.accent-color;
+    background: root.card-bg;
+    vertical-stretch: 0;
+    min-width: 0px;
+    max-height: root.max-drawer-height;
+    clip: true;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 9px;
+
+        // Drawer Header + Read-Only Safe Mode + Restart
+        if !root.compact-header : HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            Text {
+                text: (Tr.zh-hk ? "外掛檢查器 — " : "Inspector — ") + root.plugin-name;
+                font-size: 14px;
+                font-weight: 700;
+                color: root.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    checked <=> root.read-only-mode;
+                    text: Tr.zh-hk ? "唯讀安全模式" : "Read-Only Safe Mode";
+                    toggled => {
+                        root.toggle-read-only(root.plugin-id, self.checked);
+                    }
+                }
+            }
+            Button {
+                text: Tr.zh-hk ? "重新啟動" : "Restart";
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.restart-server(root.plugin-id); }
+            }
+            Button {
+                text: Tr.zh-hk ? "關閉" : "Close";
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                clicked => { root.close-clicked(); }
+            }
+        }
+        if root.compact-header : VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 6px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                Text {
+                    text: (Tr.zh-hk ? "外掛檢查器 — " : "Inspector — ") + root.plugin-name;
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: root.text-primary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                Button {
+                    text: Tr.zh-hk ? "重新啟動" : "Restart";
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.restart-server(root.plugin-id); }
+                }
+                Button {
+                    text: Tr.zh-hk ? "關閉" : "Close";
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.close-clicked(); }
+                }
+            }
+            HorizontalLayout {
+                vertical-stretch: 0;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    Switch {
+                        checked <=> root.read-only-mode;
+                        text: Tr.zh-hk ? "唯讀安全模式" : "Read-Only Safe Mode";
+                        toggled => {
+                            root.toggle-read-only(root.plugin-id, self.checked);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Subtab switcher
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 6px;
+            alignment: start;
+            Button {
+                text: (Tr.zh-hk ? "工具與權限" : "Tools & Safety") + " (" + root.tools.length + ")";
+                primary: root.active-subtab == 0;
+                height: 30px;
+                clicked => { root.active-subtab = 0; }
+            }
+            Button {
+                text: Tr.zh-hk ? "工具測試台" : "Tool Playground";
+                primary: root.active-subtab == 1;
+                height: 30px;
+                clicked => { root.active-subtab = 1; }
+            }
+            Button {
+                text: (Tr.zh-hk ? "即時記錄" : "Live Logs") + " (" + root.plugin-logs.length + ")";
+                primary: root.active-subtab == 2;
+                height: 30px;
+                clicked => {
+                    root.active-subtab = 2;
+                    root.refresh-logs(root.plugin-id);
+                }
+            }
+        }
+
+        // SUBTAB 0: Tools & Per-Tool Safety Toggles
+        if root.active-subtab == 0 : ScrollView {
+            vertical-stretch: 0;
+            height: min(tools-inner.preferred-height + 8px, max(64px, root.max-drawer-height - root.header-chrome));
+            horizontal-stretch: 1;
+            content-width: self.visible-width;
+            content-height: tools-inner.preferred-height;
+
+            tools-inner := VerticalLayout {
+                width: parent.visible-width;
+                alignment: start;
+                padding-right: 10px;
+                spacing: 6px;
+
+                if root.tools.length == 0 : Text {
+                    text: Tr.zh-hk ? "此外掛尚未索引任何工具，請重新啟動外掛或檢查記錄。" : "No tools indexed yet for this plugin. Use Restart Plugin or inspect Live Logs.";
+                    font-size: 12px;
+                    color: root.text-muted;
+                    wrap: word-wrap;
+                }
+
+                for t in root.tools : Rectangle {
+                    vertical-stretch: 0;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: (!t.enabled || (root.read-only-mode && t.is-write)) ? root.warn-fg : root.card-border;
+                    background: root.card-alt-bg;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 5px;
+                        if !root.compact-tool-row : HorizontalLayout {
+                            vertical-stretch: 0;
+                            spacing: 7px;
+                            Text {
+                                text: t.tool-name;
+                                font-size: 12.5px;
+                                font-weight: 700;
+                                color: root.text-primary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            Badge {
+                                text: t.is-write ? (Tr.zh-hk ? "寫入" : "Write") : (Tr.zh-hk ? "唯讀" : "Read");
+                                bg: t.is-write ? root.warn-bg : root.info-bg;
+                                fg: t.is-write ? root.warn-fg : root.info-fg;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            if root.read-only-mode && t.is-write : Badge {
+                                text: Tr.zh-hk ? "安全模式已封鎖" : "Blocked by Safe Mode";
+                                bg: root.err-bg;
+                                fg: root.err-fg;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Button {
+                                text: Tr.zh-hk ? "測試" : "Test";
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    root.playground-tool-name = t.tool-name;
+                                    root.playground-args-json = t.sample-json;
+                                    root.select-playground-tool(t.tool-name, t.sample-json);
+                                    root.active-subtab = 1;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Switch {
+                                    checked: t.enabled;
+                                    text: t.enabled ? (Tr.zh-hk ? "啟用" : "On") : (Tr.zh-hk ? "停用" : "Off");
+                                    toggled => { root.toggle-tool-enabled(root.plugin-id, t.tool-name, self.checked); }
+                                }
+                            }
+                        }
+                        if root.compact-tool-row : VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                vertical-stretch: 0;
+                                spacing: 7px;
+                                Text {
+                                    text: t.tool-name;
+                                    font-size: 12.5px;
+                                    font-weight: 700;
+                                    color: root.text-primary;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    overflow: elide;
+                                }
+                                Badge {
+                                    text: t.is-write ? (Tr.zh-hk ? "寫入" : "Write") : (Tr.zh-hk ? "唯讀" : "Read");
+                                    bg: t.is-write ? root.warn-bg : root.info-bg;
+                                    fg: t.is-write ? root.warn-fg : root.info-fg;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                if root.read-only-mode && t.is-write : Badge {
+                                    text: Tr.zh-hk ? "安全模式已封鎖" : "Blocked by Safe Mode";
+                                    bg: root.err-bg;
+                                    fg: root.err-fg;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                            HorizontalLayout {
+                                vertical-stretch: 0;
+                                alignment: start;
+                                spacing: 10px;
+                                Button {
+                                    text: Tr.zh-hk ? "測試" : "Test";
+                                    height: 26px;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => {
+                                        root.playground-tool-name = t.tool-name;
+                                        root.playground-args-json = t.sample-json;
+                                        root.select-playground-tool(t.tool-name, t.sample-json);
+                                        root.active-subtab = 1;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        checked: t.enabled;
+                                        text: t.enabled ? (Tr.zh-hk ? "啟用" : "On") : (Tr.zh-hk ? "停用" : "Off");
+                                        toggled => { root.toggle-tool-enabled(root.plugin-id, t.tool-name, self.checked); }
+                                    }
+                                }
+                            }
+                        }
+                        if t.description != "" : Text {
+                            text: t.description;
+                            font-size: 11px;
+                            color: root.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        // SUBTAB 1: Tool Playground
+        if root.active-subtab == 1 : VerticalLayout {
+            vertical-stretch: 0;
+            height: min(root.compact-playground ? 300px : 215px, max(165px, root.max-drawer-height - root.header-chrome));
+            spacing: 7px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                Text {
+                    text: (Tr.zh-hk ? "目標工具：" : "Tool: ") + (root.playground-tool-name != "" ? root.playground-tool-name : (Tr.zh-hk ? "（請先於工具分頁選取）" : "(select a tool from the Tools & Safety tab)"));
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: root.info-fg;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if root.playground-duration != "" : Badge {
+                    text: root.playground-duration;
+                    bg: root.playground-is-error ? root.err-bg : root.ok-bg;
+                    fg: root.playground-is-error ? root.err-fg : root.ok-fg;
+                    y: (parent.height - self.height) / 2;
+                }
+                Button {
+                    text: root.playground-busy ? (Tr.zh-hk ? "執行中..." : "Running...") : (Tr.zh-hk ? "執行工具" : "Run Tool");
+                    primary: true;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    enabled: !root.playground-busy && root.playground-tool-name != "";
+                    clicked => {
+                        root.run-playground-tool(root.plugin-id, root.playground-tool-name, root.playground-args-json);
+                    }
+                }
+            }
+            if !root.compact-playground : HorizontalLayout {
+                vertical-stretch: 1;
+                min-height: 0px;
+                spacing: 8px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 3px;
+                    Text {
+                        vertical-stretch: 0;
+                        text: Tr.zh-hk ? "JSON 輸入參數：" : "JSON Arguments:";
+                        font-size: 11px;
+                        color: root.text-muted;
+                    }
+                    TextEdit {
+                        vertical-stretch: 1;
+                        min-height: 70px;
+                        text <=> root.playground-args-json;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 3px;
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: 6px;
+                        Text {
+                            text: Tr.zh-hk ? "回應輸出：" : "Response Output:";
+                            font-size: 11px;
+                            color: root.playground-is-error ? root.err-fg : root.text-muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
+                        if root.playground-output != "" : Button {
+                            text: Tr.zh-hk ? "複製結果" : "Copy";
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.copy-output(root.playground-output); }
+                        }
+                    }
+                    TextEdit {
+                        vertical-stretch: 1;
+                        min-height: 70px;
+                        read-only: true;
+                        text: root.playground-output;
+                    }
+                }
+            }
+            if root.compact-playground : VerticalLayout {
+                vertical-stretch: 1;
+                min-height: 0px;
+                spacing: 6px;
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    spacing: 3px;
+                    Text {
+                        vertical-stretch: 0;
+                        text: Tr.zh-hk ? "JSON 輸入參數：" : "JSON Arguments:";
+                        font-size: 11px;
+                        color: root.text-muted;
+                    }
+                    TextEdit {
+                        vertical-stretch: 1;
+                        min-height: 54px;
+                        text <=> root.playground-args-json;
+                    }
+                }
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    spacing: 3px;
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: 6px;
+                        Text {
+                            text: Tr.zh-hk ? "回應輸出：" : "Response Output:";
+                            font-size: 11px;
+                            color: root.playground-is-error ? root.err-fg : root.text-muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
+                        if root.playground-output != "" : Button {
+                            text: Tr.zh-hk ? "複製結果" : "Copy";
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.copy-output(root.playground-output); }
+                        }
+                    }
+                    TextEdit {
+                        vertical-stretch: 1;
+                        min-height: 54px;
+                        read-only: true;
+                        text: root.playground-output;
+                    }
+                }
+            }
+        }
+
+        // SUBTAB 2: Live Logs
+        if root.active-subtab == 2 : VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 7px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                Text {
+                    text: Tr.zh-hk ? "外掛生命週期與 Stdio stderr 輸出記錄" : "Plugin lifecycle & stdio stderr tail (last 200 lines)";
+                    font-size: 11.5px;
+                    color: root.text-muted;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                Button {
+                    text: Tr.zh-hk ? "重新整理記錄" : "Refresh";
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.refresh-logs(root.plugin-id); }
+                }
+                Button {
+                    text: Tr.zh-hk ? "清除" : "Clear";
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.clear-logs(root.plugin-id); }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 0;
+                height: min(logs-inner.preferred-height + 8px, max(64px, root.max-drawer-height - root.header-chrome - 36px));
+                horizontal-stretch: 1;
+                content-width: self.visible-width;
+                content-height: logs-inner.preferred-height;
+
+                logs-inner := VerticalLayout {
+                    width: parent.visible-width;
+                    alignment: start;
+                    padding: 8px;
+                    spacing: 3px;
+
+                    if root.plugin-logs.length == 0 : Text {
+                        text: Tr.zh-hk ? "暫無記錄輸出。請執行工具或重新整理工具以產生即時輸出。" : "No logs recorded yet. Refresh tools, start, or call a tool to capture live output.";
+                        font-size: 11px;
+                        color: root.text-muted;
+                        wrap: word-wrap;
+                    }
+
+                    for line in root.plugin-logs : Text {
+                        text: line;
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        color: root.text-primary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
+

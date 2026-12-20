@@ -193,15 +193,33 @@ pub fn to_windows_vk(key: KeyCode) -> Option<u16> {
     Some(vk)
 }
 
-/// Maps `KeyCode` to macOS Carbon virtual keycode.
+/// Returns true if a Windows virtual-key code requires `KEYEVENTF_EXTENDEDKEY`.
+pub fn is_windows_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 // PageUp, PageDown, End, Home, Left, Up, Right, Down
+        | 0x2D..=0x2E // Insert, Delete
+        | 0x2C // PrintScreen
+        | 0x5B..=0x5D // LWin, RWin, Apps
+        | 0x6F // Numpad Divide
+        | 0x90 // NumLock
+        | 0xA3 // RControl
+        | 0xA5 // RMenu
+    )
+}
+
+/// Maps `KeyCode` to `(macos_virtual_keycode, needs_shift)`.
 #[allow(dead_code)]
-pub fn to_macos_keycode(key: KeyCode) -> Option<u16> {
+pub fn to_macos_keycode_with_shift(key: KeyCode) -> Option<(u16, bool)> {
+    let mut needs_shift = false;
     let code = match key {
         KeyCode::Enter => 0x24,
         KeyCode::Tab => 0x30,
         KeyCode::Space => 0x31,
         KeyCode::Backspace => 0x33,
         KeyCode::Escape => 0x35,
+        KeyCode::CapsLock => 0x39,
+        KeyCode::Insert => 0x72, // Help/Insert on Mac keyboards
         KeyCode::Delete => 0x75,
         KeyCode::Home => 0x73,
         KeyCode::End => 0x77,
@@ -223,6 +241,14 @@ pub fn to_macos_keycode(key: KeyCode) -> Option<u16> {
         KeyCode::F(10) => 0x6D,
         KeyCode::F(11) => 0x67,
         KeyCode::F(12) => 0x6F,
+        KeyCode::F(13) => 0x69,
+        KeyCode::F(14) => 0x6B,
+        KeyCode::F(15) => 0x71,
+        KeyCode::F(16) => 0x6A,
+        KeyCode::F(17) => 0x40,
+        KeyCode::F(18) => 0x4F,
+        KeyCode::F(19) => 0x50,
+        KeyCode::F(20) => 0x5A,
         KeyCode::Numpad(0) => 0x52,
         KeyCode::Numpad(1) => 0x53,
         KeyCode::Numpad(2) => 0x54,
@@ -233,59 +259,92 @@ pub fn to_macos_keycode(key: KeyCode) -> Option<u16> {
         KeyCode::Numpad(7) => 0x59,
         KeyCode::Numpad(8) => 0x5B,
         KeyCode::Numpad(9) => 0x5C,
-        KeyCode::Char(c) => match c.to_ascii_lowercase() {
-            'a' => 0x00,
-            's' => 0x01,
-            'd' => 0x02,
-            'f' => 0x03,
-            'h' => 0x04,
-            'g' => 0x05,
-            'z' => 0x06,
-            'x' => 0x07,
-            'c' => 0x08,
-            'v' => 0x09,
-            'b' => 0x0B,
-            'q' => 0x0C,
-            'w' => 0x0D,
-            'e' => 0x0E,
-            'r' => 0x0F,
-            'y' => 0x10,
-            't' => 0x11,
-            '1' => 0x12,
-            '2' => 0x13,
-            '3' => 0x14,
-            '4' => 0x15,
-            '6' => 0x16,
-            '5' => 0x17,
-            '=' => 0x18,
-            '9' => 0x19,
-            '7' => 0x1A,
-            '-' => 0x1B,
-            '8' => 0x1C,
-            '0' => 0x1D,
-            ']' => 0x1E,
-            'o' => 0x1F,
-            'u' => 0x20,
-            '[' => 0x21,
-            'i' => 0x22,
-            'p' => 0x23,
-            'l' => 0x25,
-            'j' => 0x26,
-            '\'' => 0x27,
-            'k' => 0x28,
-            ';' => 0x29,
-            '\\' => 0x2A,
-            ',' => 0x2B,
-            '/' => 0x2C,
-            'n' => 0x2D,
-            'm' => 0x2E,
-            '.' => 0x2F,
-            '`' => 0x32,
-            _ => return None,
-        },
+        KeyCode::Char(c) => {
+            if c.is_ascii_uppercase() {
+                needs_shift = true;
+            }
+            match c {
+                'a' | 'A' => 0x00,
+                's' | 'S' => 0x01,
+                'd' | 'D' => 0x02,
+                'f' | 'F' => 0x03,
+                'h' | 'H' => 0x04,
+                'g' | 'G' => 0x05,
+                'z' | 'Z' => 0x06,
+                'x' | 'X' => 0x07,
+                'c' | 'C' => 0x08,
+                'v' | 'V' => 0x09,
+                'b' | 'B' => 0x0B,
+                'q' | 'Q' => 0x0C,
+                'w' | 'W' => 0x0D,
+                'e' | 'E' => 0x0E,
+                'r' | 'R' => 0x0F,
+                'y' | 'Y' => 0x10,
+                't' | 'T' => 0x11,
+                '1' => 0x12,
+                '!' => { needs_shift = true; 0x12 }
+                '2' => 0x13,
+                '@' => { needs_shift = true; 0x13 }
+                '3' => 0x14,
+                '#' => { needs_shift = true; 0x14 }
+                '4' => 0x15,
+                '$' => { needs_shift = true; 0x15 }
+                '6' => 0x16,
+                '^' => { needs_shift = true; 0x16 }
+                '5' => 0x17,
+                '%' => { needs_shift = true; 0x17 }
+                '=' => 0x18,
+                '+' => { needs_shift = true; 0x18 }
+                '9' => 0x19,
+                '(' => { needs_shift = true; 0x19 }
+                '7' => 0x1A,
+                '&' => { needs_shift = true; 0x1A }
+                '-' => 0x1B,
+                '_' => { needs_shift = true; 0x1B }
+                '8' => 0x1C,
+                '*' => { needs_shift = true; 0x1C }
+                '0' => 0x1D,
+                ')' => { needs_shift = true; 0x1D }
+                ']' => 0x1E,
+                '}' => { needs_shift = true; 0x1E }
+                'o' | 'O' => 0x1F,
+                'u' | 'U' => 0x20,
+                '[' => 0x21,
+                '{' => { needs_shift = true; 0x21 }
+                'i' | 'I' => 0x22,
+                'p' | 'P' => 0x23,
+                'l' | 'L' => 0x25,
+                'j' | 'J' => 0x26,
+                '\'' => 0x27,
+                '"' => { needs_shift = true; 0x27 }
+                'k' | 'K' => 0x28,
+                ';' => 0x29,
+                ':' => { needs_shift = true; 0x29 }
+                '\\' => 0x2A,
+                '|' => { needs_shift = true; 0x2A }
+                ',' => 0x2B,
+                '<' => { needs_shift = true; 0x2B }
+                '/' => 0x2C,
+                '?' => { needs_shift = true; 0x2C }
+                'n' | 'N' => 0x2D,
+                'm' | 'M' => 0x2E,
+                '.' => 0x2F,
+                '>' => { needs_shift = true; 0x2F }
+                '`' => 0x32,
+                '~' => { needs_shift = true; 0x32 }
+                ' ' => 0x31,
+                _ => return None,
+            }
+        }
         _ => return None,
     };
-    Some(code)
+    Some((code, needs_shift))
+}
+
+/// Maps `KeyCode` to macOS Carbon virtual keycode.
+#[allow(dead_code)]
+pub fn to_macos_keycode(key: KeyCode) -> Option<u16> {
+    to_macos_keycode_with_shift(key).map(|(code, _)| code)
 }
 
 /// Maps `ParsedKey` to an X11 keysym expression accepted by `xdotool key`.

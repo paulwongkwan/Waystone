@@ -23,7 +23,41 @@ pub fn show_fatal_error(title: &str, message: &str) {
     }
 }
 
+pub fn open_url(raw_url: &str) -> Result<()> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| anyhow::anyhow!("Invalid URL '{trimmed}': {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => anyhow::bail!("Refusing to open non-HTTP(S) URL scheme '{other}'"),
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(parsed.as_str())
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(parsed.as_str())
+            .spawn()?;
+        Ok(())
+    }
+}
+
 pub fn open_folder(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        anyhow::bail!("Directory does not exist: {}", dir.display());
+    }
     #[cfg(windows)]
     {
         std::process::Command::new("explorer.exe").arg(dir).spawn()?;

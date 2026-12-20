@@ -1,6 +1,40 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Typed transport and RPC error for upstream MCP clients (avoids stringly-typed matching).
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum TransportError {
+    #[error("Unauthorized (HTTP 401): {message}")]
+    Unauthorized {
+        www_authenticate: Option<String>,
+        message: String,
+    },
+    #[error("Session expired: {0}")]
+    SessionExpired(String),
+    #[error("Timed out: {0}")]
+    Timeout(String),
+    #[error("Broken pipe / transport closed: {0}")]
+    BrokenPipe(String),
+    #[error("Remote MCP HTTP {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+    #[error("JSON-RPC error {code}: {message}")]
+    RpcError { code: i64, message: String },
+    #[error("{0}")]
+    Other(String),
+}
+
+impl TransportError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Unauthorized { .. })
+    }
+    pub fn is_session_expired(&self) -> bool {
+        matches!(self, Self::SessionExpired(_))
+    }
+    pub fn is_broken_pipe_or_timeout(&self) -> bool {
+        matches!(self, Self::BrokenPipe(_) | Self::Timeout(_))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,

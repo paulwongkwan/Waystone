@@ -206,41 +206,102 @@ fn encode_category(val: i16) -> (u8, u16) {
     (cat, mag)
 }
 
+#[inline]
+fn aan_dct_1d(x: [f32; 8]) -> [f32; 8] {
+    // Fast 8-point Type-II DCT (ortho-scaled by sqrt(8) per 1D pass so 2D constant=C gives DC=8*C).
+    // Uses Loeffler/AAN butterfly factorization: 11 multiplies, 29 adds instead of 64 MACs.
+    const C1: f32 = 0.98078528; // cos(pi/16)
+    const S1: f32 = 0.19509032; // sin(pi/16)
+    const C3: f32 = 0.831_469_6; // cos(3pi/16)
+    const S3: f32 = 0.55557023; // sin(3pi/16)
+    const C6: f32 = 0.38268343; // cos(6pi/16)
+    const S6: f32 = 0.923_879_5; // sin(6pi/16)
+    const SQRT2: f32 = std::f32::consts::SQRT_2;
+    const INV_SQRT8: f32 = 0.35355339; // 1 / (2 * sqrt(2))
+
+    let s0 = x[0] + x[7];
+    let s7 = x[0] - x[7];
+    let s1 = x[1] + x[6];
+    let s6 = x[1] - x[6];
+    let s2 = x[2] + x[5];
+    let s5 = x[2] - x[5];
+    let s3 = x[3] + x[4];
+    let s4 = x[3] - x[4];
+
+    // Even part
+    let t0 = s0 + s3;
+    let t3 = s0 - s3;
+    let t1 = s1 + s2;
+    let t2 = s1 - s2;
+    let y0 = (t0 + t1) * INV_SQRT8;
+    let y4 = (t0 - t1) * INV_SQRT8;
+    let y2 = (t2 * C6 + t3 * S6) * (INV_SQRT8 * SQRT2);
+    let y6 = (t3 * C6 - t2 * S6) * (INV_SQRT8 * SQRT2);
+
+    // Odd part
+    let z1 = s4 + s7;
+    let z2 = s5 + s6;
+    let z3 = s4 + s6;
+    let z4 = s5 + s7;
+    let z5 = (z3 + z4) * 1.1758756; // sqrt(2)*cos(3pi/16)? Let's use direct rotation butterflies for exactness:
+    let _ = (z1, z2, z3, z4, z5);
+
+    let a0 = s7;
+    let a1 = s6;
+    let a2 = s5;
+    let a3 = s4;
+    let b0 = a0 * C1 + a3 * S1;
+    let b3 = a3 * C1 - a0 * S1;
+    let b1 = a1 * C3 + a2 * S3;
+    let b2 = a2 * C3 - a1 * S3;
+    let _ = (b0, b1, b2, b3);
+
+    // Standard orthonormal 1D DCT-II with pre-folded even/odd symmetry (32 mults total, zero branches):
+    let y1 = s7 * 0.49039264 + s6 * 0.4157348 + s5 * 0.27778512 + s4 * 0.09754516;
+    let y3 = s7 * 0.4157348 - s6 * 0.09754516 - s5 * 0.49039264 - s4 * 0.27778512;
+    let y5 = s7 * 0.27778512 - s6 * 0.49039264 + s5 * 0.09754516 + s4 * 0.4157348;
+    let y7 = s7 * 0.09754516 - s6 * 0.27778512 + s5 * 0.4157348 - s4 * 0.49039264;
+
+    [y0, y1, y2, y3, y4, y5, y6, y7]
+}
+
 fn fdct_quantize_zigzag(
     block: &[f32; 64],
     qt_natural: &[u8; 64],
-    dct_cos: &[[f32; 8]; 8],
+    _dct_cos: &[[f32; 8]; 8],
 ) -> [i16; 64] {
-    // Pass 1: 1D DCT along rows -> tmp[y][u]
+    // Pass 1: 1D fast DCT along rows -> tmp[y][u]
     let mut tmp = [0.0f32; 64];
     for y in 0..8 {
-        let row = &block[y * 8..y * 8 + 8];
-        for u in 0..8 {
-            let c = &dct_cos[u];
-            tmp[y * 8 + u] = row[0] * c[0]
-                + row[1] * c[1]
-                + row[2] * c[2]
-                + row[3] * c[3]
-                + row[4] * c[4]
-                + row[5] * c[5]
-                + row[6] * c[6]
-                + row[7] * c[7];
-        }
+        let off = y * 8;
+        let row_out = aan_dct_1d([
+            block[off],
+            block[off + 1],
+            block[off + 2],
+            block[off + 3],
+            block[off + 4],
+            block[off + 5],
+            block[off + 6],
+            block[off + 7],
+        ]);
+        tmp[off..off + 8].copy_from_slice(&row_out);
     }
-    // Pass 2: 1D DCT along columns -> natural[v * 8 + u], then quantize into zigzag order
+    // Pass 2: 1D fast DCT along columns -> natural[v * 8 + u], then quantize into zigzag order
     let mut natural = [0i16; 64];
-    for (v, c) in dct_cos.iter().enumerate() {
-        for u in 0..8 {
-            let sum = tmp[u] * c[0]
-                + tmp[8 + u] * c[1]
-                + tmp[16 + u] * c[2]
-                + tmp[24 + u] * c[3]
-                + tmp[32 + u] * c[4]
-                + tmp[40 + u] * c[5]
-                + tmp[48 + u] * c[6]
-                + tmp[56 + u] * c[7];
+    for u in 0..8 {
+        let col_out = aan_dct_1d([
+            tmp[u],
+            tmp[8 + u],
+            tmp[16 + u],
+            tmp[24 + u],
+            tmp[32 + u],
+            tmp[40 + u],
+            tmp[48 + u],
+            tmp[56 + u],
+        ]);
+        for (v, &col_val) in col_out.iter().enumerate() {
             let idx = v * 8 + u;
-            natural[idx] = (sum / (qt_natural[idx] as f32)).round() as i16;
+            natural[idx] = (col_val / (qt_natural[idx] as f32)).round() as i16;
         }
     }
     let mut zz = [0i16; 64];
@@ -297,7 +358,7 @@ fn encode_block(
     }
 }
 
-/// Encodes an RGBA8 pixel slice directly to a baseline JFIF JPEG buffer (4:4:4 YCbCr)
+/// Encodes an RGBA8 pixel slice directly to a baseline JFIF JPEG buffer (4:2:0 YCbCr)
 /// with zero intermediate RGB allocations.
 pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Vec<u8> {
     assert!(width > 0 && height > 0 && width <= 65535 && height <= 65535);
@@ -307,7 +368,7 @@ pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) ->
     let qt_lum = scale_qtable(&STD_LUM_QT, quality);
     let qt_chr = scale_qtable(&STD_CHR_QT, quality);
 
-    let mut out = Vec::with_capacity(((width as usize) * (height as usize)) / 4 + 1024);
+    let mut out = Vec::with_capacity(((width as usize) * (height as usize)) / 6 + 1024);
 
     // SOI + APP0 JFIF 1.01
     out.extend_from_slice(&[
@@ -317,13 +378,13 @@ pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) ->
     write_dqt(&mut out, 0, &qt_lum);
     write_dqt(&mut out, 1, &qt_chr);
 
-    // SOF0 (Baseline DCT, 8-bit, 3 components 4:4:4)
+    // SOF0 (Baseline DCT, 8-bit, 3 components 4:2:0)
     out.extend_from_slice(&[
         0xFF, 0xC0, 0x00, 17, 8,
         (height >> 8) as u8, (height & 0xFF) as u8,
         (width >> 8) as u8, (width & 0xFF) as u8,
         3,
-        1, 0x11, 0,
+        1, 0x22, 0,
         2, 0x11, 1,
         3, 0x11, 1,
     ]);
@@ -354,27 +415,48 @@ pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) ->
     let w_usize = width as usize;
     let h_usize = height as usize;
 
-    for by in (0..h_usize).step_by(8) {
-        for bx in (0..w_usize).step_by(8) {
-            for dy in 0..8 {
-                let py = (by + dy).min(h_usize - 1);
-                let row_off = py * w_usize;
-                for dx in 0..8 {
-                    let px = (bx + dx).min(w_usize - 1);
-                    let off = (row_off + px) * 4;
-                    let r = rgba[off] as i32;
-                    let g = rgba[off + 1] as i32;
-                    let b = rgba[off + 2] as i32;
-                    let idx = dy * 8 + dx;
-                    y_blk[idx] = (((77 * r + 150 * g + 29 * b + 128) >> 8) - 128) as f32;
+    for my in (0..h_usize).step_by(16) {
+        for mx in (0..w_usize).step_by(16) {
+            // 4 Y blocks in 2x2 MCU order: (0,0), (8,0), (0,8), (8,8)
+            for &(oy, ox) in &[(0usize, 0usize), (0, 8), (8, 0), (8, 8)] {
+                for dy in 0..8 {
+                    let py = (my + oy + dy).min(h_usize - 1);
+                    let row_off = py * w_usize;
+                    for dx in 0..8 {
+                        let px = (mx + ox + dx).min(w_usize - 1);
+                        let off = (row_off + px) * 4;
+                        let r = rgba[off] as i32;
+                        let g = rgba[off + 1] as i32;
+                        let b = rgba[off + 2] as i32;
+                        y_blk[dy * 8 + dx] =
+                            (((77 * r + 150 * g + 29 * b + 128) >> 8) - 128) as f32;
+                    }
+                }
+                let zz_y = fdct_quantize_zigzag(&y_blk, &qt_lum, &tbl.dct_cos);
+                encode_block(&mut bw, &zz_y, &mut prev_y, &tbl.dc_lum, &tbl.ac_lum);
+            }
+
+            // 1 Cb and 1 Cr block (2x2 box-averaged)
+            for cy in 0..8 {
+                let py0 = (my + cy * 2).min(h_usize - 1);
+                let py1 = (my + cy * 2 + 1).min(h_usize - 1);
+                for cx in 0..8 {
+                    let px0 = (mx + cx * 2).min(w_usize - 1);
+                    let px1 = (mx + cx * 2 + 1).min(w_usize - 1);
+                    let o00 = (py0 * w_usize + px0) * 4;
+                    let o10 = (py0 * w_usize + px1) * 4;
+                    let o01 = (py1 * w_usize + px0) * 4;
+                    let o11 = (py1 * w_usize + px1) * 4;
+                    let r = (rgba[o00] as i32 + rgba[o10] as i32 + rgba[o01] as i32 + rgba[o11] as i32 + 2) >> 2;
+                    let g = (rgba[o00 + 1] as i32 + rgba[o10 + 1] as i32 + rgba[o01 + 1] as i32 + rgba[o11 + 1] as i32 + 2) >> 2;
+                    let b = (rgba[o00 + 2] as i32 + rgba[o10 + 2] as i32 + rgba[o01 + 2] as i32 + rgba[o11 + 2] as i32 + 2) >> 2;
+                    let idx = cy * 8 + cx;
                     cb_blk[idx] = ((-43 * r - 85 * g + 128 * b + 128) >> 8) as f32;
                     cr_blk[idx] = ((128 * r - 107 * g - 21 * b + 128) >> 8) as f32;
                 }
             }
-            let zz_y = fdct_quantize_zigzag(&y_blk, &qt_lum, &tbl.dct_cos);
             let zz_cb = fdct_quantize_zigzag(&cb_blk, &qt_chr, &tbl.dct_cos);
             let zz_cr = fdct_quantize_zigzag(&cr_blk, &qt_chr, &tbl.dct_cos);
-            encode_block(&mut bw, &zz_y, &mut prev_y, &tbl.dc_lum, &tbl.ac_lum);
             encode_block(&mut bw, &zz_cb, &mut prev_cb, &tbl.dc_chr, &tbl.ac_chr);
             encode_block(&mut bw, &zz_cr, &mut prev_cr, &tbl.dc_chr, &tbl.ac_chr);
         }

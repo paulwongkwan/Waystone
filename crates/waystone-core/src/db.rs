@@ -1,13 +1,17 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::waystone_data_dir;
 use crate::models::{
-    AuditLogEntry, CatalogFreshness, SkillFileEntry, SkillIndexEntry, ToolRecord,
+    AuditLogEntry, CatalogFreshness, SkillFileEntry, SkillIndexEntry, ToolAnnotations, ToolRecord,
 };
+
+static AUDIT_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct SkillLinkInfo {
@@ -163,6 +167,7 @@ impl Database {
                 ok INTEGER NOT NULL,
                 message TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_plugin_id ON audit_logs(plugin_id, id DESC);
             ",
         )?;
 
@@ -171,8 +176,29 @@ impl Database {
             in_memory,
         };
         db.migrate_skills_link_columns()?;
+        db.migrate_tool_and_skill_extra_columns()?;
         db.ensure_catalog_meta_defaults()?;
         Ok(db)
+    }
+
+    fn migrate_tool_and_skill_extra_columns(&self) -> Result<()> {
+        self.with_conn(|c| {
+            for sql in [
+                "ALTER TABLE tools_cache ADD COLUMN annotations_json TEXT",
+                "ALTER TABLE skills ADD COLUMN requires_plugins TEXT",
+                "ALTER TABLE skills ADD COLUMN requires_tools TEXT",
+                "ALTER TABLE skills ADD COLUMN homepage_url TEXT",
+                "ALTER TABLE skills ADD COLUMN pinned_commit TEXT",
+            ] {
+                if let Err(err) = c.execute(sql, []) {
+                    let msg = err.to_string().to_lowercase();
+                    if !msg.contains("duplicate column") {
+                        return Err(err.into());
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     fn migrate_skills_link_columns(&self) -> Result<()> {
@@ -313,16 +339,21 @@ impl Database {
             tx.execute("DELETE FROM tools_cache WHERE plugin_id=?1", params![plugin_id])?;
             for t in tools {
                 let schema_str = serde_json::to_string(&t.input_schema)?;
+                let ann_str = t
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| serde_json::to_string(a).ok());
                 tx.execute(
                     "INSERT OR REPLACE INTO tools_cache
-                     (qualified_name, plugin_id, tool_name, description, input_schema, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                     (qualified_name, plugin_id, tool_name, description, input_schema, annotations_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         t.qualified_name,
                         t.plugin_id,
                         t.tool_name,
                         t.description,
                         schema_str,
+                        ann_str,
                         t.updated_at
                     ],
                 )?;
@@ -356,7 +387,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "SELECT qualified_name, plugin_id, tool_name, description, input_schema, updated_at
+                "SELECT qualified_name, plugin_id, tool_name, description, input_schema, annotations_json, updated_at
                  FROM tools_cache WHERE plugin_id IN ({placeholders})
                  ORDER BY qualified_name ASC"
             );
@@ -366,13 +397,18 @@ impl Database {
                 let schema_str: String = row.get(4)?;
                 let schema = serde_json::from_str(&schema_str)
                     .unwrap_or_else(|_| serde_json::json!({"type": "object"}));
+                let ann_str: Option<String> = row.get(5)?;
+                let annotations = ann_str
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ToolAnnotations>(s).ok());
                 Ok(ToolRecord {
                     qualified_name: row.get(0)?,
                     plugin_id: row.get(1)?,
                     tool_name: row.get(2)?,
                     description: row.get(3)?,
                     input_schema: schema,
-                    updated_at: row.get(5)?,
+                    annotations,
+                    updated_at: row.get(6)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -386,24 +422,42 @@ impl Database {
     pub fn get_tool_by_qualified_name(&self, qname: &str) -> Result<Option<ToolRecord>> {
         self.with_conn(|c| {
             Ok(c.query_row(
-                "SELECT qualified_name, plugin_id, tool_name, description, input_schema, updated_at
+                "SELECT qualified_name, plugin_id, tool_name, description, input_schema, annotations_json, updated_at
                  FROM tools_cache WHERE qualified_name=?1",
                 params![qname],
                 |row| {
                     let schema_str: String = row.get(4)?;
                     let schema = serde_json::from_str(&schema_str)
                         .unwrap_or_else(|_| serde_json::json!({"type": "object"}));
+                    let ann_str: Option<String> = row.get(5)?;
+                    let annotations = ann_str
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<ToolAnnotations>(s).ok());
                     Ok(ToolRecord {
                         qualified_name: row.get(0)?,
                         plugin_id: row.get(1)?,
                         tool_name: row.get(2)?,
                         description: row.get(3)?,
                         input_schema: schema,
-                        updated_at: row.get(5)?,
+                        annotations,
+                        updated_at: row.get(6)?,
                     })
                 },
             )
             .optional()?)
+        })
+    }
+
+    pub fn count_tools_by_plugin(&self) -> Result<HashMap<String, usize>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT plugin_id, COUNT(*) FROM tools_cache GROUP BY plugin_id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (pid, cnt) = row?;
+                map.insert(pid, cnt.max(0) as usize);
+            }
+            Ok(map)
         })
     }
 
@@ -442,12 +496,15 @@ impl Database {
                 .source_url
                 .as_ref()
                 .map(|_| now.clone());
+            let req_plugins_json = serde_json::to_string(&entry.requires_plugins).unwrap_or_else(|_| "[]".into());
+            let req_tools_json = serde_json::to_string(&entry.requires_tools).unwrap_or_else(|_| "[]".into());
             tx.execute(
                 "INSERT INTO skills (
                     qualified_name, name, name_lower, owner, description, category,
                     version, license, plugin_id, source, source_url, etag, skill_path,
-                    inline_content, available, usage_count, last_used_at, last_synced_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, NULL, ?16, ?17)
+                    inline_content, available, usage_count, last_used_at, last_synced_at, updated_at,
+                    requires_plugins, requires_tools, homepage_url, pinned_commit
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, NULL, ?16, ?17, ?18, ?19, ?20, ?21)
                 ON CONFLICT(qualified_name) DO UPDATE SET
                     name = excluded.name,
                     name_lower = excluded.name_lower,
@@ -463,7 +520,11 @@ impl Database {
                     skill_path = excluded.skill_path,
                     inline_content = excluded.inline_content,
                     last_synced_at = COALESCE(excluded.last_synced_at, skills.last_synced_at),
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    requires_plugins = excluded.requires_plugins,
+                    requires_tools = excluded.requires_tools,
+                    homepage_url = COALESCE(excluded.homepage_url, skills.homepage_url),
+                    pinned_commit = COALESCE(excluded.pinned_commit, skills.pinned_commit)",
                 params![
                     entry.qualified_name,
                     entry.name,
@@ -482,6 +543,10 @@ impl Database {
                     if entry.available { 1 } else { 0 },
                     synced_at,
                     now,
+                    req_plugins_json,
+                    req_tools_json,
+                    entry.homepage_url,
+                    entry.pinned_commit,
                 ],
             )?;
 
@@ -847,6 +912,63 @@ impl Database {
         Ok(tags)
     }
 
+    pub fn get_skill_tags_batch(
+        c: &Connection,
+        qnames: &[String],
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if qnames.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat_n("?", qnames.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT qualified_name, tag FROM skill_tags WHERE qualified_name IN ({placeholders}) ORDER BY tag ASC"
+        );
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(qnames.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            let (q, t) = r?;
+            out.entry(q).or_default().push(t);
+        }
+        Ok(out)
+    }
+
+    pub fn get_skill_files_batch(
+        c: &Connection,
+        qnames: &[String],
+    ) -> Result<HashMap<String, Vec<SkillFileEntry>>> {
+        let mut out: HashMap<String, Vec<SkillFileEntry>> = HashMap::new();
+        if qnames.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat_n("?", qnames.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT qualified_name, rel_path, size_bytes, sha256 FROM skill_files WHERE qualified_name IN ({placeholders}) ORDER BY rel_path ASC"
+        );
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(qnames.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SkillFileEntry {
+                    rel_path: r.get(1)?,
+                    size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    sha256: r.get(3)?,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (q, f) = r?;
+            out.entry(q).or_default().push(f);
+        }
+        Ok(out)
+    }
+
     pub fn log_audit(
         &self,
         kind: &str,
@@ -856,7 +978,25 @@ impl Database {
         ok: bool,
         message: &str,
     ) -> Result<()> {
+        self.log_audit_with_retention(kind, target, plugin_id, duration_ms, ok, message, 2000)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_audit_with_retention(
+        &self,
+        kind: &str,
+        target: &str,
+        plugin_id: Option<&str>,
+        duration_ms: i64,
+        ok: bool,
+        message: &str,
+        retention_limit: usize,
+    ) -> Result<()> {
         let ts = Utc::now().to_rfc3339();
+        let should_prune = AUDIT_WRITE_COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(32);
+        let limit = retention_limit.max(100) as i64;
         self.with_conn(|c| {
             c.execute(
                 "INSERT INTO audit_logs (ts, kind, target, plugin_id, duration_ms, ok, message)
@@ -871,10 +1011,12 @@ impl Database {
                     message
                 ],
             )?;
-            c.execute(
-                "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 500)",
-                [],
-            )?;
+            if should_prune {
+                c.execute(
+                    "DELETE FROM audit_logs WHERE id <= (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+                    params![limit],
+                )?;
+            }
             Ok(())
         })
     }
@@ -946,6 +1088,7 @@ mod tests {
                 inline_content: Some("# body".to_string()),
                 available,
                 files: vec![],
+                ..Default::default()
             }
         };
 
@@ -1017,6 +1160,7 @@ mod tests {
             inline_content: Some("# body".to_string()),
             available,
             files: vec![],
+            ..Default::default()
         }
     }
 

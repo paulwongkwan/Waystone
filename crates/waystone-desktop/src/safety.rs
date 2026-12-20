@@ -1,6 +1,41 @@
 use crate::keys::{KeyCode, Modifier, ParsedKey};
 use crate::model::DesktopError;
 
+/// Desktop Pilot safety policy tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SafetyMode {
+    Strict,
+    #[default]
+    Standard,
+    Off,
+}
+
+impl SafetyMode {
+    pub fn parse(raw: Option<&str>, legacy_gate: Option<bool>) -> Self {
+        if let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            match val.to_ascii_lowercase().as_str() {
+                "strict" | "high" => return Self::Strict,
+                "standard" | "default" | "medium" => return Self::Standard,
+                "off" | "none" | "disabled" | "0" | "false" => return Self::Off,
+                _ => {}
+            }
+        }
+        match legacy_gate {
+            Some(true) => Self::Strict,
+            Some(false) => Self::Off,
+            None => Self::Standard,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 /// Tag placed in `dwExtraInfo` / `CGEventSourceUserData` on synthetic input
 /// so low-level monitors ignore Desktop Pilot's own events.
 pub const EVENT_TAG: usize = 0x05C7_D1FE;
@@ -397,10 +432,33 @@ fn deobfuscate_shell(text: &str) -> String {
     let mut s = text
         .replace("${IFS}", " ")
         .replace("$IFS", " ")
+        .replace("$@", "")
         .replace("\\\r\n", " ")
-        .replace("\\\n", " ");
-    // Strip empty quotes and shell-escape backslashes before ASCII alphanumerics
-    s = s.replace("''", "").replace("\"\"", "");
+        .replace("\\\n", " ")
+        .replace('\t', " ");
+    // Strip empty ${...} expansions and cmd `^` / PowerShell backtick escapes
+    let mut pre = String::with_capacity(s.len());
+    let chars_pre: Vec<char> = s.chars().collect();
+    let mut k = 0usize;
+    while k < chars_pre.len() {
+        if chars_pre[k] == '$' && k + 1 < chars_pre.len() && chars_pre[k + 1] == '{' {
+            if let Some(rel_end) = chars_pre[k + 2..].iter().position(|&c| c == '}') {
+                k += 3 + rel_end;
+                continue;
+            }
+        }
+        if (chars_pre[k] == '^' || chars_pre[k] == '`')
+            && k + 1 < chars_pre.len()
+            && !chars_pre[k + 1].is_whitespace()
+        {
+            k += 1;
+            continue;
+        }
+        pre.push(chars_pre[k]);
+        k += 1;
+    }
+    s = pre;
+    // Strip arbitrary-length inline single/double quotes (e.g. `cu'rl'`, `s"ud"o`, `ba''sh`)
     let mut out = String::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
@@ -409,20 +467,67 @@ fn deobfuscate_shell(text: &str) -> String {
             i += 1;
             continue;
         }
-        if (chars[i] == '\'' || chars[i] == '"') && i + 2 < chars.len() && chars[i + 2] == chars[i] {
-            out.push(chars[i + 1]);
-            i += 3;
+        if chars[i] == '\'' || chars[i] == '"' {
+            i += 1;
             continue;
         }
         out.push(chars[i]);
         i += 1;
     }
-    out.to_ascii_lowercase()
+    let lowered = out
+        .to_ascii_lowercase()
+        .replace("/usr/local/bin/", "")
+        .replace("/usr/bin/", "")
+        .replace("/bin/", "");
+    // Collapse consecutive ASCII whitespace to single spaces
+    let mut collapsed = String::with_capacity(lowered.len());
+    let mut prev_ws = false;
+    for ch in lowered.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    collapsed
+}
+
+fn has_rm_recursive_force(norm: &str) -> bool {
+    for seg in norm.split([';', '|', '&', '\n']) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        if !tokens.contains(&"rm") {
+            continue;
+        }
+        let mut has_r = false;
+        let mut has_f = false;
+        for tok in tokens {
+            if tok == "--recursive" {
+                has_r = true;
+            } else if tok == "--force" {
+                has_f = true;
+            } else if tok.starts_with('-') && !tok.starts_with("--") {
+                if tok.contains('r') {
+                    has_r = true;
+                }
+                if tok.contains('f') {
+                    has_f = true;
+                }
+            }
+        }
+        if has_r && has_f {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_dangerous_shell_text(text: &str) -> Option<&'static str> {
     let norm = deobfuscate_shell(text);
-    if norm.contains("rm -rf") || norm.contains("rm -fr") {
+    if norm.contains("rm -rf") || norm.contains("rm -fr") || has_rm_recursive_force(&norm) {
         return Some("rm -rf");
     }
     if has_word(&norm, "sudo") {
@@ -431,14 +536,21 @@ pub fn is_dangerous_shell_text(text: &str) -> Option<&'static str> {
     if has_word(&norm, "mkfs") || norm.contains("dd if=") || norm.contains(":(){") {
         return Some("destructive disk/fork command");
     }
-    if (has_word(&norm, "curl") || has_word(&norm, "wget"))
+    if ((has_word(&norm, "curl") || has_word(&norm, "wget"))
         && (norm.contains("| sh")
+            || norm.contains("|sh")
             || norm.contains("| bash")
+            || norm.contains("|bash")
             || norm.contains("| zsh")
             || norm.contains("| pwsh")
             || norm.contains("| powershell")
             || norm.contains("sh -c")
-            || norm.contains("bash -c"))
+            || norm.contains("bash -c")))
+        || norm.contains("bash <(")
+        || norm.contains("sh <(")
+        || (norm.contains("irm ") && norm.contains("| iex"))
+        || (norm.contains("iwr ") && norm.contains("| iex"))
+        || (norm.contains("base64 -d") && (norm.contains("| sh") || norm.contains("| bash")))
     {
         return Some("remote script execution pipe");
     }
@@ -461,15 +573,115 @@ pub fn is_dangerous_shell_text(text: &str) -> Option<&'static str> {
 }
 
 pub fn is_terminal_context(role: &str, class_name: &str, exe_stem: &str) -> bool {
+    let exe_low = exe_stem.to_ascii_lowercase();
     role.eq_ignore_ascii_case("terminal")
         || matches!(
             class_name,
-            "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty" | "org.wezfurlong.wezterm"
+            "ConsoleWindowClass"
+                | "CASCADIA_HOSTING_WINDOW_CLASS"
+                | "mintty"
+                | "org.wezfurlong.wezterm"
+                | "#32770"
         )
         || matches!(
-            exe_stem.to_ascii_lowercase().as_str(),
-            "cmd" | "powershell" | "pwsh" | "wt" | "windowsterminal" | "alacritty" | "kitty" | "wezterm" | "iterm2" | "terminal"
+            exe_low.as_str(),
+            "cmd"
+                | "powershell"
+                | "pwsh"
+                | "wt"
+                | "windowsterminal"
+                | "alacritty"
+                | "kitty"
+                | "wezterm"
+                | "wezterm-gui"
+                | "iterm2"
+                | "terminal"
+                | "gnome-terminal"
+                | "gnome-terminal-server"
+                | "konsole"
+                | "xterm"
+                | "ghostty"
+                | "warp"
+                | "foot"
+                | "hyper"
+                | "tabby"
+                | "mintty"
         )
+        || ((exe_low == "code" || exe_low == "cursor" || exe_low == "codium")
+            && role.eq_ignore_ascii_case("terminal"))
+}
+
+const SENSITIVE_APP_KEYWORDS: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "keychain",
+    "windows security",
+    "credential manager",
+    "lastpass",
+    "dashlane",
+    "enpass",
+    "seahorse",
+];
+
+pub fn is_sensitive_app_denylist(app_name: &str, window_title: &str, extra_denylist: &[String]) -> bool {
+    let app_l = app_name.to_ascii_lowercase();
+    let title_l = window_title.to_ascii_lowercase();
+    for kw in SENSITIVE_APP_KEYWORDS {
+        if app_l.contains(kw) || title_l.contains(kw) {
+            return true;
+        }
+    }
+    for custom in extra_denylist {
+        let c = custom.trim().to_ascii_lowercase();
+        if !c.is_empty() && (app_l.contains(&c) || title_l.contains(&c)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn check_shortcut_exfiltration(
+    parsed: &ParsedKey,
+    is_terminal_or_sensitive: bool,
+    mode: SafetyMode,
+    confirm: bool,
+) -> Result<(), DesktopError> {
+    if confirm || !mode.is_active() {
+        return Ok(());
+    }
+    let has_ctrl = parsed.modifiers.contains(&Modifier::Ctrl);
+    let has_alt = parsed.modifiers.contains(&Modifier::Alt);
+    let has_super = parsed.modifiers.contains(&Modifier::Super);
+
+    // Win+R (Windows Run dialog)
+    if has_super && matches!(parsed.key, KeyCode::Char('r') | KeyCode::Char('R')) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): Win+R opens system Run dialog.",
+        ));
+    }
+    // Alt+F4 / Cmd+Q
+    if (has_alt && matches!(parsed.key, KeyCode::F(4)))
+        || (has_super && matches!(parsed.key, KeyCode::Char('q') | KeyCode::Char('Q')))
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): quit/close application shortcut.",
+        ));
+    }
+    // Ctrl/Cmd+C or Ctrl/Cmd+V inside terminal or sensitive context
+    if is_terminal_or_sensitive
+        && (has_ctrl || has_super)
+        && matches!(
+            parsed.key,
+            KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Char('v') | KeyCode::Char('V')
+        )
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): clipboard copy/paste shortcut inside terminal or sensitive window.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_type_text(text: &str, is_terminal_target: bool, confirm: bool) -> Result<(), DesktopError> {

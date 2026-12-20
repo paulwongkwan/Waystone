@@ -1,0 +1,1320 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    Palette,
+    ScrollView,
+    Switch,
+    TextEdit,
+} from "std-widgets.slint";
+import { Tr } from "../i18n.slint";
+import { AgentRow, PluginRow, FacetTagRow } from "../models.slint";
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> count-text: "";
+    in property <bool> active;
+    in property <bool> is-dark;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 8px;
+    accessible-role: tab;
+    accessible-label: root.count-text != "" ? (root.label + " (" + root.count-text + ")") : root.label;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+    background: active
+        ? (is-dark ? #1b2436 : #e2e8f0)
+        : (touch.has-hover ? (is-dark ? #161d2b : #eef2f6) : transparent);
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 9px;
+        alignment: start;
+
+        Rectangle {
+            width: 3px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 2px;
+            background: active ? #3b82f6 : transparent;
+        }
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: active ? 600 : 500;
+            color: active
+                ? (is-dark ? #f8fafc : #0f172a)
+                : (is-dark ? #94a3b8 : #475569);
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+
+        if root.count-text != "" : Rectangle {
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: active
+                ? (is-dark ? #1d4ed8 : #dbeafe)
+                : (is-dark ? #20293d : #e2e8f0);
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                Text {
+                    text: root.count-text;
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: active
+                        ? (is-dark ? #dbeafe : #1d4ed8)
+                        : (is-dark ? #94a3b8 : #475569);
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> bg;
+    in property <color> fg;
+
+    height: 22px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    background: bg;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component PluginIcon inherits Rectangle {
+    in property <string> plugin-id;
+    in property <bool> active;
+
+    width: 38px;
+    height: 38px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: active ? #10b981 : #28354f;
+    background: #141c2c;
+
+    Image {
+        width: 22px;
+        height: 22px;
+        image-fit: contain;
+        source: plugin-id == "playwright" ? @image-url("../../../../assets/plugin-icons/playwright.svg")
+            : plugin-id == "git" ? @image-url("../../../../assets/plugin-icons/git.svg")
+            : plugin-id == "cloudflare-docs" ? @image-url("../../../../assets/plugin-icons/cloudflare-docs.svg")
+            : plugin-id == "github" ? @image-url("../../../../assets/plugin-icons/github.svg")
+            : plugin-id == "chrome-devtools" ? @image-url("../../../../assets/plugin-icons/chrome-devtools.svg")
+            : plugin-id == "cloudflare" ? @image-url("../../../../assets/plugin-icons/cloudflare.svg")
+            : plugin-id == "stripe" ? @image-url("../../../../assets/plugin-icons/stripe.svg")
+            : plugin-id == "firebase" ? @image-url("../../../../assets/plugin-icons/firebase.svg")
+            : plugin-id == "figma" ? @image-url("../../../../assets/plugin-icons/figma.svg")
+            : plugin-id == "gemini-api-docs" ? @image-url("../../../../assets/plugin-icons/gemini-api-docs.svg")
+            : plugin-id == "google-developer-knowledge" ? @image-url("../../../../assets/plugin-icons/google-developer-knowledge.svg")
+            : plugin-id == "mongodb-atlas" ? @image-url("../../../../assets/plugin-icons/mongodb-atlas.svg")
+            : plugin-id == "google-gmail" ? @image-url("../../../../assets/plugin-icons/google-gmail.svg")
+            : plugin-id == "google-drive" ? @image-url("../../../../assets/plugin-icons/google-drive.svg")
+            : plugin-id == "google-docs" ? @image-url("../../../../assets/plugin-icons/google-docs.svg")
+            : plugin-id == "google-sheets" ? @image-url("../../../../assets/plugin-icons/google-sheets.svg")
+            : plugin-id == "google-slides" ? @image-url("../../../../assets/plugin-icons/google-slides.svg")
+            : plugin-id == "google-calendar" ? @image-url("../../../../assets/plugin-icons/google-calendar.svg")
+            : plugin-id == "google-chat" ? @image-url("../../../../assets/plugin-icons/google-chat.svg")
+            : plugin-id == "google-tasks" ? @image-url("../../../../assets/plugin-icons/google-tasks.svg")
+            : plugin-id == "google-people" ? @image-url("../../../../assets/plugin-icons/google-people.svg")
+            : plugin-id == "gitlab" ? @image-url("../../../../assets/plugin-icons/gitlab.svg")
+            : plugin-id == "anthropic-docs" ? @image-url("../../../../assets/plugin-icons/anthropic-docs.svg")
+            : plugin-id == "atlassian" ? @image-url("../../../../assets/plugin-icons/atlassian.svg")
+            : plugin-id == "paypal" ? @image-url("../../../../assets/plugin-icons/paypal.svg")
+            : plugin-id == "square" ? @image-url("../../../../assets/plugin-icons/square.svg")
+            : plugin-id == "gflow" ? @image-url("../../../../assets/plugin-icons/gflow.svg")
+            : plugin-id == "desktop-pilot" ? @image-url("../../../../assets/plugin-icons/desktop-pilot.svg")
+            : @image-url("../../../../assets/plugin-icons/custom.svg");
+    }
+}
+
+export component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> is-dark;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 14px;
+    border-width: 1px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
+    border-color: selected
+        ? #3b82f6
+        : (chip-touch.has-hover ? (is-dark ? #475569 : #94a3b8) : (is-dark ? #263147 : #cbd5e1));
+    background: selected
+        ? (is-dark ? #1e3a8a : #2563eb)
+        : (chip-touch.has-hover ? (is-dark ? #1d263b : #e2e8f0) : (is-dark ? #151c2c : #ffffff));
+
+    chip-touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: selected ? 600 : 500;
+            color: selected
+                ? #ffffff
+                : (is-dark ? #cbd5e1 : #334155);
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SegmentedTransport inherits Rectangle {
+    in property <string> transport; // "http" | "stdio"
+    in property <bool> is-dark;
+    callback select-transport(string);
+
+    height: 28px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: is-dark ? #28354f : #cbd5e1;
+    background: is-dark ? #0e1420 : #f1f5f9;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            border-radius: 5px;
+            accessible-role: button;
+            accessible-label: "Streamable HTTP";
+            accessible-checked: transport == "http";
+            accessible-action-default => { root.select-transport("http"); }
+            background: transport == "http"
+                ? (is-dark ? #2563eb : #2563eb)
+                : (http-touch.has-hover ? (is-dark ? #1a2335 : #e2e8f0) : transparent);
+            http-touch := TouchArea {
+                clicked => { root.select-transport("http"); }
+            }
+            HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                Text {
+                    text: "Streamable HTTP";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: transport == "http" ? #ffffff : (is-dark ? #94a3b8 : #475569);
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            border-radius: 5px;
+            accessible-role: button;
+            accessible-label: "Stdio";
+            accessible-checked: transport == "stdio";
+            accessible-action-default => { root.select-transport("stdio"); }
+            background: transport == "stdio"
+                ? (is-dark ? #2563eb : #2563eb)
+                : (stdio-touch.has-hover ? (is-dark ? #1a2335 : #e2e8f0) : transparent);
+            stdio-touch := TouchArea {
+                clicked => { root.select-transport("stdio"); }
+            }
+            HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                Text {
+                    text: "Stdio";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: transport == "stdio" ? #ffffff : (is-dark ? #94a3b8 : #475569);
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component StatTile inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <string> subtitle;
+    in property <color> accent;
+    in property <color> card-bg;
+    in property <color> card-border;
+    in property <color> title-fg;
+    in property <color> value-fg;
+    in property <color> sub-fg;
+
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: card-border;
+    background: card-bg;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    min-width: 0px;
+    clip: true;
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+        Rectangle {
+            height: 3px;
+            background: accent;
+        }
+        VerticalLayout {
+            padding: 13px;
+            spacing: 4px;
+            Text {
+                text: root.title;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.title-fg;
+                overflow: elide;
+            }
+            Text {
+                text: root.value;
+                font-size: 21px;
+                font-weight: 700;
+                color: root.value-fg;
+                overflow: elide;
+            }
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                font-size: 11px;
+                color: root.sub-fg;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component EndpointWell inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> button-text;
+    in property <color> well-bg;
+    in property <color> well-border;
+    in property <color> badge-bg;
+    in property <color> badge-fg;
+    in property <color> text-fg;
+    callback copy-clicked();
+
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: well-border;
+    background: well-bg;
+    vertical-stretch: 0;
+    min-width: 0px;
+    clip: true;
+
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        spacing: 10px;
+
+        Badge {
+            text: root.label;
+            bg: root.badge-bg;
+            fg: root.badge-fg;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: root.value;
+            color: root.text-fg;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        Button {
+            text: root.button-text;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.copy-clicked(); }
+        }
+    }
+}
+
+
+export component PluginAuthActions inherits VerticalLayout {
+    in property <PluginRow> p;
+    in property <bool> is-my-catalog;
+    in property <bool> ultra-compact: false;
+    in property <color> ok-bg;
+    in property <color> ok-fg;
+    callback start-plugin-oauth(string);
+    callback sign-out-plugin-oauth(string);
+    callback open-plugin-config(string);
+    callback toggle-desktop-global-input(bool);
+    callback toggle-desktop-safety-gate(bool);
+
+    property <bool> split-oauth: root.ultra-compact && root.is-my-catalog && root.p.requires-oauth && root.p.oauth-signed-in;
+
+    spacing: 6px;
+    alignment: start;
+    vertical-stretch: 0;
+
+    if !root.split-oauth : HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        vertical-stretch: 0;
+
+        if p.requires-oauth && !p.oauth-signed-in : Button {
+            text: Tr.zh-hk ? "使用 Chrome 登入" : "Sign in with Chrome";
+            primary: true;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.start-plugin-oauth(p.id); }
+        }
+        if p.requires-oauth && p.oauth-signed-in : Badge {
+            text: Tr.zh-hk ? "已透過 OAuth 登入" : "OAuth Signed In";
+            bg: ok-bg;
+            fg: ok-fg;
+            y: (parent.height - self.height) / 2;
+        }
+        if is-my-catalog && p.requires-oauth && p.oauth-signed-in : Button {
+            text: Tr.zh-hk ? "重新連線" : "Reconnect";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.start-plugin-oauth(p.id); }
+        }
+        if is-my-catalog && p.requires-oauth && p.oauth-signed-in : Button {
+            text: Tr.zh-hk ? "登出" : "Sign Out";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.sign-out-plugin-oauth(p.id); }
+        }
+        if p.has-secret-key || p.is-filesystem || p.has-setup-instructions || p.requires-oauth : Button {
+            text: p.secret-required && !p.secret-configured
+                ? (Tr.zh-hk ? "設定權杖" : "Configure Token")
+                : (p.requires-oauth
+                    ? (Tr.zh-hk ? "帳戶與設定" : "Accounts & Setup")
+                    : (p.has-setup-instructions ? (Tr.zh-hk ? "設定指南 / 配置" : "Setup / Configure") : (Tr.zh-hk ? "配置" : "Configure")));
+            primary: p.secret-required && !p.secret-configured;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.open-plugin-config(p.id); }
+        }
+    }
+
+    if root.split-oauth : HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        vertical-stretch: 0;
+
+        Badge {
+            text: Tr.zh-hk ? "已透過 OAuth 登入" : "OAuth Signed In";
+            bg: ok-bg;
+            fg: ok-fg;
+            y: (parent.height - self.height) / 2;
+        }
+        Button {
+            text: Tr.zh-hk ? "帳戶與設定" : "Accounts & Setup";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.open-plugin-config(p.id); }
+        }
+    }
+    if root.split-oauth : HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        vertical-stretch: 0;
+
+        Button {
+            text: Tr.zh-hk ? "重新連線" : "Reconnect";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.start-plugin-oauth(p.id); }
+        }
+        Button {
+            text: Tr.zh-hk ? "登出" : "Sign Out";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.sign-out-plugin-oauth(p.id); }
+        }
+    }
+}
+
+export component PluginToolActions inherits VerticalLayout {
+    in property <PluginRow> p;
+    in property <bool> is-my-catalog;
+    in property <bool> ultra-compact: false;
+    in property <color> card-alt-bg;
+    in property <color> text-dim;
+    callback refresh-plugin-tools(string);
+    callback inspect-plugin-tools(string);
+    callback open-skill-link(string);
+    callback delete-custom-plugin(string);
+    callback toggle-plugin-keep-warm(string, bool);
+
+    property <bool> has-secondary: p.source-url != ""
+        || p.custom
+        || (!is-my-catalog && p.bundled-skills > 0)
+        || (is-my-catalog && (p.runtime-label == "Stdio (npx/uvx)" || p.runtime-label == "Stdio"));
+
+    spacing: 6px;
+    alignment: start;
+    vertical-stretch: 0;
+
+    if !root.ultra-compact || !root.has-secondary : HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        vertical-stretch: 0;
+
+        if p.enabled : Button {
+            text: Tr.zh-hk ? "重新整理工具" : "Refresh Tools";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.refresh-plugin-tools(p.id); }
+        }
+        if p.enabled || p.indexed-tools > 0 : Button {
+            text: Tr.zh-hk ? "檢查與測試" : "Inspect & Test";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.inspect-plugin-tools(p.id); }
+        }
+        if p.source-url != "" : Button {
+            text: Tr.zh-hk ? "官方來源" : "Source";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.open-skill-link(p.source-url); }
+        }
+        if p.custom : Button {
+            text: Tr.zh-hk ? "刪除" : "Delete";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.delete-custom-plugin(p.id); }
+        }
+        if !is-my-catalog && p.bundled-skills > 0 : Badge {
+            text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : (p.bundled-skills == 1 ? " skill" : " skills"));
+            bg: card-alt-bg;
+            fg: text-dim;
+            y: (parent.height - self.height) / 2;
+        }
+        if is-my-catalog && (p.runtime-label == "Stdio (npx/uvx)" || p.runtime-label == "Stdio") : VerticalLayout {
+            alignment: center;
+            CheckBox {
+                text: Tr.zh-hk ? "保持常駐" : "Keep Warm";
+                checked: p.keep-warm;
+                toggled => { root.toggle-plugin-keep-warm(p.id, self.checked); }
+            }
+        }
+    }
+
+    if root.ultra-compact && root.has-secondary : HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        vertical-stretch: 0;
+
+        if p.enabled : Button {
+            text: Tr.zh-hk ? "重新整理工具" : "Refresh Tools";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.refresh-plugin-tools(p.id); }
+        }
+        if p.enabled || p.indexed-tools > 0 : Button {
+            text: Tr.zh-hk ? "檢查與測試" : "Inspect & Test";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.inspect-plugin-tools(p.id); }
+        }
+    }
+    if root.ultra-compact && root.has-secondary : HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        vertical-stretch: 0;
+
+        if p.source-url != "" : Button {
+            text: Tr.zh-hk ? "官方來源" : "Source";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.open-skill-link(p.source-url); }
+        }
+        if p.custom : Button {
+            text: Tr.zh-hk ? "刪除" : "Delete";
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.delete-custom-plugin(p.id); }
+        }
+        if !is-my-catalog && p.bundled-skills > 0 : Badge {
+            text: p.bundled-skills + (Tr.zh-hk ? " 項技能" : (p.bundled-skills == 1 ? " skill" : " skills"));
+            bg: card-alt-bg;
+            fg: text-dim;
+            y: (parent.height - self.height) / 2;
+        }
+        if is-my-catalog && (p.runtime-label == "Stdio (npx/uvx)" || p.runtime-label == "Stdio") : VerticalLayout {
+            alignment: center;
+            CheckBox {
+                text: Tr.zh-hk ? "保持常駐" : "Keep Warm";
+                checked: p.keep-warm;
+                toggled => { root.toggle-plugin-keep-warm(p.id, self.checked); }
+            }
+        }
+    }
+}
+
+export component PluginCoreBadges inherits HorizontalLayout {
+    in property <PluginRow> p;
+    in property <bool> is-my-catalog;
+    in property <color> ok-bg;
+    in property <color> ok-fg;
+    in property <color> info-bg;
+    in property <color> info-fg;
+    in property <color> warn-bg;
+    in property <color> warn-fg;
+    in property <color> neutral-bg;
+    in property <color> neutral-fg;
+
+    spacing: 6px;
+    alignment: start;
+    vertical-stretch: 0;
+
+    if p.custom : Badge {
+        text: Tr.zh-hk ? "自訂" : "Custom";
+        bg: warn-bg;
+        fg: warn-fg;
+    }
+    if !is-my-catalog && (!p.custom || p.category != "Custom") : Badge {
+        text: p.category;
+        bg: neutral-bg;
+        fg: neutral-fg;
+    }
+    Badge {
+        text: Tr.zh-hk ? (p.runtime-label == "Built-in" ? "內置" : (p.runtime-label == "Remote" ? "遠端" : p.runtime-label)) : p.runtime-label;
+        bg: info-bg;
+        fg: info-fg;
+    }
+    if is-my-catalog || p.indexed-tools > 0 : Badge {
+        text: p.indexed-tools + (Tr.zh-hk ? " 個工具" : " tools");
+        bg: is-my-catalog ? neutral-bg : ok-bg;
+        fg: is-my-catalog ? neutral-fg : ok-fg;
+    }
+}
+
+export component PluginStatusBadges inherits HorizontalLayout {
+    in property <PluginRow> p;
+    in property <bool> is-my-catalog;
+    in property <color> ok-bg;
+    in property <color> ok-fg;
+    in property <color> warn-bg;
+    in property <color> warn-fg;
+    in property <color> err-bg;
+    in property <color> err-fg;
+
+    spacing: 6px;
+    alignment: start;
+    vertical-stretch: 0;
+
+    if !is-my-catalog && !p.runtime-found : Badge {
+        text: Tr.zh-hk ? "缺少執行環境" : "Runtime missing";
+        bg: err-bg;
+        fg: err-fg;
+    }
+    if is-my-catalog && p.running && p.runtime-label != "Built-in" && p.runtime-label != "Remote" : Badge {
+        text: Tr.zh-hk ? "常駐中" : "Warm";
+        bg: ok-bg;
+        fg: ok-fg;
+    }
+    if p.secret-required && !p.secret-configured : Badge {
+        text: Tr.zh-hk ? "需要權杖" : "Token Required";
+        bg: warn-bg;
+        fg: warn-fg;
+    }
+    if p.secret-required && p.secret-configured : Badge {
+        text: Tr.zh-hk ? "已儲存權杖" : "Token Saved";
+        bg: ok-bg;
+        fg: ok-fg;
+    }
+    if !p.secret-required && !p.requires-oauth && p.has-secret-key && p.secret-configured : Badge {
+        text: Tr.zh-hk ? "已儲存金鑰" : "Key Saved";
+        bg: ok-bg;
+        fg: ok-fg;
+    }
+    if p.read-only : Badge {
+        text: Tr.zh-hk ? "唯讀模式" : "Safe Mode";
+        bg: warn-bg;
+        fg: warn-fg;
+    }
+    if p.disabled-tools-count > 0 : Badge {
+        text: (Tr.zh-hk ? "停用 " : "Paused ") + p.disabled-tools-count;
+        bg: warn-bg;
+        fg: warn-fg;
+    }
+    if p.requires-oauth && p.oauth-signed-in && p.active-oauth-account != "" : Badge {
+        text: "@" + p.active-oauth-account;
+        bg: ok-bg;
+        fg: ok-fg;
+    }
+}
+
+export component PluginServerCard inherits Rectangle {
+    in property <PluginRow> p;
+    in property <bool> is-my-catalog: false;
+    in property <color> card-bg;
+    in property <color> card-alt-bg;
+    in property <color> card-border;
+    in property <color> text-primary;
+    in property <color> text-muted;
+    in property <color> text-dim;
+    in property <color> accent-emerald;
+    in property <color> ok-bg;
+    in property <color> ok-fg;
+    in property <color> info-bg;
+    in property <color> info-fg;
+    in property <color> warn-bg;
+    in property <color> warn-fg;
+    in property <color> err-bg;
+    in property <color> err-fg;
+    in property <color> neutral-bg;
+    in property <color> neutral-fg;
+
+    callback toggle-plugin-enabled(string, bool);
+    callback start-plugin-oauth(string);
+    callback sign-out-plugin-oauth(string);
+    callback open-plugin-config(string);
+    callback toggle-desktop-global-input(bool);
+    callback toggle-desktop-safety-gate(bool);
+    callback refresh-plugin-tools(string);
+    callback inspect-plugin-tools(string);
+    callback open-skill-link(string);
+    callback delete-custom-plugin(string);
+    callback toggle-plugin-keep-warm(string, bool);
+
+    property <bool> compact-header: root.width < 760px;
+    property <bool> compact-actions: root.width < (root.is-my-catalog && root.p.requires-oauth && root.p.oauth-signed-in ? 900px : 780px);
+    property <bool> ultra-compact: root.width < 510px;
+    property <bool> has-auth-actions: p.requires-oauth || p.has-secret-key || p.is-filesystem || p.has-setup-instructions;
+    property <bool> has-status-badges: (!is-my-catalog && !p.runtime-found)
+        || (is-my-catalog && p.running && p.runtime-label != "Built-in" && p.runtime-label != "Remote")
+        || p.secret-required
+        || (!p.secret-required && !p.requires-oauth && p.has-secret-key && p.secret-configured)
+        || p.read-only
+        || (p.disabled-tools-count > 0)
+        || (p.requires-oauth && p.oauth-signed-in && p.active-oauth-account != "");
+
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: (is-my-catalog || p.enabled) ? accent-emerald : card-border;
+    background: card-bg;
+    vertical-stretch: 0;
+    min-width: 0px;
+    clip: true;
+
+    VerticalLayout {
+        padding: 13px;
+        spacing: 9px;
+
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 10px;
+            PluginIcon {
+                plugin-id: p.id;
+                active: is-my-catalog ? true : p.enabled;
+                y: (parent.height - self.height) / 2;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 4px;
+
+                if !root.compact-header : HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: 7px;
+                    alignment: start;
+                    min-width: 0px;
+                    Text {
+                        text: p.name;
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: text-primary;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+                    PluginCoreBadges {
+                        p: root.p;
+                        is-my-catalog: root.is-my-catalog;
+                        ok-bg: root.ok-bg;
+                        ok-fg: root.ok-fg;
+                        info-bg: root.info-bg;
+                        info-fg: root.info-fg;
+                        warn-bg: root.warn-bg;
+                        warn-fg: root.warn-fg;
+                        neutral-bg: root.neutral-bg;
+                        neutral-fg: root.neutral-fg;
+                    }
+                    if root.width >= 920px && root.has-status-badges : PluginStatusBadges {
+                        p: root.p;
+                        is-my-catalog: root.is-my-catalog;
+                        ok-bg: root.ok-bg;
+                        ok-fg: root.ok-fg;
+                        warn-bg: root.warn-bg;
+                        warn-fg: root.warn-fg;
+                        err-bg: root.err-bg;
+                        err-fg: root.err-fg;
+                    }
+                }
+                if !root.compact-header && root.width < 920px && root.has-status-badges : PluginStatusBadges {
+                    p: root.p;
+                    is-my-catalog: root.is-my-catalog;
+                    ok-bg: root.ok-bg;
+                    ok-fg: root.ok-fg;
+                    warn-bg: root.warn-bg;
+                    warn-fg: root.warn-fg;
+                    err-bg: root.err-bg;
+                    err-fg: root.err-fg;
+                }
+
+                if root.compact-header : Text {
+                    text: p.name;
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: text-primary;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if root.compact-header : PluginCoreBadges {
+                    p: root.p;
+                    is-my-catalog: root.is-my-catalog;
+                    ok-bg: root.ok-bg;
+                    ok-fg: root.ok-fg;
+                    info-bg: root.info-bg;
+                    info-fg: root.info-fg;
+                    warn-bg: root.warn-bg;
+                    warn-fg: root.warn-fg;
+                    neutral-bg: root.neutral-bg;
+                    neutral-fg: root.neutral-fg;
+                }
+                if root.compact-header && root.has-status-badges : PluginStatusBadges {
+                    p: root.p;
+                    is-my-catalog: root.is-my-catalog;
+                    ok-bg: root.ok-bg;
+                    ok-fg: root.ok-fg;
+                    warn-bg: root.warn-bg;
+                    warn-fg: root.warn-fg;
+                    err-bg: root.err-bg;
+                    err-fg: root.err-fg;
+                }
+
+                Text {
+                    text: p.description;
+                    wrap: word-wrap;
+                    color: text-muted;
+                    font-size: 12px;
+                }
+            }
+            VerticalLayout {
+                vertical-stretch: 0;
+                alignment: center;
+                if !root.is-my-catalog : Switch {
+                    checked: p.enabled;
+                    text: p.enabled ? (Tr.zh-hk ? "已加入" : "Added") : (Tr.zh-hk ? "加入" : "Add");
+                    accessible-label: p.name + " " + (p.enabled ? "Enabled" : "Add");
+                    toggled => { root.toggle-plugin-enabled(p.id, self.checked); }
+                }
+                if root.is-my-catalog : Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    accessible-role: button;
+                    accessible-label: "Remove " + p.name;
+                    accessible-action-default => { root.toggle-plugin-enabled(p.id, false); }
+                    border-color: dismiss-touch.has-hover ? root.err-fg : root.card-border;
+                    background: dismiss-touch.has-hover ? root.err-bg : transparent;
+                    Text {
+                        text: "×";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: dismiss-touch.has-hover ? root.err-fg : root.text-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    dismiss-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-plugin-enabled(p.id, false); }
+                    }
+                }
+            }
+        }
+
+        if p.last-error != "" : Text {
+            text: (Tr.zh-hk ? "錯誤：" : "Error: ") + p.last-error;
+            color: err-fg;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+
+        if !root.compact-actions || !root.has-auth-actions : HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            alignment: start;
+            if root.has-auth-actions : PluginAuthActions {
+                p: root.p;
+                is-my-catalog: root.is-my-catalog;
+                ultra-compact: root.ultra-compact;
+                ok-bg: root.ok-bg;
+                ok-fg: root.ok-fg;
+                start-plugin-oauth(id) => { root.start-plugin-oauth(id); }
+                sign-out-plugin-oauth(id) => { root.sign-out-plugin-oauth(id); }
+                open-plugin-config(id) => { root.open-plugin-config(id); }
+            }
+            PluginToolActions {
+                p: root.p;
+                is-my-catalog: root.is-my-catalog;
+                ultra-compact: root.ultra-compact;
+                card-alt-bg: root.card-alt-bg;
+                text-dim: root.text-dim;
+                refresh-plugin-tools(id) => { root.refresh-plugin-tools(id); }
+                inspect-plugin-tools(id) => { root.inspect-plugin-tools(id); }
+                open-skill-link(u) => { root.open-skill-link(u); }
+                delete-custom-plugin(id) => { root.delete-custom-plugin(id); }
+                toggle-plugin-keep-warm(id, kw) => { root.toggle-plugin-keep-warm(id, kw); }
+            }
+        }
+
+        if root.compact-actions && root.has-auth-actions : VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 7px;
+            PluginAuthActions {
+                p: root.p;
+                is-my-catalog: root.is-my-catalog;
+                ultra-compact: root.ultra-compact;
+                ok-bg: root.ok-bg;
+                ok-fg: root.ok-fg;
+                start-plugin-oauth(id) => { root.start-plugin-oauth(id); }
+                sign-out-plugin-oauth(id) => { root.sign-out-plugin-oauth(id); }
+                open-plugin-config(id) => { root.open-plugin-config(id); }
+            }
+            PluginToolActions {
+                p: root.p;
+                is-my-catalog: root.is-my-catalog;
+                ultra-compact: root.ultra-compact;
+                card-alt-bg: root.card-alt-bg;
+                text-dim: root.text-dim;
+                refresh-plugin-tools(id) => { root.refresh-plugin-tools(id); }
+                inspect-plugin-tools(id) => { root.inspect-plugin-tools(id); }
+                open-skill-link(u) => { root.open-skill-link(u); }
+                delete-custom-plugin(id) => { root.delete-custom-plugin(id); }
+                toggle-plugin-keep-warm(id, kw) => { root.toggle-plugin-keep-warm(id, kw); }
+            }
+        }
+    }
+}
+
+export component AgentClientCard inherits Rectangle {
+    in property <AgentRow> agent;
+    in property <bool> is-dark;
+    in property <int> guidance-skill-stub-tokens;
+    in property <int> guidance-rule-tokens;
+    in property <color> accent-blue;
+    in property <color> card-bg;
+    in property <color> card-alt-bg;
+    in property <color> card-border;
+    in property <color> text-primary;
+    in property <color> text-muted;
+    in property <color> text-dim;
+    in property <color> ok-bg;
+    in property <color> ok-fg;
+    in property <color> info-bg;
+    in property <color> info-fg;
+    in property <color> neutral-bg;
+    in property <color> neutral-fg;
+
+    callback set-agent-transport(string, string);
+    callback toggle-agent-connection(string, bool);
+    callback set-agent-guidance-mode(string, string);
+    callback open-agent-config(string);
+
+    property <bool> compact-card: self.width < 660px;
+    property <bool> narrow-guidance: self.width < 460px;
+
+    vertical-stretch: 0;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: agent.connected ? accent-blue : card-border;
+    background: card-bg;
+    min-width: 0px;
+    clip: true;
+
+    VerticalLayout {
+        padding: 13px;
+        spacing: 10px;
+
+        // Row 1 (Wide): Client Name + Status + Transport Selector + Switch
+        if !root.compact-card : HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            Text {
+                text: agent.display-name;
+                font-size: 15px;
+                font-weight: 700;
+                color: root.text-primary;
+                vertical-alignment: center;
+                min-width: 0px;
+                overflow: elide;
+            }
+            Badge {
+                text: agent.installed ? (Tr.zh-hk ? "已安裝" : "Installed") : (Tr.zh-hk ? "未找到" : "Not Found");
+                bg: agent.installed ? root.ok-bg : root.neutral-bg;
+                fg: agent.installed ? root.ok-fg : root.neutral-fg;
+                y: (parent.height - self.height) / 2;
+            }
+            Badge {
+                text: agent.connected ? (Tr.zh-hk ? "已連接" : "Connected") : (Tr.zh-hk ? "未連接" : "Disconnected");
+                bg: agent.connected ? root.info-bg : root.neutral-bg;
+                fg: agent.connected ? root.info-fg : root.neutral-fg;
+                y: (parent.height - self.height) / 2;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            SegmentedTransport {
+                transport: agent.transport;
+                is-dark: root.is-dark;
+                y: (parent.height - self.height) / 2;
+                select-transport(mode) => {
+                    root.set-agent-transport(agent.id, mode);
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    checked: agent.connected;
+                    text: agent.connected ? (Tr.zh-hk ? "開啟" : "ON") : (agent.installed ? (Tr.zh-hk ? "關閉" : "OFF") : (Tr.zh-hk ? "預先設定" : "Pre-configure"));
+                    toggled => { root.toggle-agent-connection(agent.id, self.checked); }
+                }
+            }
+        }
+
+        // Row 1 (Compact): Row 1A = Name + Badges + Switch; Row 1B = Transport Selector
+        if root.compact-card : VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 7px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 7px;
+                Text {
+                    text: agent.display-name;
+                    font-size: 14.5px;
+                    font-weight: 700;
+                    color: root.text-primary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                Badge {
+                    text: agent.installed ? (Tr.zh-hk ? "已安裝" : "Installed") : (Tr.zh-hk ? "未找到" : "Not Found");
+                    bg: agent.installed ? root.ok-bg : root.neutral-bg;
+                    fg: agent.installed ? root.ok-fg : root.neutral-fg;
+                    y: (parent.height - self.height) / 2;
+                }
+                Badge {
+                    text: agent.connected ? (Tr.zh-hk ? "已連接" : "Connected") : (Tr.zh-hk ? "未連接" : "Disconnected");
+                    bg: agent.connected ? root.info-bg : root.neutral-bg;
+                    fg: agent.connected ? root.info-fg : root.neutral-fg;
+                    y: (parent.height - self.height) / 2;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Switch {
+                        checked: agent.connected;
+                        text: agent.connected ? (Tr.zh-hk ? "開啟" : "ON") : (agent.installed ? (Tr.zh-hk ? "關閉" : "OFF") : (Tr.zh-hk ? "預先設定" : "Pre-configure"));
+                        toggled => { root.toggle-agent-connection(agent.id, self.checked); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                vertical-stretch: 0;
+                alignment: start;
+                spacing: 8px;
+                Text {
+                    text: Tr.zh-hk ? "連線協定：" : "Transport:";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: root.text-muted;
+                    vertical-alignment: center;
+                }
+                SegmentedTransport {
+                    transport: agent.transport;
+                    is-dark: root.is-dark;
+                    y: (parent.height - self.height) / 2;
+                    select-transport(mode) => {
+                        root.set-agent-transport(agent.id, mode);
+                    }
+                }
+            }
+        }
+
+        // Row 2: Inset Metadata Well
+        Rectangle {
+            vertical-stretch: 0;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: root.card-border;
+            background: root.card-alt-bg;
+            VerticalLayout {
+                padding: 9px;
+                spacing: 3px;
+                Text {
+                    text: agent.transport == "stdio"
+                        ? ((Tr.zh-hk ? "Stdio 指令：  " : "Stdio Command:  ") + agent.stdio-command)
+                        : ((Tr.zh-hk ? "Streamable HTTP：  " : "Streamable HTTP:  ") + agent.endpoint-url);
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: root.info-fg;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                Text {
+                    text: (Tr.zh-hk ? "設定檔：  " : "Config File:  ") + agent.config-path;
+                    font-size: 11px;
+                    color: root.text-muted;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                Text {
+                    text: agent.detection-reason;
+                    font-size: 11px;
+                    color: root.text-dim;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: Tr.zh-hk ? "開啟設定檔資料夾" : "Open config folder";
+                        height: 26px;
+                        clicked => { root.open-agent-config(agent.config-path); }
+                    }
+                    if agent.connected && (agent.router-skill-installed || agent.router-rule-installed) : Badge {
+                        text: Tr.zh-hk ? "導引檔案 ✓" : "Guidance files ✓";
+                        bg: root.ok-bg;
+                        fg: root.ok-fg;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+            }
+        }
+
+        // Row 3: Per-Client Guidance Mode Selector
+        if (agent.router-skill-supported || agent.router-rule-supported) && !root.narrow-guidance : HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            alignment: start;
+            Text {
+                text: Tr.zh-hk ? "導引模式：" : "Guidance:";
+                font-size: 11.5px;
+                font-weight: 700;
+                color: root.text-muted;
+                vertical-alignment: center;
+            }
+            Button {
+                text: Tr.zh-hk ? "無" : "None";
+                primary: agent.guidance-mode == "none";
+                height: 28px;
+                clicked => { root.set-agent-guidance-mode(agent.id, "none"); }
+            }
+            if agent.router-skill-supported : Button {
+                text: Tr.zh-hk ? "技能" : "Skill";
+                primary: agent.guidance-mode == "skill_only";
+                height: 28px;
+                clicked => { root.set-agent-guidance-mode(agent.id, "skill_only"); }
+            }
+            if agent.router-rule-supported : Button {
+                text: agent.router-skill-supported
+                    ? (Tr.zh-hk ? "技能 + 規則" : "Skill + Rule")
+                    : (Tr.zh-hk ? "規則" : "Rule");
+                primary: agent.guidance-mode == "skill_and_rule";
+                height: 28px;
+                clicked => { root.set-agent-guidance-mode(agent.id, "skill_and_rule"); }
+            }
+            Badge {
+                text: agent.guidance-mode == "none"
+                    ? "0 tok"
+                    : (agent.guidance-mode == "skill_and_rule"
+                        ? ("~" + ((agent.router-skill-supported ? root.guidance-skill-stub-tokens : 0) + root.guidance-rule-tokens) + " tok")
+                        : ("~" + root.guidance-skill-stub-tokens + " tok"));
+                bg: agent.guidance-mode == "skill_and_rule"
+                    ? root.ok-bg
+                    : (agent.guidance-mode == "none" ? root.neutral-bg : root.info-bg);
+                fg: agent.guidance-mode == "skill_and_rule"
+                    ? root.ok-fg
+                    : (agent.guidance-mode == "none" ? root.neutral-fg : root.info-fg);
+                y: (parent.height - self.height) / 2;
+            }
+        }
+        if (agent.router-skill-supported || agent.router-rule-supported) && root.narrow-guidance : VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 6px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: Tr.zh-hk ? "導引模式：" : "Guidance:";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: root.text-muted;
+                    vertical-alignment: center;
+                }
+                Badge {
+                    text: agent.guidance-mode == "none"
+                        ? "0 tok"
+                        : (agent.guidance-mode == "skill_and_rule"
+                            ? ("~" + ((agent.router-skill-supported ? root.guidance-skill-stub-tokens : 0) + root.guidance-rule-tokens) + " tok")
+                            : ("~" + root.guidance-skill-stub-tokens + " tok"));
+                    bg: agent.guidance-mode == "skill_and_rule"
+                        ? root.ok-bg
+                        : (agent.guidance-mode == "none" ? root.neutral-bg : root.info-bg);
+                    fg: agent.guidance-mode == "skill_and_rule"
+                        ? root.ok-fg
+                        : (agent.guidance-mode == "none" ? root.neutral-fg : root.info-fg);
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                alignment: start;
+                Button {
+                    text: Tr.zh-hk ? "無" : "None";
+                    primary: agent.guidance-mode == "none";
+                    height: 28px;
+                    clicked => { root.set-agent-guidance-mode(agent.id, "none"); }
+                }
+                if agent.router-skill-supported : Button {
+                    text: Tr.zh-hk ? "技能" : "Skill";
+                    primary: agent.guidance-mode == "skill_only";
+                    height: 28px;
+                    clicked => { root.set-agent-guidance-mode(agent.id, "skill_only"); }
+                }
+                if agent.router-rule-supported : Button {
+                    text: agent.router-skill-supported
+                        ? (Tr.zh-hk ? "技能 + 規則" : "Skill + Rule")
+                        : (Tr.zh-hk ? "規則" : "Rule");
+                    primary: agent.guidance-mode == "skill_and_rule";
+                    height: 28px;
+                    clicked => { root.set-agent-guidance-mode(agent.id, "skill_and_rule"); }
+                }
+            }
+        }
+    }
+}
+
+export component SkillFilterPickers inherits HorizontalLayout {
+    in property <[string]> categories;
+    in-out property <string> selected-category;
+    in property <[string]> owners;
+    in-out property <string> selected-owner;
+    in property <[string]> sort-options;
+    in-out property <string> sort-by;
+    in property <bool> has-active-filters;
+    in property <bool> stretch-combos: false;
+    callback changed();
+    callback clear();
+
+    spacing: 8px;
+    vertical-stretch: 0;
+
+    ComboBox {
+        min-width: stretch-combos ? 85px : 145px;
+        max-width: stretch-combos ? 1000px : 145px;
+        horizontal-stretch: stretch-combos ? 1 : 0;
+        model: root.categories;
+        current-value <=> root.selected-category;
+        selected => { root.changed(); }
+    }
+    ComboBox {
+        min-width: stretch-combos ? 85px : 125px;
+        max-width: stretch-combos ? 1000px : 125px;
+        horizontal-stretch: stretch-combos ? 1 : 0;
+        model: root.owners;
+        current-value <=> root.selected-owner;
+        selected => { root.changed(); }
+    }
+    ComboBox {
+        min-width: stretch-combos ? 75px : 105px;
+        max-width: stretch-combos ? 1000px : 105px;
+        horizontal-stretch: stretch-combos ? 1 : 0;
+        model: root.sort-options;
+        current-value <=> root.sort-by;
+        selected => { root.changed(); }
+    }
+    if root.has-active-filters : Button {
+        text: Tr.zh-hk ? "清除" : "Clear";
+        height: 30px;
+        y: (parent.height - self.height) / 2;
+        clicked => { root.clear(); }
+    }
+}
+
+export component GatewayStatPair inherits HorizontalLayout {
+    in property <string> title1;
+    in property <string> value1;
+    in property <string> sub1;
+    in property <color> accent1;
+    in property <string> title2;
+    in property <string> value2;
+    in property <string> sub2;
+    in property <color> accent2;
+    in property <color> card-bg;
+    in property <color> card-border;
+    in property <color> title-fg;
+    in property <color> value-fg;
+    in property <color> sub-fg;
+
+    spacing: 10px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+
+    StatTile {
+        title: root.title1;
+        value: root.value1;
+        subtitle: root.sub1;
+        accent: root.accent1;
+        card-bg: root.card-bg;
+        card-border: root.card-border;
+        title-fg: root.title-fg;
+        value-fg: root.value-fg;
+        sub-fg: root.sub-fg;
+    }
+    StatTile {
+        title: root.title2;
+        value: root.value2;
+        subtitle: root.sub2;
+        accent: root.accent2;
+        card-bg: root.card-bg;
+        card-border: root.card-border;
+        title-fg: root.title-fg;
+        value-fg: root.value-fg;
+        sub-fg: root.sub-fg;
+    }
+}
+

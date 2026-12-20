@@ -13,8 +13,6 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
-authors = ["Waystone Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -29,7 +27,6 @@ axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
 uuid = { version = "1.11", features = ["v4"] }
 sha2 = "0.10"
 base64 = "0.22"
@@ -73,6 +70,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",
     "Win32_System_LibraryLoader",
+    "Win32_System_Console",
 ] }
 
 [profile.release]

@@ -1,27 +1,79 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, Notify};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify};
+use waystone_core::WAYSTONE_RELEASE_VERSION;
 
 use crate::job::{spawn_hidden_stdio, WindowsJobObject};
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef};
+use crate::protocol::{
+    JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef, TransportError,
+};
 
-/// Async JSON-RPC 2.0 stdio transport for a single lazy-spawned MCP child process.
+const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+const MAX_LIST_TOOLS_PAGES: usize = 20;
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Line exceeds {max_bytes} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = avail.len();
+        if buf.len() + len > max_bytes {
+            reader.consume(len);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Line exceeds {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+}
+
+type PendingRpcMap =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, TransportError>>>>>;
+
+/// Full-duplex async JSON-RPC 2.0 stdio transport for a single lazy-spawned MCP child process.
 pub struct StdioClient {
-    child: Mutex<Child>,
-    rpc_lock: Mutex<()>,
-    stdin: Mutex<ChildStdin>,
-    stdout: Mutex<BufReader<ChildStdout>>,
+    child: Arc<Mutex<Child>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    pending: PendingRpcMap,
+    notifications: broadcast::Sender<Value>,
     next_id: AtomicU64,
     broken: AtomicBool,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    #[allow(dead_code)]
     stderr_done_flag: Arc<AtomicBool>,
+    #[allow(dead_code)]
     stderr_done: Arc<Notify>,
+    job: Option<Arc<WindowsJobObject>>,
 }
 
 impl StdioClient {
@@ -30,6 +82,16 @@ impl StdioClient {
         args: &[String],
         env: &BTreeMap<String, String>,
         job: Option<&WindowsJobObject>,
+    ) -> Result<Self> {
+        Self::spawn_and_initialize_with_job(command, args, env, job, None).await
+    }
+
+    pub async fn spawn_and_initialize_with_job(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        job: Option<&WindowsJobObject>,
+        owned_job: Option<Arc<WindowsJobObject>>,
     ) -> Result<Self> {
         let mut child = spawn_hidden_stdio(command, args, env, job)?;
         let stdin = child.stdin.take().context("Missing child stdin")?;
@@ -44,9 +106,12 @@ impl StdioClient {
             let done_flag = stderr_done_flag.clone();
             let done_notify = stderr_done.clone();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let stamped = format!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), line);
+                let mut reader = BufReader::new(err_stream);
+                while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES).await
+                {
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    let stamped =
+                        format!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), trimmed);
                     let mut guard = buf.lock().await;
                     if guard.len() >= 200 {
                         guard.pop_front();
@@ -58,16 +123,124 @@ impl StdioClient {
             });
         }
 
+        let child_arc = Arc::new(Mutex::new(child));
+        let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let (notif_tx, _) = broadcast::channel(32);
+
+        let broken_flag = Arc::new(AtomicBool::new(false));
+        let pending_reader = Arc::clone(&pending);
+        let notif_reader = notif_tx.clone();
+        let stderr_tail_reader = Arc::clone(&stderr_tail);
+        let stderr_done_flag_reader = Arc::clone(&stderr_done_flag);
+        let stderr_done_reader = Arc::clone(&stderr_done);
+        let child_reader = Arc::clone(&child_arc);
+        let broken_reader = Arc::clone(&broken_flag);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut stdout_noise: VecDeque<String> = VecDeque::with_capacity(8);
+            let fail_reason = loop {
+                match read_bounded_line(&mut reader, MAX_STDOUT_LINE_BYTES).await {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
+                            if let Some(id_val) = resp.id.as_ref().and_then(|v| v.as_u64()) {
+                                let tx = { pending_reader.lock().await.remove(&id_val) };
+                                if let Some(tx) = tx {
+                                    if let Some(err) = resp.error {
+                                        let _ = tx.send(Err(TransportError::RpcError {
+                                            code: err.code,
+                                            message: err.message,
+                                        }));
+                                    } else {
+                                        let _ = tx.send(Ok(resp.result.unwrap_or(Value::Null)));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            if val.get("method").and_then(|m| m.as_str()).is_some() {
+                                let _ = notif_reader.send(val);
+                                continue;
+                            }
+                        }
+                        if stdout_noise.len() >= 8 {
+                            stdout_noise.pop_front();
+                        }
+                        stdout_noise.push_back(trimmed.chars().take(240).collect());
+                    }
+                    Ok(None) => {
+                        if !stderr_done_flag_reader.load(Ordering::Acquire) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(300),
+                                stderr_done_reader.notified(),
+                            )
+                            .await;
+                        }
+                        let exit_note = {
+                            let mut c = child_reader.lock().await;
+                            match c.try_wait() {
+                                Ok(Some(status)) => format!("exit={status}"),
+                                Ok(None) => match tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    c.wait(),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(status)) => format!("exit={status}"),
+                                    Ok(Err(_)) => "exit unknown".to_string(),
+                                    Err(_) => "still running".to_string(),
+                                },
+                                Err(_) => "exit unknown".to_string(),
+                            }
+                        };
+                        let tail = stderr_tail_reader.lock().await;
+                        let err_ctx = tail.iter().cloned().collect::<Vec<_>>().join(" | ");
+                        let out_ctx = stdout_noise.iter().cloned().collect::<Vec<_>>().join(" | ");
+                        let msg = match (err_ctx.is_empty(), out_ctx.is_empty()) {
+                            (true, true) => format!(
+                                "MCP server closed stdout unexpectedly ({exit_note}; check Node.js/uvx installation or npm cache)"
+                            ),
+                            (false, true) => format!(
+                                "MCP server closed stdout unexpectedly ({exit_note}; {err_ctx})"
+                            ),
+                            (true, false) => format!(
+                                "MCP server closed stdout unexpectedly ({exit_note}; stdout: {out_ctx})"
+                            ),
+                            (false, false) => format!(
+                                "MCP server closed stdout unexpectedly ({exit_note}; {err_ctx}; stdout: {out_ctx})"
+                            ),
+                        };
+                        break msg;
+                    }
+                    Err(err) => {
+                        break format!("stdio read error: {err}");
+                    }
+                }
+            };
+
+            broken_reader.store(true, Ordering::Release);
+            let mut map = pending_reader.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(TransportError::BrokenPipe(fail_reason.clone())));
+            }
+        });
+
         let client = Self {
-            child: Mutex::new(child),
-            rpc_lock: Mutex::new(()),
-            stdin: Mutex::new(stdin),
-            stdout: Mutex::new(BufReader::new(stdout)),
+            child: child_arc,
+            stdin: Mutex::new(Some(stdin)),
+            pending,
+            notifications: notif_tx,
             next_id: AtomicU64::new(1),
             broken: AtomicBool::new(false),
             stderr_tail,
             stderr_done_flag,
             stderr_done,
+            job: owned_job,
         };
 
         let _ = client
@@ -76,7 +249,7 @@ impl StdioClient {
                 Some(json!({
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": { "name": "Waystone", "version": "0.1.0" }
+                    "clientInfo": { "name": "Waystone", "version": WAYSTONE_RELEASE_VERSION }
                 })),
                 Duration::from_secs(120),
             )
@@ -89,11 +262,33 @@ impl StdioClient {
         Ok(client)
     }
 
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<Value> {
+        self.notifications.subscribe()
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<McpToolDef>> {
-        let res = self.request("tools/list", Some(json!({}))).await?;
-        let tools_val = res.get("tools").cloned().unwrap_or_else(|| json!([]));
-        let tools: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
-        Ok(tools)
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_TOOLS_PAGES {
+            let params = match cursor {
+                Some(ref c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self.request("tools/list", Some(params)).await?;
+            let tools_val = res.get("tools").cloned().unwrap_or_else(|| json!([]));
+            let page: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
+            all.extend(page);
+            cursor = res
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<McpCallToolResult> {
@@ -124,9 +319,26 @@ impl StdioClient {
 
     pub async fn shutdown(&self) {
         self.broken.store(true, Ordering::Release);
+        // Close stdin first to give the child a chance to exit gracefully
+        {
+            let mut stdin_guard = self.stdin.lock().await;
+            stdin_guard.take();
+        }
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        let pid = child.id();
+        if tokio::time::timeout(Duration::from_millis(400), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+        #[cfg(unix)]
+        if let (Some(pid), Some(ref job)) = (pid, &self.job) {
+            job.unregister(pid);
+        }
+        #[cfg(not(unix))]
+        let _ = (pid, &self.job);
     }
 
     pub async fn stderr_lines(&self) -> Vec<String> {
@@ -142,14 +354,24 @@ impl StdioClient {
         };
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
-        let mut stdin = self.stdin.lock().await;
+        let mut stdin_guard = self.stdin.lock().await;
+        let Some(stdin) = stdin_guard.as_mut() else {
+            self.broken.store(true, Ordering::Release);
+            return Err(anyhow::Error::new(TransportError::BrokenPipe(
+                "stdio stdin closed".into(),
+            )));
+        };
         if let Err(err) = stdin.write_all(line.as_bytes()).await {
             self.broken.store(true, Ordering::Release);
-            return Err(err.into());
+            return Err(anyhow::Error::new(TransportError::BrokenPipe(format!(
+                "stdio write failed: {err}"
+            ))));
         }
         if let Err(err) = stdin.flush().await {
             self.broken.store(true, Ordering::Release);
-            return Err(err.into());
+            return Err(anyhow::Error::new(TransportError::BrokenPipe(format!(
+                "stdio flush failed: {err}"
+            ))));
         }
         Ok(())
     }
@@ -165,7 +387,11 @@ impl StdioClient {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value> {
-        let _rpc_guard = self.rpc_lock.lock().await;
+        if self.broken.load(Ordering::Acquire) {
+            return Err(anyhow::Error::new(TransportError::BrokenPipe(
+                "stdio client is closed".into(),
+            )));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -176,100 +402,52 @@ impl StdioClient {
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
 
+        let (tx, rx) = oneshot::channel();
         {
-            let mut stdin = self.stdin.lock().await;
-            if let Err(err) = stdin.write_all(line.as_bytes()).await {
+            self.pending.lock().await.insert(id, tx);
+        }
+
+        {
+            let mut stdin_guard = self.stdin.lock().await;
+            let write_res = match stdin_guard.as_mut() {
+                Some(stdin) => match stdin.write_all(line.as_bytes()).await {
+                    Ok(()) => stdin.flush().await,
+                    Err(e) => Err(e),
+                },
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdin closed",
+                )),
+            };
+            if let Err(err) = write_res {
+                self.pending.lock().await.remove(&id);
                 self.broken.store(true, Ordering::Release);
-                return Err(err).context("stdio write failed (process closed)");
-            }
-            if let Err(err) = stdin.flush().await {
-                self.broken.store(true, Ordering::Release);
-                return Err(err).context("stdio write failed (process closed)");
+                return Err(anyhow::Error::new(TransportError::BrokenPipe(format!(
+                    "stdio write failed (process closed): {err}"
+                ))));
             }
         }
 
-        let mut stdout = self.stdout.lock().await;
-        let resp_fut = async {
-            let mut buf = String::new();
-            let mut stdout_noise: VecDeque<String> = VecDeque::with_capacity(8);
-            loop {
-                buf.clear();
-                let n = match stdout.read_line(&mut buf).await {
-                    Ok(n) => n,
-                    Err(err) => {
-                        self.broken.store(true, Ordering::Release);
-                        return Err(err.into());
-                    }
-                };
-                if n == 0 {
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(terr))) => {
+                if matches!(terr, TransportError::BrokenPipe(_)) {
                     self.broken.store(true, Ordering::Release);
-                    if !self.stderr_done_flag.load(Ordering::Acquire) {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(300),
-                            self.stderr_done.notified(),
-                        )
-                        .await;
-                    }
-                    let exit_note = {
-                        let mut child = self.child.lock().await;
-                        match child.try_wait() {
-                            Ok(Some(status)) => format!("exit={status}"),
-                            Ok(None) => match tokio::time::timeout(
-                                Duration::from_millis(250),
-                                child.wait(),
-                            )
-                            .await
-                            {
-                                Ok(Ok(status)) => format!("exit={status}"),
-                                Ok(Err(_)) => "exit unknown".to_string(),
-                                Err(_) => "still running".to_string(),
-                            },
-                            Err(_) => "exit unknown".to_string(),
-                        }
-                    };
-                    let tail = self.stderr_tail.lock().await;
-                    let err_ctx = tail.iter().cloned().collect::<Vec<_>>().join(" | ");
-                    let out_ctx = stdout_noise.iter().cloned().collect::<Vec<_>>().join(" | ");
-                    match (err_ctx.is_empty(), out_ctx.is_empty()) {
-                        (true, true) => anyhow::bail!(
-                            "MCP server closed stdout unexpectedly ({exit_note}; check Node.js/uvx installation or npm cache)"
-                        ),
-                        (false, true) => anyhow::bail!(
-                            "MCP server closed stdout unexpectedly ({exit_note}; {err_ctx})"
-                        ),
-                        (true, false) => anyhow::bail!(
-                            "MCP server closed stdout unexpectedly ({exit_note}; stdout: {out_ctx})"
-                        ),
-                        (false, false) => anyhow::bail!(
-                            "MCP server closed stdout unexpectedly ({exit_note}; {err_ctx}; stdout: {out_ctx})"
-                        ),
-                    }
                 }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
-                    if resp.id == Some(json!(id)) {
-                        if let Some(err) = resp.error {
-                            anyhow::bail!("MCP error {}: {}", err.code, err.message);
-                        }
-                        return Ok(resp.result.unwrap_or(Value::Null));
-                    }
-                } else {
-                    if stdout_noise.len() >= 8 {
-                        stdout_noise.pop_front();
-                    }
-                    stdout_noise.push_back(trimmed.to_string());
-                }
+                Err(anyhow::Error::new(terr))
             }
-        };
-
-        match tokio::time::timeout(timeout, resp_fut).await {
-            Ok(res) => res,
-            Err(_) => {
+            Ok(Err(_)) => {
                 self.broken.store(true, Ordering::Release);
-                anyhow::bail!("Timed out waiting for stdio MCP response")
+                Err(anyhow::Error::new(TransportError::BrokenPipe(
+                    "stdio reader task terminated".into(),
+                )))
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                self.broken.store(true, Ordering::Release);
+                Err(anyhow::Error::new(TransportError::Timeout(
+                    "Timed out waiting for stdio MCP response".into(),
+                )))
             }
         }
     }

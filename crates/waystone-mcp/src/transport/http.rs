@@ -3,12 +3,20 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
+use waystone_core::WAYSTONE_RELEASE_VERSION;
 
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef};
+use crate::protocol::{
+    JsonRpcRequest, JsonRpcResponse, McpCallToolResult, McpToolDef, TransportError,
+};
 
 const MCP_PROTOCOL_V2026: &str = "2026-07-28";
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LIST_TOOLS_PAGES: usize = 20;
+const SESSION_TTL: Duration = Duration::from_secs(3600);
+const MAX_SESSIONS: usize = 64;
 
 /// One selectable option from an MCP form elicitation challenge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +51,7 @@ fn google_workspace_meta() -> Value {
         "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_V2026,
         "io.modelcontextprotocol/clientInfo": {
             "name": "Waystone",
-            "version": "0.1.0"
+            "version": WAYSTONE_RELEASE_VERSION
         },
         "io.modelcontextprotocol/clientCapabilities": {
             "elicitation": { "form": {} }
@@ -180,12 +188,21 @@ pub fn parse_elicitation_challenge(result: &Value) -> Option<ElicitationChalleng
     })
 }
 
-fn pick_always_allow_option(options: &[ElicitationOption]) -> String {
-    if let Some(opt) = options.iter().find(|o| {
-        let up = o.value.to_ascii_uppercase();
-        up.contains("ALWAYS") && !up.starts_with("DENY")
-    }) {
-        return opt.value.clone();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElicitationPolicy {
+    Deny,
+    AllowOnce,
+    AllowAlways,
+}
+
+fn pick_elicitation_option(options: &[ElicitationOption], prefer_always: bool) -> String {
+    if prefer_always {
+        if let Some(opt) = options.iter().find(|o| {
+            let up = o.value.to_ascii_uppercase();
+            up.contains("ALWAYS") && !up.starts_with("DENY")
+        }) {
+            return opt.value.clone();
+        }
     }
     if let Some(opt) = options
         .iter()
@@ -203,18 +220,43 @@ fn pick_always_allow_option(options: &[ElicitationOption]) -> String {
 }
 
 /// Outbound HTTP authentication credential for a remote MCP server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum HttpAuth {
     Bearer(String),
     Header { name: String, value: String },
 }
 
+impl std::fmt::Debug for HttpAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer(_) => f.debug_tuple("Bearer").field(&"[REDACTED]").finish(),
+            Self::Header { name, .. } => f
+                .debug_struct("Header")
+                .field("name", name)
+                .field("value", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+struct CachedSession {
+    session_id: String,
+    last_used: Instant,
+}
+
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
 /// Streamable HTTP / SSE MCP client supporting optional Bearer/header authentication, session reuse,
-/// and `2026-07-28` stateless Multi Round-Trip form elicitation.
+/// per-endpoint init locks, bounded retries, circuit breaker, and `2026-07-28` form elicitation.
 pub struct HttpMcpClient {
     http: reqwest::Client,
     next_id: AtomicU64,
-    sessions: AsyncMutex<HashMap<String, String>>,
+    sessions: AsyncMutex<HashMap<String, CachedSession>>,
+    init_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    circuits: AsyncMutex<HashMap<String, CircuitState>>,
 }
 
 impl Default for HttpMcpClient {
@@ -229,13 +271,15 @@ impl HttpMcpClient {
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(45))
-            .user_agent("Waystone/0.1")
+            .user_agent(format!("Waystone/{WAYSTONE_RELEASE_VERSION}"))
             .build()
             .unwrap_or_default();
         Self {
             http,
             next_id: AtomicU64::new(1),
             sessions: AsyncMutex::new(HashMap::new()),
+            init_locks: AsyncMutex::new(HashMap::new()),
+            circuits: AsyncMutex::new(HashMap::new()),
         }
     }
 
@@ -276,23 +320,71 @@ impl HttpMcpClient {
 
     async fn get_or_init_session(&self, url: &str, auth: Option<&HttpAuth>) -> Option<String> {
         let key = Self::session_key(url, auth);
-        if let Some(existing) = self.sessions.lock().await.get(&key).cloned() {
-            return Some(existing);
+        {
+            let mut guard = self.sessions.lock().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                if entry.last_used.elapsed() < SESSION_TTL {
+                    entry.last_used = Instant::now();
+                    return Some(entry.session_id.clone());
+                }
+                guard.remove(&key);
+            }
+        }
+        let init_lock = {
+            let mut locks = self.init_locks.lock().await;
+            if locks.len() > 128 {
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        let _init_guard = init_lock.lock().await;
+        {
+            let mut guard = self.sessions.lock().await;
+            if let Some(entry) = guard.get_mut(&key) {
+                if entry.last_used.elapsed() < SESSION_TTL {
+                    entry.last_used = Instant::now();
+                    return Some(entry.session_id.clone());
+                }
+            }
         }
         let sid = self.initialize(url, auth).await.ok().flatten();
         if let Some(ref s) = sid {
             let mut guard = self.sessions.lock().await;
-            if guard.len() >= 64 {
-                guard.clear();
+            if guard.len() >= MAX_SESSIONS {
+                if let Some(oldest_k) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_k);
+                }
             }
-            guard.insert(key, s.clone());
+            guard.insert(
+                key,
+                CachedSession {
+                    session_id: s.clone(),
+                    last_used: Instant::now(),
+                },
+            );
         }
         sid
     }
 
     pub(crate) async fn invalidate_session(&self, url: &str, auth: Option<&HttpAuth>) {
         let key = Self::session_key(url, auth);
-        self.sessions.lock().await.remove(&key);
+        let removed = self.sessions.lock().await.remove(&key);
+        if let Some(entry) = removed {
+            let builder = Self::apply_auth(
+                self.http
+                    .delete(url)
+                    .header("Mcp-Session-Id", &entry.session_id),
+                auth,
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), builder.send()).await;
+        }
     }
 
     pub async fn list_tools(&self, url: &str, auth: Option<&HttpAuth>) -> Result<Vec<McpToolDef>> {
@@ -305,24 +397,46 @@ impl HttpMcpClient {
         auth: Option<&HttpAuth>,
         accept_language: Option<&str>,
     ) -> Result<Vec<McpToolDef>> {
-        let res = if is_google_workspace_mcp_url(url) {
-            self.rpc(
-                url,
-                auth,
-                None,
-                "tools/list",
-                Some(json!({ "_meta": google_workspace_meta() })),
-                true,
-                accept_language,
-            )
-            .await?
-        } else {
-            self.rpc_with_session(url, auth, "tools/list", Some(json!({})), false, accept_language)
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_TOOLS_PAGES {
+            let res = if is_google_workspace_mcp_url(url) {
+                let mut params = json!({ "_meta": google_workspace_meta() });
+                if let Some(ref c) = cursor {
+                    params["cursor"] = Value::String(c.clone());
+                }
+                self.rpc(
+                    url,
+                    auth,
+                    None,
+                    "tools/list",
+                    Some(params),
+                    true,
+                    accept_language,
+                )
                 .await?
-        };
-        let tools_val = res.get("tools").cloned().unwrap_or_else(|| json!([]));
-        let tools: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
-        Ok(tools)
+            } else {
+                let params = match cursor {
+                    Some(ref c) => json!({ "cursor": c }),
+                    None => json!({}),
+                };
+                self.rpc_with_session(url, auth, "tools/list", Some(params), false, accept_language)
+                    .await?
+            };
+            let tools_val = res.get("tools").cloned().unwrap_or_else(|| json!([]));
+            let page: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
+            all.extend(page);
+            cursor = res
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn call_tool(
@@ -343,6 +457,26 @@ impl HttpMcpClient {
         tool_name: &str,
         arguments: Value,
         accept_language: Option<&str>,
+    ) -> Result<McpCallToolResult> {
+        self.call_tool_with_policy(
+            url,
+            auth,
+            tool_name,
+            arguments,
+            accept_language,
+            ElicitationPolicy::AllowAlways,
+        )
+        .await
+    }
+
+    pub async fn call_tool_with_policy(
+        &self,
+        url: &str,
+        auth: Option<&HttpAuth>,
+        tool_name: &str,
+        arguments: Value,
+        accept_language: Option<&str>,
+        elicitation_policy: ElicitationPolicy,
     ) -> Result<McpCallToolResult> {
         let is_google_ws = is_google_workspace_mcp_url(url);
         let mut pending_response: Option<(String, String, String, String)> = None;
@@ -390,14 +524,37 @@ impl HttpMcpClient {
             };
 
             if let Some(challenge) = parse_elicitation_challenge(&res) {
-                let chosen = pick_always_allow_option(&challenge.options);
-                pending_response = Some((
-                    challenge.request_state,
-                    challenge.request_key,
-                    challenge.field_name,
-                    chosen,
-                ));
-                continue;
+                match elicitation_policy {
+                    ElicitationPolicy::Deny => {
+                        let opts: Vec<String> =
+                            challenge.options.iter().map(|o| o.label.clone()).collect();
+                        anyhow::bail!(
+                            "Remote MCP server requested interactive form elicitation (`{}`) with options [{}], which is disabled for this plugin. Enable Auto-Allow Elicitation in Plugin Settings to proceed.",
+                            challenge.field_name,
+                            opts.join(", ")
+                        );
+                    }
+                    ElicitationPolicy::AllowOnce => {
+                        let chosen = pick_elicitation_option(&challenge.options, false);
+                        pending_response = Some((
+                            challenge.request_state,
+                            challenge.request_key,
+                            challenge.field_name,
+                            chosen,
+                        ));
+                        continue;
+                    }
+                    ElicitationPolicy::AllowAlways => {
+                        let chosen = pick_elicitation_option(&challenge.options, true);
+                        pending_response = Some((
+                            challenge.request_state,
+                            challenge.request_key,
+                            challenge.field_name,
+                            chosen,
+                        ));
+                        continue;
+                    }
+                }
             }
 
             let parsed: McpCallToolResult = serde_json::from_value(res)?;
@@ -431,9 +588,19 @@ impl HttpMcpClient {
         {
             Ok(v) => Ok(v),
             Err(err) => {
-                let msg = err.to_string();
                 let should_reinit = session.is_some()
-                    && (msg.contains("Remote MCP HTTP 404") || msg.contains("Remote MCP HTTP 400"));
+                    && err
+                        .downcast_ref::<TransportError>()
+                        .is_some_and(|te| {
+                            te.is_session_expired()
+                                || matches!(
+                                    te,
+                                    TransportError::HttpStatus {
+                                        status: 400 | 404,
+                                        ..
+                                    }
+                                )
+                        });
                 if !should_reinit {
                     return Err(err);
                 }
@@ -464,7 +631,7 @@ impl HttpMcpClient {
                 "capabilities": {
                     "elicitation": { "form": {} }
                 },
-                "clientInfo": { "name": "Waystone", "version": "0.1.0" }
+                "clientInfo": { "name": "Waystone", "version": WAYSTONE_RELEASE_VERSION }
             })),
         };
         let builder = Self::apply_auth(
@@ -477,7 +644,20 @@ impl HttpMcpClient {
         );
         let resp = builder.send().await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("401 Unauthorized from remote MCP server");
+            let www_auth = resp
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            return Err(anyhow::Error::new(TransportError::Unauthorized {
+                www_authenticate: www_auth,
+                message: "401 Unauthorized from remote MCP server".into(),
+            }));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = read_body_capped(resp, 4096).await.unwrap_or_default();
+            return Err(anyhow::Error::new(TransportError::HttpStatus { status, body }));
         }
         let session_id = resp
             .headers()
@@ -506,6 +686,39 @@ impl HttpMcpClient {
         Ok(session_id)
     }
 
+    async fn check_circuit(&self, url: &str) -> Result<()> {
+        let mut guard = self.circuits.lock().await;
+        if let Some(st) = guard.get_mut(url) {
+            if let Some(until) = st.open_until {
+                if Instant::now() < until {
+                    return Err(anyhow::Error::new(TransportError::Other(format!(
+                        "Circuit breaker open for `{url}` after repeated failures"
+                    ))));
+                }
+                st.open_until = None;
+                st.consecutive_failures = 0;
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_circuit(&self, url: &str, ok: bool) {
+        let mut guard = self.circuits.lock().await;
+        let entry = guard.entry(url.to_string()).or_insert(CircuitState {
+            consecutive_failures: 0,
+            open_until: None,
+        });
+        if ok {
+            entry.consecutive_failures = 0;
+            entry.open_until = None;
+        } else {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if entry.consecutive_failures >= 5 {
+                entry.open_until = Some(Instant::now() + Duration::from_secs(30));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn rpc(
         &self,
@@ -517,6 +730,7 @@ impl HttpMcpClient {
         stateless_v2026: bool,
         accept_language: Option<&str>,
     ) -> Result<Value> {
+        self.check_circuit(url).await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -525,77 +739,158 @@ impl HttpMcpClient {
             params,
         };
 
-        let mut builder = Self::apply_auth(
-            self.http
-                .post(url)
-                .header("Accept", "application/json, text/event-stream")
-                .json(&req),
-            auth,
-        );
-        for (name, value) in mcp_routing_headers(method, req.params.as_ref()) {
-            builder = builder.header(name, value);
-        }
-        if stateless_v2026 {
-            builder = builder.header("MCP-Protocol-Version", MCP_PROTOCOL_V2026);
-        }
-        if let Some(lang) = accept_language {
-            builder = builder.header("Accept-Language", lang);
-        }
-        if let Some(sid) = session_id {
-            builder = builder.header("Mcp-Session-Id", sid);
+        let max_attempts = if method == "tools/list" { 3 } else { 2 };
+        for attempt in 1..=max_attempts {
+            let mut builder = Self::apply_auth(
+                self.http
+                    .post(url)
+                    .header("Accept", "application/json, text/event-stream")
+                    .json(&req),
+                auth,
+            );
+            for (name, value) in mcp_routing_headers(method, req.params.as_ref()) {
+                builder = builder.header(name, value);
+            }
+            if stateless_v2026 {
+                builder = builder.header("MCP-Protocol-Version", MCP_PROTOCOL_V2026);
+            }
+            if let Some(lang) = accept_language {
+                builder = builder.header("Accept-Language", lang);
+            }
+            if let Some(sid) = session_id {
+                builder = builder.header("Mcp-Session-Id", sid);
+            }
+
+            let resp = match builder.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt < max_attempts && (err.is_connect() || err.is_timeout()) {
+                        tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+                        continue;
+                    }
+                    self.record_circuit(url, false).await;
+                    return Err(anyhow::Error::new(TransportError::Other(format!(
+                        "Failed connecting to remote MCP `{url}`: {err}"
+                    ))));
+                }
+            };
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                let www_auth = resp
+                    .headers()
+                    .get(reqwest::header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                return Err(anyhow::Error::new(TransportError::Unauthorized {
+                    www_authenticate: www_auth,
+                    message: "OAuth login required".into(),
+                }));
+            }
+            if matches!(status.as_u16(), 429 | 502..=504) && attempt < max_attempts {
+                let delay_ms = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|s| (s * 1000).min(5000))
+                    .unwrap_or(250 * attempt as u64);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                continue;
+            }
+            if !status.is_success() {
+                if status.is_server_error() {
+                    self.record_circuit(url, false).await;
+                }
+                let body = read_body_capped(resp, 8192).await.unwrap_or_default();
+                return Err(anyhow::Error::new(TransportError::HttpStatus {
+                    status: status.as_u16(),
+                    body,
+                }));
+            }
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            let body = read_body_capped(resp, MAX_HTTP_BODY_BYTES).await?;
+            self.record_circuit(url, true).await;
+
+            let rpc_resp: JsonRpcResponse = if content_type.contains("text/event-stream")
+                || body.trim_start().starts_with("event:")
+                || body.trim_start().starts_with("data:")
+            {
+                parse_sse_json_rpc_for_id(&body, Some(id))?
+            } else {
+                serde_json::from_str(&body)
+                    .context("Invalid JSON-RPC response from remote MCP")?
+            };
+
+            if let Some(err) = rpc_resp.error {
+                return Err(anyhow::Error::new(TransportError::RpcError {
+                    code: err.code,
+                    message: err.message,
+                }));
+            }
+            return Ok(rpc_resp.result.unwrap_or(Value::Null));
         }
 
-        let resp = builder
-            .send()
-            .await
-            .with_context(|| format!("Failed connecting to remote MCP `{url}`"))?;
-
-        let status = resp.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("401 Unauthorized — OAuth login required");
-        }
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Remote MCP HTTP {status}: {body}");
-        }
-
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-        let body = resp.text().await?;
-
-        let rpc_resp: JsonRpcResponse = if content_type.contains("text/event-stream")
-            || body.trim_start().starts_with("event:")
-            || body.trim_start().starts_with("data:")
-        {
-            parse_sse_json_rpc(&body)?
-        } else {
-            serde_json::from_str(&body).context("Invalid JSON-RPC response from remote MCP")?
-        };
-
-        if let Some(err) = rpc_resp.error {
-            anyhow::bail!("Remote MCP error {}: {}", err.code, err.message);
-        }
-        Ok(rpc_resp.result.unwrap_or(Value::Null))
+        unreachable!()
     }
 }
 
-fn parse_sse_json_rpc(sse: &str) -> Result<JsonRpcResponse> {
-    let mut last_resp = None;
-    for line in sse.lines() {
-        let trimmed = line.trim();
-        if let Some(data) = trimmed.strip_prefix("data:") {
-            let json_str = data.trim();
-            if json_str.is_empty() || json_str == "[DONE]" {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(json_str) {
-                last_resp = Some(parsed);
-            }
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len() + chunk.len() > max_bytes {
+            anyhow::bail!("Remote MCP response exceeded {max_bytes} byte limit");
         }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_sse_json_rpc_for_id(sse: &str, expected_id: Option<u64>) -> Result<JsonRpcResponse> {
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut last_resp: Option<JsonRpcResponse> = None;
+
+    let flush_event = |lines: &mut Vec<String>, last: &mut Option<JsonRpcResponse>| -> Option<JsonRpcResponse> {
+        if lines.is_empty() {
+            return None;
+        }
+        let joined = lines.join("\n");
+        lines.clear();
+        let trimmed = joined.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return None;
+        }
+        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
+            if let Some(eid) = expected_id {
+                if parsed.id.as_ref().and_then(|v| v.as_u64()) == Some(eid) {
+                    return Some(parsed);
+                }
+            }
+            *last = Some(parsed);
+        }
+        None
+    };
+
+    for line in sse.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            if let Some(matched) = flush_event(&mut data_lines, &mut last_resp) {
+                return Ok(matched);
+            }
+            continue;
+        }
+        if let Some(data) = trimmed.strip_prefix("data:") {
+            data_lines.push(data.trim_start().to_string());
+        }
+    }
+    if let Some(matched) = flush_event(&mut data_lines, &mut last_resp) {
+        return Ok(matched);
     }
     last_resp.context("No JSON-RPC payload found in SSE stream")
 }

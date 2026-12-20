@@ -195,7 +195,9 @@ fn cf_to_string(r: CFTypeRef) -> Option<String> {
     if r.is_null() {
         return None;
     }
-    let mut buf = vec![0i8; 2048];
+    let len = unsafe { CFStringGetLength(r) };
+    let cap = ((len.max(0) as usize) * 4 + 64).max(256);
+    let mut buf = vec![0i8; cap];
     let ok = unsafe { CFStringGetCString(r, buf.as_mut_ptr(), buf.len() as isize, kCFStringEncodingUTF8) };
     if ok == 0 {
         return None;
@@ -643,32 +645,34 @@ fn walk_ax(
         depth + 1
     };
 
-    if let Some(children) = ax_copy(el, "AXChildren") {
-        let count = unsafe { CFArrayGetCount(children.0) };
-        for i in 0..count {
-            if elements.len() >= max_nodes {
-                break;
-            }
-            let child = unsafe { CFArrayGetValueAtIndex(children.0, i) };
-            if !child.is_null() {
-                let mut next_path = path.to_vec();
-                next_path.push(i as i32);
-                walk_ax(
-                    child,
-                    win_id,
-                    win_bounds,
-                    child_depth,
-                    max_depth,
-                    max_nodes,
-                    limit,
-                    interactive_only,
-                    &next_parent,
-                    is_pw,
-                    &next_path,
-                    id_counts,
-                    elements,
-                    lines,
-                );
+    if !is_pw {
+        if let Some(children) = ax_copy(el, "AXChildren") {
+            let count = unsafe { CFArrayGetCount(children.0) };
+            for i in 0..count {
+                if elements.len() >= max_nodes {
+                    break;
+                }
+                let child = unsafe { CFArrayGetValueAtIndex(children.0, i) };
+                if !child.is_null() {
+                    let mut next_path = path.to_vec();
+                    next_path.push(i as i32);
+                    walk_ax(
+                        child,
+                        win_id,
+                        win_bounds,
+                        child_depth,
+                        max_depth,
+                        max_nodes,
+                        limit,
+                        interactive_only,
+                        &next_parent,
+                        false,
+                        &next_path,
+                        id_counts,
+                        elements,
+                        lines,
+                    );
+                }
             }
         }
     }
@@ -895,6 +899,9 @@ pub fn get_app_state(
             visited_nodes: 0,
             note: Some("State unchanged since provided hash.".into()),
             captured_at: Instant::now(),
+            cursor_pos: None,
+            cursor_shape: None,
+            caret_rect: None,
         });
     }
 
@@ -923,6 +930,9 @@ pub fn get_app_state(
             Some(notes.join(" "))
         },
         captured_at: Instant::now(),
+        cursor_pos: None,
+        cursor_shape: None,
+        caret_rect: None,
     })
 }
 
@@ -948,36 +958,14 @@ pub fn query_elements(
             only_if_changed: false,
             private_window_only: false,
             interactive_only: false,
+            include_ocr: false,
+            diff_crop: false,
         },
         session,
     )?;
     let visited = snap.elements.len();
-    let mut matches = Vec::new();
-    let mut truncated = false;
-    for mut rec in snap.elements {
-        if let Some(ref rq) = params.role {
-            if !rec.role.eq_ignore_ascii_case(rq) {
-                continue;
-            }
-        }
-        if let Some(ref tq) = params.text {
-            let hit = if params.exact {
-                rec.name == *tq || rec.value.as_deref() == Some(tq.as_str())
-            } else {
-                let l = tq.to_ascii_lowercase();
-                rec.name.to_ascii_lowercase().contains(&l)
-            };
-            if !hit {
-                continue;
-            }
-        }
-        if matches.len() >= params.limit {
-            truncated = true;
-            break;
-        }
-        rec.index = matches.len() + 1;
-        matches.push(rec);
-    }
+    let matches = crate::backend::common::filter_query_elements(&snap.elements, params);
+    let truncated = params.limit > 0 && matches.len() >= params.limit;
     Ok(QueryResult {
         app_name: snap.app_name,
         pid: snap.pid,
@@ -1430,14 +1418,19 @@ pub fn type_text(
             "`text` must not be empty; use `set_value` with \"\" to clear a field.",
         ));
     }
-    if cfg.safety_gate {
-        let is_term = safety::is_terminal_context("", "", &params.app);
-        safety::check_type_text(&params.text, is_term, params.confirm)?;
-    }
     ensure_ax_permission()?;
     let cached = session.get(&params.app).ok_or_else(|| {
         DesktopError::stale("Call `get_app_state` first.")
     })?;
+    if cfg.safety_mode.is_active() {
+        if safety::is_sensitive_app_denylist(&cached.app_name, "", &cfg.sensitive_app_denylist) {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Input blocked for sensitive credential/security application.",
+            ));
+        }
+        let is_term = safety::is_terminal_context("", "", &cached.app_name);
+        safety::check_type_text(&params.text, is_term, params.confirm)?;
+    }
     if params.element_index.is_some() || params.element_id.is_some() {
         let rec = lookup_cached_mac_element(
             &cached,
@@ -1491,14 +1484,24 @@ pub fn press_key(
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_ax_permission()?;
     let parsed = parse_key_spec(&params.key)?;
-    if cfg.safety_gate {
-        safety::check_press_key(&parsed, None, None, params.confirm)?;
-    }
-    let kc = to_macos_keycode(parsed.key).ok_or_else(|| {
-        DesktopError::invalid_args(format!("Unsupported macOS key `{}`", params.key))
-    })?;
     let cached = session.get(&params.app).ok_or_else(|| {
         DesktopError::stale("Call `get_app_state` first.")
+    })?;
+    if cfg.safety_mode.is_active() {
+        let is_sensitive = safety::is_sensitive_app_denylist(&cached.app_name, "", &cfg.sensitive_app_denylist);
+        if is_sensitive {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Input blocked for sensitive credential/security application.",
+            ));
+        }
+        let is_term = safety::is_terminal_context("", "", &cached.app_name);
+        safety::check_shortcut_exfiltration(&parsed, is_term || is_sensitive, cfg.safety_mode, params.confirm)?;
+        if cfg.safety_mode.is_strict() {
+            safety::check_press_key(&parsed, None, None, params.confirm)?;
+        }
+    }
+    let (kc, needs_shift) = crate::keys::to_macos_keycode_with_shift(parsed.key).ok_or_else(|| {
+        DesktopError::invalid_args(format!("Unsupported macOS key `{}`", params.key))
     })?;
     let use_global = params.key_method == "global"
         || (params.key_method == "auto" && !parsed.modifiers.is_empty() && cfg.allow_global_input);
@@ -1507,7 +1510,7 @@ pub fn press_key(
             "key_method `global` requires WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=1",
         ));
     }
-    let mut flags: u64 = 0;
+    let mut flags: u64 = if needs_shift { 1 << 17 } else { 0 };
     for m in &parsed.modifiers {
         flags |= match m {
             Modifier::Shift => 1 << 17,
@@ -1753,15 +1756,31 @@ pub fn move_window(
         .or_else(|| ax_copy(app_el, "AXMainWindow"))
         .ok_or_else(|| DesktopError::stale("No AX window handle found for target app"))?;
 
-    let pt = CGPoint {
-        x: params.x as f64,
-        y: params.y as f64,
+    let (tx, ty) = if let Some(ref d_id) = params.display {
+        let layout = list_displays()?;
+        let disp = layout
+            .displays
+            .iter()
+            .find(|d| d.id == *d_id)
+            .ok_or_else(|| DesktopError::invalid_args(format!("Unknown display `{d_id}`")))?;
+        (
+            disp.work_area.x + params.x.unwrap_or(0) as f64,
+            disp.work_area.y + params.y.unwrap_or(0) as f64,
+        )
+    } else {
+        (
+            params.x.map(|v| v as f64).unwrap_or(win.bounds.x),
+            params.y.map(|v| v as f64).unwrap_or(win.bounds.y),
+        )
     };
-    let ax_pt = unsafe { AXValueCreate(kAXValueCGPointType, (&pt as *const CGPoint).cast()) };
-    if !ax_pt.is_null() {
-        let _g = CfGuard(ax_pt);
-        if let Some(attr) = cf_str("AXPosition") {
-            unsafe { AXUIElementSetAttributeValue(win_el.0, attr.0, ax_pt) };
+    if params.x.is_some() || params.y.is_some() || params.display.is_some() {
+        let pt = CGPoint { x: tx, y: ty };
+        let ax_pt = unsafe { AXValueCreate(kAXValueCGPointType, (&pt as *const CGPoint).cast()) };
+        if !ax_pt.is_null() {
+            let _g = CfGuard(ax_pt);
+            if let Some(attr) = cf_str("AXPosition") {
+                unsafe { AXUIElementSetAttributeValue(win_el.0, attr.0, ax_pt) };
+            }
         }
     }
     if params.width.is_some() || params.height.is_some() {
@@ -1778,8 +1797,8 @@ pub fn move_window(
         }
     }
     let new_bounds = ax_rect(win_el.0).unwrap_or(Rect {
-        x: params.x as f64,
-        y: params.y as f64,
+        x: tx,
+        y: ty,
         width: params.width.map(|w| w as f64).unwrap_or(win.bounds.width),
         height: params.height.map(|h| h as f64).unwrap_or(win.bounds.height),
     });
@@ -1910,16 +1929,17 @@ pub fn annotate_screen(
     }
     let duration_ms = params.duration_ms.clamp(250, 30_000);
     let vb = layout.virtual_bounds;
+    let items_json = format!("[{}]", items_js.join(","));
     let jxa = format!(
-        "ObjC.import('Cocoa');\
-         var items=[{items}];\
-         var scrH=$.NSScreen.mainScreen.frame.size.height;\
+        "ObjC.import('Cocoa');ObjC.import('Foundation');\
+         var env=$.NSProcessInfo.processInfo.environment;\
+         var raw=ObjC.unwrap(env.objectForKey('WAYSTONE_ANNOTATE_JSON')||'[]');\
+         var items=JSON.parse(raw);\
          var win=$.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect({vx},{vy},{vw},{vh}),0,2,false);\
          win.setOpaque(false);win.setBackgroundColor($.NSColor.clearColor);\
          win.setIgnoresMouseEvents(true);win.setSharingType(0);win.setLevel(3);\
          win.orderFrontRegardless();\
          delay({secs});win.close();",
-        items = items_js.join(","),
         vx = vb.x,
         vy = vb.y,
         vw = vb.width,
@@ -1927,6 +1947,7 @@ pub fn annotate_screen(
         secs = (duration_ms as f64) / 1000.0,
     );
     let child = std::process::Command::new("osascript")
+        .env("WAYSTONE_ANNOTATE_JSON", items_json)
         .args(["-l", "JavaScript", "-e", &jxa])
         .spawn()
         .map_err(|e| DesktopError::action_failed(format!("Failed to launch macOS overlay: {e}")))?;
@@ -1938,4 +1959,114 @@ pub fn annotate_screen(
         params.items.len(),
         duration_ms
     ))
+}
+
+pub fn manage_window(
+    params: &crate::backend::ManageWindowParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    if params.action == "close" && cfg.safety_mode.is_active() && !params.confirm {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): closing a window.",
+        ));
+    }
+    let win = if let Some(wid) = params.window_id {
+        raw_windows()
+            .into_iter()
+            .find(|w| w.window_id == wid)
+            .ok_or_else(|| DesktopError::stale(format!("Window ID {wid} not found")))?
+    } else {
+        list_windows(&params.app, None)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| DesktopError::app_not_found(format!("App `{}` not found", params.app)))?
+    };
+    let layout = list_displays()?;
+    let disp = layout
+        .displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| layout.displays.first())
+        .ok_or_else(|| DesktopError::state_unavailable("No displays found"))?;
+    let wa = disp.work_area;
+    match params.action.as_str() {
+        "snap_left" | "snap_right" | "center" | "maximize" => {
+            let (x, y, w, h) = match params.action.as_str() {
+                "snap_left" => (wa.x as i32, wa.y as i32, (wa.width / 2.0) as i32, wa.height as i32),
+                "snap_right" => ((wa.x + wa.width / 2.0) as i32, wa.y as i32, (wa.width / 2.0) as i32, wa.height as i32),
+                "maximize" => (wa.x as i32, wa.y as i32, wa.width as i32, wa.height as i32),
+                _ => (
+                    (wa.x + (wa.width - win.bounds.width) / 2.0) as i32,
+                    (wa.y + (wa.height - win.bounds.height) / 2.0) as i32,
+                    win.bounds.width as i32,
+                    win.bounds.height as i32,
+                ),
+            };
+            move_window(
+                &MoveWindowParams {
+                    app: params.app.clone(),
+                    window_id: Some(win.window_id),
+                    x: Some(x),
+                    y: Some(y),
+                    width: Some(w),
+                    height: Some(h),
+                    display: None,
+                },
+                session,
+            )
+        }
+        _ => Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: format!("manage_window:{}", params.action),
+            message: format!("Requested macOS window action `{}` on [{}].", params.action, win.window_id),
+            window_id: win.window_id,
+            pre_action_tree_hash: None,
+            allow_hash_verification: false,
+            settle_after_action: false,
+        }),
+    }
+}
+
+pub fn clipboard_op(
+    params: &crate::backend::ClipboardParams,
+    cfg: &DesktopConfig,
+) -> Result<String, DesktopError> {
+    match params.action.as_str() {
+        "read" => {
+            let out = std::process::Command::new("pbpaste")
+                .output()
+                .map_err(|e| DesktopError::action_failed(format!("pbpaste failed: {e}")))?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if cfg.safety_mode.is_active() {
+                Ok(redact_secrets_in_text(&text).into_owned())
+            } else {
+                Ok(text)
+            }
+        }
+        "write" | "clear" => {
+            use std::io::Write;
+            let text = if params.action == "clear" {
+                ""
+            } else {
+                params.text.as_deref().unwrap_or("")
+            };
+            let mut child = std::process::Command::new("pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| DesktopError::action_failed(format!("pbcopy failed: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            Ok(if params.action == "clear" {
+                "Clipboard cleared.".into()
+            } else {
+                format!("Wrote {} char(s) to clipboard.", text.chars().count())
+            })
+        }
+        other => Err(DesktopError::invalid_args(format!(
+            "Unsupported clipboard action `{other}`"
+        ))),
+    }
 }

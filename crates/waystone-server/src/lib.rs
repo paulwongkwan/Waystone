@@ -3,8 +3,9 @@ pub mod oauth_routes;
 pub mod skill_routes;
 
 use anyhow::Result;
-use axum::extract::{Path, State as AxumState};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, Request, State as AxumState};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -21,6 +22,8 @@ pub struct AppState {
     pub oauth_events: broadcast::Sender<String>,
     pub show_events: broadcast::Sender<()>,
     pub shutdown_tx: watch::Sender<bool>,
+    pub local_auth_token: Option<String>,
+    pub sessions: Arc<mcp_routes::SessionRegistry>,
 }
 
 impl AppState {
@@ -30,24 +33,90 @@ impl AppState {
         show_events: broadcast::Sender<()>,
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let local_auth_token = std::env::var("WAYSTONE_LOCAL_AUTH_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if gateway.config_snapshot().require_local_auth {
+                    Some(uuid::Uuid::new_v4().to_string())
+                } else {
+                    None
+                }
+            });
         Self {
             gateway,
             oauth_events,
             show_events,
             shutdown_tx,
+            local_auth_token,
+            sessions: Arc::new(mcp_routes::SessionRegistry::new()),
         }
     }
+}
+
+fn is_allowed_host(headers: &HeaderMap) -> bool {
+    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = host_raw.trim();
+    if host.is_empty() {
+        return false;
+    }
+    let host_no_port = if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .map(|s| format!("{s}]"))
+            .unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(
+        host_no_port.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
+    )
+}
+
+async fn security_middleware(
+    AxumState(state): AxumState<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_allowed_host(req.headers()) {
+        return (StatusCode::FORBIDDEN, "Forbidden Host").into_response();
+    }
+    let path = req.uri().path();
+    let requires_auth = !matches!(path, "/health" | "/oauth/callback");
+    if requires_auth {
+        if let Some(ref expected) = state.local_auth_token {
+            let provided = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim)
+                .unwrap_or("");
+            if provided != expected {
+                return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/api/metrics", get(metrics_handler))
         .route("/app/show", post(show_window_handler))
         .route("/app/shutdown", post(shutdown_headless_handler))
         .route("/api/plugins/{plugin_id}/refresh", post(refresh_plugin_handler))
         .merge(mcp_routes::router())
         .merge(skill_routes::router())
         .merge(oauth_routes::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
         .with_state(state)
 }
 
@@ -82,10 +151,12 @@ async fn shutdown_headless_handler(
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         state.gateway.shutdown_all().await;
         let _ = state.shutdown_tx.send(true);
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        std::process::exit(0);
     });
     Json(json!({ "ok": true, "headless": true })).into_response()
+}
+
+async fn metrics_handler(AxumState(state): AxumState<AppState>) -> Json<serde_json::Value> {
+    Json(state.gateway.metrics().snapshot())
 }
 
 async fn refresh_plugin_handler(
@@ -164,13 +235,9 @@ impl ServerHandles {
 pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<ServerHandles> {
     let (oauth_tx, _) = broadcast::channel(32);
     let (show_tx, _) = broadcast::channel(16);
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let state = AppState {
-        gateway,
-        oauth_events: oauth_tx.clone(),
-        show_events: show_tx.clone(),
-        shutdown_tx: shutdown_tx.clone(),
-    };
+    let state = AppState::new(gateway, oauth_tx.clone(), show_tx.clone());
+    let shutdown_tx = state.shutdown_tx.clone();
+    let mut shutdown_rx = shutdown_tx.subscribe();
     let app = build_router(state);
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;

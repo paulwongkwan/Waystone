@@ -6,9 +6,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::time::Duration;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    RwLock,
+};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use waystone_mcp::protocol::JsonRpcRequest;
 
@@ -20,6 +24,67 @@ const LIST_CHANGED_METHODS: [&str; 3] = [
     "notifications/prompts/list_changed",
     "notifications/resources/list_changed",
 ];
+
+pub struct SessionRegistry {
+    sessions: RwLock<HashMap<String, Instant>>,
+    next_event_id: AtomicU64,
+    recent_events: RwLock<VecDeque<(u64, String)>>,
+}
+
+impl SessionRegistry {
+    pub fn new() -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            next_event_id: AtomicU64::new(1),
+            recent_events: RwLock::new(VecDeque::with_capacity(64)),
+        }
+    }
+
+    pub fn touch(&self, session_id: &str) {
+        if let Ok(mut guard) = self.sessions.write() {
+            let now = Instant::now();
+            guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
+            guard.insert(session_id.to_string(), now);
+        }
+    }
+
+    pub fn remove(&self, session_id: &str) {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.remove(session_id);
+        }
+    }
+
+    pub fn record_event(&self, payload: String) -> u64 {
+        let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.recent_events.write() {
+            while guard.len() >= 64 {
+                guard.pop_front();
+            }
+            guard.push_back((id, payload));
+        }
+        id
+    }
+
+    pub fn replay_after(&self, last_id: u64) -> Vec<(u64, String)> {
+        self.recent_events
+            .read()
+            .ok()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|(id, _)| *id > last_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Default for SessionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// MCP Streamable HTTP (`2025-03-26`) endpoint exposed at `/mcp`.
 pub fn router() -> Router<AppState> {
@@ -73,13 +138,31 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
 
     if wants_sse {
         let incoming_session = extract_session_id(&headers);
+        if let Some(ref sid) = incoming_session {
+            state.sessions.touch(sid);
+        }
+        let mut pending: VecDeque<Event> = VecDeque::new();
+        if let Some(last_id) = headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            for (eid, payload) in state.sessions.replay_after(last_id) {
+                pending.push_back(
+                    Event::default()
+                        .id(eid.to_string())
+                        .event("message")
+                        .data(payload),
+                );
+            }
+        }
         let rx = state.gateway.subscribe_plugins_changed();
-        let pending: VecDeque<Event> = VecDeque::new();
+        let sessions = state.sessions.clone();
         let stream = futures_util::stream::unfold(
-            (rx, pending),
-            |(mut rx, mut pending)| async move {
+            (rx, pending, sessions),
+            |(mut rx, mut pending, sessions)| async move {
                 if let Some(ev) = pending.pop_front() {
-                    return Some((Ok::<Event, Infallible>(ev), (rx, pending)));
+                    return Some((Ok::<Event, Infallible>(ev), (rx, pending, sessions)));
                 }
                 loop {
                     match rx.recv().await {
@@ -87,10 +170,19 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
                             for method in LIST_CHANGED_METHODS {
                                 let payload =
                                     json!({ "jsonrpc": "2.0", "method": method }).to_string();
-                                pending.push_back(Event::default().event("message").data(payload));
+                                let eid = sessions.record_event(payload.clone());
+                                pending.push_back(
+                                    Event::default()
+                                        .id(eid.to_string())
+                                        .event("message")
+                                        .data(payload),
+                                );
                             }
                             if let Some(ev) = pending.pop_front() {
-                                return Some((Ok::<Event, Infallible>(ev), (rx, pending)));
+                                return Some((
+                                    Ok::<Event, Infallible>(ev),
+                                    (rx, pending, sessions),
+                                ));
                             }
                         }
                         Err(RecvError::Closed) => return None,
@@ -126,9 +218,12 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
         .into_response()
 }
 
-async fn mcp_delete_handler(headers: HeaderMap) -> StatusCode {
+async fn mcp_delete_handler(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
     if !is_allowed_origin(&headers) {
         return StatusCode::FORBIDDEN;
+    }
+    if let Some(sid) = extract_session_id(&headers) {
+        state.sessions.remove(&sid);
     }
     StatusCode::NO_CONTENT
 }
@@ -167,6 +262,11 @@ async fn mcp_post_handler(
             .into_response();
     }
     let incoming_session = extract_session_id(&headers);
+    let wants_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -210,27 +310,41 @@ async fn mcp_post_handler(
                 None
             }
         });
+        if let Some(ref sid) = session_id {
+            state.sessions.touch(sid);
+        }
+        let eff_session = session_id.as_deref().unwrap_or("default");
 
-        let mut responses = Vec::new();
-        for item in arr {
-            match serde_json::from_value::<JsonRpcRequest>(item.clone()) {
-                Ok(req) => {
-                    if let Some(resp) = state.gateway.handle_rpc(req).await {
-                        responses.push(resp);
+        let futs = arr.iter().map(|item| {
+            let gw = state.gateway.clone();
+            let item = item.clone();
+            async move {
+                match serde_json::from_value::<JsonRpcRequest>(item.clone()) {
+                    Ok(req) => gw.handle_rpc_in_session(eff_session, req).await,
+                    Err(err) => {
+                        let req_id = item.get("id").cloned();
+                        Some(waystone_mcp::protocol::JsonRpcResponse::err(
+                            req_id,
+                            -32600,
+                            format!("Invalid Request: {err}"),
+                        ))
                     }
                 }
-                Err(err) => {
-                    let req_id = item.get("id").cloned();
-                    responses.push(waystone_mcp::protocol::JsonRpcResponse::err(
-                        req_id,
-                        -32600,
-                        format!("Invalid Request: {err}"),
-                    ));
-                }
             }
-        }
+        });
+        let responses: Vec<_> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         let resp = if responses.is_empty() {
             StatusCode::ACCEPTED.into_response()
+        } else if wants_sse {
+            let data = serde_json::to_string(&responses).unwrap_or_default();
+            let stream = futures_util::stream::once(async move {
+                Ok::<Event, Infallible>(Event::default().event("message").data(data))
+            });
+            Sse::new(stream).into_response()
         } else {
             (StatusCode::OK, Json(responses)).into_response()
         };
@@ -247,7 +361,18 @@ async fn mcp_post_handler(
                     None
                 }
             });
-            let resp = match state.gateway.handle_rpc(req).await {
+            if let Some(ref sid) = session_id {
+                state.sessions.touch(sid);
+            }
+            let eff_session = session_id.as_deref().unwrap_or("default");
+            let resp = match state.gateway.handle_rpc_in_session(eff_session, req).await {
+                Some(resp) if wants_sse => {
+                    let data = serde_json::to_string(&resp).unwrap_or_default();
+                    let stream = futures_util::stream::once(async move {
+                        Ok::<Event, Infallible>(Event::default().event("message").data(data))
+                    });
+                    Sse::new(stream).into_response()
+                }
                 Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
                 None => StatusCode::ACCEPTED.into_response(),
             };
@@ -304,6 +429,7 @@ mod tests {
                 tool_name: "search_docs".into(),
                 description: "Search timezone and developer documentation".into(),
                 input_schema: serde_json::json!({"type": "object"}),
+                annotations: None,
                 updated_at: "2026-12-03T00:00:00Z".into(),
             }],
         )

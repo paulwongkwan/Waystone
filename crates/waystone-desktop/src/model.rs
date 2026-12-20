@@ -126,8 +126,23 @@ pub struct ImageMeta {
     pub mime_type: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub image_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_regions: Vec<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_ratio: Option<f64>,
     #[serde(skip, default)]
     pub patch_grid: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionTraceEntry {
+    pub timestamp_ms: u64,
+    pub tool: String,
+    pub app: String,
+    pub window_id: Option<i64>,
+    pub summary: String,
+    pub ok: bool,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +166,9 @@ pub struct AppSnapshot {
     pub captured_at: Instant,
     pub unchanged: bool,
     pub ax_delta_summary: Option<String>,
+    pub cursor_pos: Option<(i32, i32)>,
+    pub cursor_shape: Option<String>,
+    pub caret_rect: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -489,6 +507,32 @@ pub fn redact_secrets_in_text(input: &str) -> Cow<'_, str> {
             }
         }
 
+        // 2b. PEM Private Key blocks
+        if rem.starts_with(b"-----BEGIN ") {
+            if let Some(hdr_end) = input[i..].find("PRIVATE KEY-----") {
+                let after_hdr = i + hdr_end + "PRIVATE KEY-----".len();
+                let block_end = input[after_hdr..]
+                    .find("-----END ")
+                    .and_then(|e| {
+                        input[after_hdr + e..]
+                            .find("-----")
+                            .map(|_| after_hdr + e)
+                    })
+                    .and_then(|e| {
+                        input[e + 9..]
+                            .find("-----")
+                            .map(|tail| e + 9 + tail + 5)
+                    })
+                    .unwrap_or(bytes.len());
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[copied_up_to..i]);
+                buf.push_str("[REDACTED_PRIVATE_KEY]");
+                i = block_end;
+                copied_up_to = i;
+                continue;
+            }
+        }
+
         // 3. Prefixed API keys & JWTs
         if at_word_start {
             let mut matched_len = 0usize;
@@ -499,6 +543,32 @@ pub fn redact_secrets_in_text(input: &str) -> Cow<'_, str> {
                 }
                 let min_len = if rem.starts_with(b"vck_") { 20 } else { 15 };
                 if end - i >= min_len {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"AKIA") || rem.starts_with(b"ASIA") {
+                let mut end = i + 4;
+                while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                if end - i >= 20 {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"github_pat_") || rem.starts_with(b"glpat-") {
+                let prefix_len = if rem.starts_with(b"github_pat_") { 11 } else { 6 };
+                let mut end = i + prefix_len;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-') {
+                    end += 1;
+                }
+                if end - i >= 24 {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"npm_") || rem.starts_with(b"hf_") {
+                let prefix_len = if rem.starts_with(b"npm_") { 4 } else { 3 };
+                let mut end = i + prefix_len;
+                while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                if end - i >= 20 {
                     matched_len = end - i;
                 }
             } else if rem.starts_with(b"AIza") {

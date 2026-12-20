@@ -30,6 +30,58 @@ pub fn logs_dir() -> PathBuf {
     waystone_core::waystone_data_dir().join("logs")
 }
 
+/// Returns `<data_dir>/logs/crash.log`.
+pub fn crash_log_path() -> PathBuf {
+    logs_dir().join("crash.log")
+}
+
+const MAX_DAILY_LOG_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_CRASH_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+pub fn append_crash_log(entry: &str) {
+    let path = crash_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= MAX_CRASH_LOG_BYTES {
+            let rotated = path.with_extension("log.prev");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&path, &rotated);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{entry}");
+        let _ = file.flush();
+    }
+}
+
+fn read_tail_lines(path: &Path, max_lines: usize) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+pub fn read_recent_app_logs(max_lines: usize) -> String {
+    let today_path = logs_dir().join(log_file_name(Local::now().date_naive()));
+    read_tail_lines(&today_path, max_lines)
+}
+
+pub fn read_recent_crash_logs(max_lines: usize) -> String {
+    read_tail_lines(&crash_log_path(), max_lines)
+}
+
+pub fn clear_crash_log() -> Result<()> {
+    let path = crash_log_path();
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 struct DailyLogState {
     dir: PathBuf,
     current_date: NaiveDate,
@@ -48,6 +100,16 @@ impl DailyLogState {
 
     fn rotate_to(&mut self, date: NaiveDate) {
         if self.current_date == date && self.file.is_some() {
+            let path = self.dir.join(log_file_name(date));
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() >= MAX_DAILY_LOG_BYTES {
+                    self.file = None;
+                    let overflow = self.dir.join(format!("{}.prev", log_file_name(date)));
+                    let _ = fs::remove_file(&overflow);
+                    let _ = fs::rename(&path, &overflow);
+                    self.file = Self::open_for_date(&self.dir, date).ok();
+                }
+            }
             return;
         }
         // Drop the previous handle first so Windows permits removing yesterday's file.

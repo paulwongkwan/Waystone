@@ -1,0 +1,345 @@
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use waystone_core::{
+    rank_documents, PluginManifest, SearchCandidate, ToolAnnotations, ToolRecord,
+};
+
+use crate::protocol::McpToolDef;
+use crate::ts_schema::{render_tool_ts_signature, SchemaFormat};
+
+use super::*;
+impl McpGateway {
+    pub fn search_tools(
+        &self,
+        query: &str,
+        plugin_filter: Option<&str>,
+        limit: usize,
+        include_schema: bool,
+    ) -> Result<Value> {
+        let fmt = if include_schema {
+            SchemaFormat::Json
+        } else {
+            SchemaFormat::None
+        };
+        self.search_tools_with_format(query, plugin_filter, limit, fmt)
+    }
+
+    pub fn search_tools_with_format(
+        &self,
+        query: &str,
+        plugin_filter: Option<&str>,
+        limit: usize,
+        schema_format: SchemaFormat,
+    ) -> Result<Value> {
+        let enabled = self.enabled_plugin_ids();
+        if query.trim().is_empty() && plugin_filter.is_none() {
+            anyhow::bail!(
+                "Provide a non-empty `query`, specify `plugin`, or pass `kind: \"skills\"` to browse skills. Enabled plugins: {}",
+                if enabled.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    enabled.join(", ")
+                }
+            );
+        }
+        let target_plugins: Vec<String> = match plugin_filter {
+            Some(p) => enabled
+                .into_iter()
+                .filter(|id| id.eq_ignore_ascii_case(p))
+                .collect(),
+            None => enabled,
+        };
+        let mut tools: Vec<ToolRecord> = self
+            .db
+            .list_tools_for_plugins(&target_plugins)?
+            .into_iter()
+            .filter(|t| self.is_tool_blocked(&t.plugin_id, &t.tool_name).is_none())
+            .collect();
+        if plugin_filter
+            .map(|p| p.eq_ignore_ascii_case("waystone"))
+            .unwrap_or(true)
+        {
+            tools.extend(waystone_builtin_control_tools());
+        }
+
+        let cfg_snap = self.config_snapshot();
+        let cat_by_plugin: HashMap<String, String> = self
+            .all_manifests_from_cfg(&cfg_snap)
+            .into_iter()
+            .map(|m| (m.id, m.category))
+            .collect();
+        let tag_lists: Vec<Vec<String>> = tools
+            .iter()
+            .map(|t| {
+                let mut tags = vec![t.plugin_id.clone(), t.tool_name.clone()];
+                if let Some(cat) = cat_by_plugin.get(&t.plugin_id) {
+                    if !cat.is_empty() {
+                        tags.push(cat.clone());
+                    }
+                }
+                if t.plugin_id == "waystone" {
+                    tags.push("gateway".to_string());
+                    tags.push("plugin".to_string());
+                    tags.push("mcp".to_string());
+                }
+                tags
+            })
+            .collect();
+        let candidates: Vec<SearchCandidate<'_>> = tools
+            .iter()
+            .enumerate()
+            .map(|(i, t)| SearchCandidate {
+                id: &t.qualified_name,
+                name: &t.tool_name,
+                description: &t.description,
+                tags: &tag_lists[i],
+            })
+            .collect();
+
+        let mut hits = rank_documents(query, &candidates, limit);
+        if plugin_filter.is_none() && !query.trim().is_empty() && hits.len() > 1 {
+            let cutoff = hits[0].score * 0.30;
+            let mut idx = 1;
+            while idx < hits.len() {
+                if hits[idx].score >= cutoff {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            hits.truncate(idx);
+        }
+        let by_id: HashMap<&str, &ToolRecord> = tools
+            .iter()
+            .map(|t| (t.qualified_name.as_str(), t))
+            .collect();
+
+        let results: Vec<Value> = hits
+            .into_iter()
+            .filter_map(|h| {
+                let rec = by_id.get(h.id.as_str())?;
+                let mut obj = json!({
+                    "qualified_name": rec.qualified_name,
+                    "description": truncate_description(&rec.description, 160),
+                });
+                match schema_format {
+                    SchemaFormat::Ts => {
+                        obj["signature"] =
+                            json!(render_tool_ts_signature(&rec.qualified_name, &rec.input_schema));
+                    }
+                    SchemaFormat::Json => {
+                        obj["input_schema"] = rec.input_schema.clone();
+                    }
+                    SchemaFormat::None => {}
+                }
+                Some(obj)
+            })
+            .collect();
+
+        let unindexed: Vec<Value> = target_plugins
+            .iter()
+            .filter(|pid| !tools.iter().any(|t| t.plugin_id == **pid))
+            .map(|pid| {
+                let err = self.read_plugin_errors().get(pid).cloned();
+                json!({
+                    "plugin_id": pid,
+                    "last_error": err
+                })
+            })
+            .collect();
+
+        let mut payload = json!({
+            "query": query,
+            "count": results.len(),
+            "tools": results
+        });
+        if !unindexed.is_empty() {
+            payload["unindexed_enabled_plugins"] = json!(unindexed);
+        }
+        Ok(payload)
+    }
+
+}
+
+pub fn sample_arguments_from_schema(schema: &Value) -> String {
+    fn sample_value(prop: &Value) -> Value {
+        if let Some(ex) = prop.get("default") {
+            return ex.clone();
+        }
+        if let Some(first) = prop.get("enum").and_then(|e| e.as_array()).and_then(|a| a.first()) {
+            return first.clone();
+        }
+        match prop.get("type").and_then(|t| t.as_str()).unwrap_or("string") {
+            "integer" | "number" => json!(0),
+            "boolean" => json!(false),
+            "array" => json!([]),
+            "object" => json!({}),
+            _ => json!(""),
+        }
+    }
+
+    let mut out = serde_json::Map::new();
+    if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+        for (k, v) in props {
+            out.insert(k.clone(), sample_value(v));
+        }
+    }
+    serde_json::to_string_pretty(&Value::Object(out)).unwrap_or_else(|_| "{}".into())
+}
+
+
+pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
+    let ts = "builtin".to_string();
+    vec![
+        ToolRecord {
+            qualified_name: "waystone__load_skill".into(),
+            plugin_id: "waystone".into(),
+            tool_name: "load_skill".into(),
+            description: "Load the full `SKILL.md` playbook and optional bundled scripts/references for a skill (`qualified_name` or short name).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "qualified_name": { "type": "string", "description": "Qualified skill name (`owner/name`) or unambiguous short skill name" },
+                    "include_files": { "type": "boolean", "description": "Include contents of bundled scripts/references (default false)" }
+                },
+                "required": ["qualified_name"]
+            }),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            }),
+            updated_at: ts.clone(),
+        },
+        ToolRecord {
+            qualified_name: "waystone__add_plugin".into(),
+            plugin_id: "waystone".into(),
+            tool_name: "add_plugin".into(),
+            description: "Attach an existing Waystone catalog plugin (`name`/`id`), add a custom stdio/HTTP MCP server (`command` or `url`), or import raw MCP `json` (`{\"mcpServers\": {...}}`).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Catalog plugin ID/name to attach, or display name for a new custom server" },
+                    "id": { "type": "string", "description": "Optional explicit plugin ID slug" },
+                    "json": { "description": "Raw MCP JSON string or object (`{\"mcpServers\": {...}}`)" },
+                    "description": { "type": "string" },
+                    "category": { "type": "string" },
+                    "command": { "type": "string", "description": "Stdio executable (mutually exclusive with `url`)" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "env_keys": { "type": "array", "items": { "type": "string" } },
+                    "url": { "type": "string", "description": "Streamable HTTP endpoint URL (mutually exclusive with `command`)" },
+                    "auth_mode": { "type": "string", "enum": ["none", "oauth2", "bearer"] },
+                    "bearer_secret_key": { "type": "string" },
+                    "bearer_token": { "type": "string" },
+                    "attach": { "type": "boolean" }
+                }
+            }),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            }),
+            updated_at: ts.clone(),
+        },
+        ToolRecord {
+            qualified_name: "waystone__remove_plugin".into(),
+            plugin_id: "waystone".into(),
+            tool_name: "remove_plugin".into(),
+            description: "Detach/disable an active Waystone MCP plugin, and optionally delete a custom MCP server permanently (`delete_custom: true`).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Plugin ID or display name to detach/remove" },
+                    "delete_custom": { "type": "boolean", "description": "Permanently delete a custom server (default false)" }
+                },
+                "required": ["name"]
+            }),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(false),
+                open_world_hint: Some(true),
+            }),
+            updated_at: ts,
+        },
+    ]
+}
+
+pub fn gateway_meta_tools() -> Vec<McpToolDef> {
+    gateway_meta_tools_for(&[])
+}
+
+pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
+    let server_summary = if enabled.is_empty() {
+        String::new()
+    } else if enabled.len() <= 8 {
+        let items: Vec<String> = enabled
+            .iter()
+            .map(|m| format!("{} ({})", m.name, m.id))
+            .collect();
+        format!(" Enabled: {}.", items.join(", "))
+    } else {
+        let ids: Vec<&str> = enabled.iter().map(|m| m.id.as_str()).collect();
+        format!(" Enabled IDs: {}.", ids.join(", "))
+    };
+
+    vec![
+        McpToolDef {
+            name: "search_tools".into(),
+            description: Some(format!(
+                "Discover enabled MCP tools (compact TypeScript signatures), Agent Skills (`SKILL.md`), and on-demand `waystone__*` plugin/skill tools.{server_summary}"
+            )),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords for the needed tool or skill" },
+                    "kind": { "type": "string", "enum": ["all", "tools", "skills"], "default": "all" },
+                    "plugin": { "type": "string", "description": "Optional plugin ID filter (or \"waystone\")" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results (default 5 tools / 20 skills)" },
+                    "schema_format": { "type": "string", "enum": ["ts", "json", "none"], "default": "ts", "description": "Parameter format: compact TypeScript signature (default), full JSON Schema, or none" }
+                }
+            }),
+            annotations: Some(json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            })),
+        },
+        McpToolDef {
+            name: "call_tool".into(),
+            description: Some(
+                "Execute a discovered MCP tool (`name` + `arguments`), load a skill (`name: \"skill:<qualified_name>\"`), or run sandboxed JS Code Mode (`code`) with `await call(name, args)`, `search(q, opts)`, `loadSkill(name)`, `readResult(id)` (outputs >12KB), `saveVar(k, v)`/`getVar(k)`, and `console.log`. Prefer `code` mode for `list_*`/`search_*` or multi-step filtering."
+                    .into(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Qualified tool name (`<plugin>__<tool>`) or `skill:<qualified_name>` (single-call mode)" },
+                    "arguments": { "type": "object", "description": "Arguments matching the tool signature" },
+                    "code": { "type": "string", "description": "Async JavaScript body for Code Mode (mutually exclusive with `name`). Return a value to send back to the model." },
+                    "raw": { "type": "boolean", "description": "Bypass >12KB scratchpad truncation in single-call mode (default false)" }
+                }
+            }),
+            annotations: Some(json!({
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            })),
+        },
+    ]
+}
+
+pub(super) fn truncate_description(desc: &str, max_chars: usize) -> String {
+    let normalized: String = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    match normalized.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...", &normalized[..idx]),
+        None => normalized,
+    }
+}
+

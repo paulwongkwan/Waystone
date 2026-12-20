@@ -9,13 +9,13 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.20-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.20)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.21-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.21)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-28%20個伺服器-10B981?style=for-the-badge)](#-28-個官方及內置-mcp-伺服器目錄官方圖示總覽)
-[![Desktop Pilot](https://img.shields.io/badge/電腦操作-Desktop%20Pilot%20(19%20項工具)-EC4899?style=for-the-badge)](#-desktop-pilot--內置原生電腦操作computer-use)
+[![Desktop Pilot](https://img.shields.io/badge/電腦操作-Desktop%20Pilot%20(23%20項工具)-EC4899?style=for-the-badge)](#-desktop-pilot--內置原生電腦操作computer-use)
 [![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2021%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
 [![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-6-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)

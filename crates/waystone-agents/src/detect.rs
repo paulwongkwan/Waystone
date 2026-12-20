@@ -2,547 +2,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use waystone_core::{AgentKind, AgentStatus, AgentTransport, AppConfig};
 
-#[derive(Debug, Clone)]
-pub struct WindowsEnvDirs {
-    pub user_profile: PathBuf,
-    pub app_data: PathBuf,
-    pub local_app_data: PathBuf,
-}
+use crate::jsonc::parse_jsonc;
+use crate::registry::{
+    agent_spec_with_config, descriptor_for, resolve_claude_config_dir, resolve_codex_home,
+    resolve_hermes_home, resolve_opencode_dir, resolve_pi_agent_dir, xdg_config_dir,
+    AGENT_REGISTRY,
+};
+pub(crate) use crate::registry::{ConfigFormat, RouterRuleTarget};
+pub use crate::registry::WindowsEnvDirs;
 
-impl WindowsEnvDirs {
-    pub fn from_system() -> Self {
-        #[cfg(windows)]
-        {
-            let user_profile = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            let app_data = std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
-            let local_app_data = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
-            Self {
-                user_profile,
-                app_data,
-                local_app_data,
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let user_profile = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            let app_data = user_profile.join("Library").join("Application Support");
-            let local_app_data = user_profile.join("Library").join("Caches");
-            Self {
-                user_profile,
-                app_data,
-                local_app_data,
-            }
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let user_profile = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            let app_data = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| user_profile.join(".config"));
-            let local_app_data = std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| user_profile.join(".cache"));
-            Self {
-                user_profile,
-                app_data,
-                local_app_data,
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum RouterRuleTarget {
-    /// Isolated Antigravity plugin dir (`plugin.json` + `rules/AGENTS.md`)
-    AntigravityPlugin { plugin_dir: PathBuf },
-    /// Dedicated standalone markdown rule file (Claude Code, Cline)
-    StandaloneFile { path: PathBuf },
-    /// Dedicated VS Code / Copilot instructions file (`applyTo: "**"` frontmatter)
-    CopilotInstructions { path: PathBuf },
-    /// Dedicated Kiro steering file (`inclusion: always` frontmatter)
-    KiroSteering { path: PathBuf },
-    /// Non-destructive fenced block inside a shared global rules file (Gemini CLI, Codex, Windsurf, etc.)
-    FencedSection { path: PathBuf },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConfigFormat {
-    Json,
-    Toml,
-    Yaml,
-}
-
-pub(crate) struct AgentSpec {
-    pub config_path: PathBuf,
-    pub root_key: &'static str,
-    pub format: ConfigFormat,
-    pub router_skill_dir: Option<PathBuf>,
-    pub router_rule_target: Option<RouterRuleTarget>,
-}
-
-fn resolve_hermes_home(env: &WindowsEnvDirs) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let primary = env.local_app_data.join("hermes");
-        let fallback = env.user_profile.join(".hermes");
-        if !primary.exists() && fallback.exists() {
-            fallback
-        } else {
-            primary
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        env.user_profile.join(".hermes")
-    }
-}
-
-/// Resolves Pi Agent's active global context file under `~/.pi/agent/`
-/// (`AGENTS.override.md` > `AGENTS.md`/`AGENTS.MD` > `CLAUDE.md`/`CLAUDE.MD` > `AGENTS.md`).
-fn resolve_pi_rule_path(agent_dir: &Path) -> PathBuf {
-    let mut override_match: Option<(bool, PathBuf)> = None;
-    let mut agents_match: Option<(bool, PathBuf)> = None;
-    let mut claude_match: Option<(bool, PathBuf)> = None;
-
-    if let Ok(entries) = std::fs::read_dir(agent_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("AGENTS.override.md") {
-                let exact = name == "AGENTS.override.md";
-                if override_match
-                    .as_ref()
-                    .is_none_or(|(was_exact, _)| !*was_exact && exact)
-                {
-                    override_match = Some((exact, path));
-                }
-            } else if name.eq_ignore_ascii_case("AGENTS.md") {
-                let exact = name == "AGENTS.md";
-                if agents_match
-                    .as_ref()
-                    .is_none_or(|(was_exact, _)| !*was_exact && exact)
-                {
-                    agents_match = Some((exact, path));
-                }
-            } else if name.eq_ignore_ascii_case("CLAUDE.md") {
-                let exact = name == "CLAUDE.md";
-                if claude_match
-                    .as_ref()
-                    .is_none_or(|(was_exact, _)| !*was_exact && exact)
-                {
-                    claude_match = Some((exact, path));
-                }
-            }
-        }
-    }
-
-    override_match
-        .map(|(_, p)| p)
-        .or_else(|| agents_match.map(|(_, p)| p))
-        .or_else(|| claude_match.map(|(_, p)| p))
-        .unwrap_or_else(|| agent_dir.join("AGENTS.md"))
-}
-
-/// Resolves Freebuff's single active global user knowledge file (`~/.AGENTS.md`
-/// priority 1, `~/.CLAUDE.md` priority 2 fallback, case-insensitive).
-/// If `~/.CLAUDE.md` already exists without `~/.AGENTS.md`, we target it so
-/// Waystone does not create `~/.AGENTS.md` and shadow the user's file.
-fn resolve_freebuff_rule_path(home: &Path) -> PathBuf {
-    let mut agents_match: Option<(bool, PathBuf)> = None;
-    let mut claude_match: Option<(bool, PathBuf)> = None;
-
-    if let Ok(entries) = std::fs::read_dir(home) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let Some(rest) = name.strip_prefix('.') else {
-                continue;
-            };
-            if rest.eq_ignore_ascii_case("AGENTS.md") {
-                let exact = name == ".AGENTS.md";
-                if agents_match.as_ref().is_none_or(|(was_exact, _)| !*was_exact && exact) {
-                    agents_match = Some((exact, path));
-                }
-            } else if rest.eq_ignore_ascii_case("CLAUDE.md") {
-                let exact = name == ".CLAUDE.md";
-                if claude_match.as_ref().is_none_or(|(was_exact, _)| !*was_exact && exact) {
-                    claude_match = Some((exact, path));
-                }
-            }
-        }
-    }
-
-    agents_match
-        .map(|(_, p)| p)
-        .or_else(|| claude_match.map(|(_, p)| p))
-        .unwrap_or_else(|| home.join(".AGENTS.md"))
-}
-
-pub(crate) fn agent_spec(kind: AgentKind, env: &WindowsEnvDirs) -> AgentSpec {
-    match kind {
-        AgentKind::ClaudeCode => AgentSpec {
-            config_path: env.user_profile.join(".claude.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".claude")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::StandaloneFile {
-                path: env
-                    .user_profile
-                    .join(".claude")
-                    .join("rules")
-                    .join("waystone-gateway.md"),
-            }),
-        },
-        AgentKind::ClaudeDesktop => AgentSpec {
-            config_path: env.app_data.join("Claude").join("claude_desktop_config.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: None,
-            router_rule_target: None,
-        },
-        AgentKind::VsCode => AgentSpec {
-            config_path: env.app_data.join("Code").join("User").join("mcp.json"),
-            root_key: "servers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".agents")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::CopilotInstructions {
-                path: env
-                    .user_profile
-                    .join(".copilot")
-                    .join("instructions")
-                    .join("waystone-gateway.instructions.md"),
-            }),
-        },
-        AgentKind::Cursor => AgentSpec {
-            config_path: env.user_profile.join(".cursor").join("mcp.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".cursor")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: None,
-        },
-        AgentKind::Windsurf => AgentSpec {
-            config_path: env
-                .user_profile
-                .join(".codeium")
-                .join("windsurf")
-                .join("mcp_config.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: None,
-            router_rule_target: Some(RouterRuleTarget::FencedSection {
-                path: env
-                    .user_profile
-                    .join(".codeium")
-                    .join("windsurf")
-                    .join("memories")
-                    .join("global_rules.md"),
-            }),
-        },
-        AgentKind::GeminiCli => AgentSpec {
-            config_path: env.user_profile.join(".gemini").join("settings.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".gemini")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::FencedSection {
-                path: env.user_profile.join(".gemini").join("GEMINI.md"),
-            }),
-        },
-        AgentKind::Antigravity => AgentSpec {
-            config_path: env
-                .user_profile
-                .join(".gemini")
-                .join("config")
-                .join("mcp_config.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".gemini")
-                    .join("config")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::AntigravityPlugin {
-                plugin_dir: env
-                    .user_profile
-                    .join(".gemini")
-                    .join("config")
-                    .join("plugins")
-                    .join("waystone-router"),
-            }),
-        },
-        AgentKind::Codex => AgentSpec {
-            config_path: env.user_profile.join(".codex").join("config.toml"),
-            root_key: "mcp_servers",
-            format: ConfigFormat::Toml,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".agents")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::FencedSection {
-                path: env.user_profile.join(".codex").join("AGENTS.md"),
-            }),
-        },
-        AgentKind::Cline => AgentSpec {
-            config_path: env
-                .app_data
-                .join("Code")
-                .join("User")
-                .join("globalStorage")
-                .join("saoudrizwan.claude-dev")
-                .join("settings")
-                .join("cline_mcp_settings.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: None,
-            router_rule_target: Some(RouterRuleTarget::StandaloneFile {
-                path: env
-                    .user_profile
-                    .join("Documents")
-                    .join("Cline")
-                    .join("Rules")
-                    .join("waystone-gateway.md"),
-            }),
-        },
-        AgentKind::Zed => AgentSpec {
-            config_path: if cfg!(windows) {
-                env.app_data.join("Zed").join("settings.json")
-            } else {
-                env.user_profile
-                    .join(".config")
-                    .join("zed")
-                    .join("settings.json")
-            },
-            root_key: "context_servers",
-            format: ConfigFormat::Json,
-            router_skill_dir: None,
-            router_rule_target: None,
-        },
-        AgentKind::OpenCode => AgentSpec {
-            config_path: env
-                .user_profile
-                .join(".config")
-                .join("opencode")
-                .join("opencode.json"),
-            root_key: "mcp",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".config")
-                    .join("opencode")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::FencedSection {
-                path: env
-                    .user_profile
-                    .join(".config")
-                    .join("opencode")
-                    .join("AGENTS.md"),
-            }),
-        },
-        AgentKind::QwenCode => AgentSpec {
-            config_path: env.user_profile.join(".qwen").join("settings.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".qwen")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::FencedSection {
-                path: env.user_profile.join(".qwen").join("QWEN.md"),
-            }),
-        },
-        AgentKind::CopilotCli => AgentSpec {
-            config_path: env.user_profile.join(".copilot").join("mcp-config.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".copilot")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::CopilotInstructions {
-                path: env
-                    .user_profile
-                    .join(".copilot")
-                    .join("instructions")
-                    .join("waystone-gateway.instructions.md"),
-            }),
-        },
-        AgentKind::RooCode => AgentSpec {
-            config_path: env
-                .app_data
-                .join("Code")
-                .join("User")
-                .join("globalStorage")
-                .join("rooveterinaryinc.roo-cline")
-                .join("settings")
-                .join("mcp_settings.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".roo")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::StandaloneFile {
-                path: env
-                    .user_profile
-                    .join(".roo")
-                    .join("rules")
-                    .join("waystone-gateway.md"),
-            }),
-        },
-        AgentKind::Kiro => AgentSpec {
-            config_path: env.user_profile.join(".kiro").join("settings").join("mcp.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".kiro")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::KiroSteering {
-                path: env
-                    .user_profile
-                    .join(".kiro")
-                    .join("steering")
-                    .join("waystone-gateway.md"),
-            }),
-        },
-        AgentKind::Amp => AgentSpec {
-            config_path: env
-                .user_profile
-                .join(".config")
-                .join("amp")
-                .join("settings.json"),
-            root_key: "amp.mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".config")
-                    .join("agents")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::FencedSection {
-                path: env.user_profile.join(".config").join("amp").join("AGENTS.md"),
-            }),
-        },
-        AgentKind::LmStudio => AgentSpec {
-            config_path: env.user_profile.join(".lmstudio").join("mcp.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: None,
-            router_rule_target: None,
-        },
-        AgentKind::FreebuffCli | AgentKind::FreebuffDesktop => AgentSpec {
-            config_path: env.user_profile.join(".agents").join("mcp.json"),
-            root_key: "mcpServers",
-            format: ConfigFormat::Json,
-            router_skill_dir: Some(
-                env.user_profile
-                    .join(".agents")
-                    .join("skills")
-                    .join("waystone-gateway"),
-            ),
-            router_rule_target: Some(RouterRuleTarget::FencedSection {
-                path: resolve_freebuff_rule_path(&env.user_profile),
-            }),
-        },
-        AgentKind::Hermes => {
-            let hermes_home = resolve_hermes_home(env);
-            AgentSpec {
-                config_path: hermes_home.join("config.yaml"),
-                root_key: "mcp_servers",
-                format: ConfigFormat::Yaml,
-                router_skill_dir: Some(hermes_home.join("skills").join("waystone-gateway")),
-                router_rule_target: Some(RouterRuleTarget::FencedSection {
-                    path: hermes_home.join("SOUL.md"),
-                }),
-            }
-        }
-        AgentKind::PiAgent => {
-            let pi_agent_dir = env.user_profile.join(".pi").join("agent");
-            AgentSpec {
-                config_path: pi_agent_dir.join("mcp.json"),
-                root_key: "mcpServers",
-                format: ConfigFormat::Json,
-                router_skill_dir: Some(pi_agent_dir.join("skills").join("waystone-gateway")),
-                router_rule_target: Some(RouterRuleTarget::FencedSection {
-                    path: resolve_pi_rule_path(&pi_agent_dir),
-                }),
-            }
-        }
-    }
-}
-
-pub fn all_agent_kinds() -> &'static [AgentKind] {
-    &[
-        AgentKind::Amp,             // "Amp (Sourcegraph)"
-        AgentKind::Antigravity,     // "Antigravity"
-        AgentKind::ClaudeCode,      // "Claude Code (CLI)"
-        AgentKind::ClaudeDesktop,   // "Claude Desktop"
-        AgentKind::Cline,           // "Cline (VS Code)"
-        AgentKind::Cursor,          // "Cursor"
-        AgentKind::FreebuffCli,     // "Freebuff CLI"
-        AgentKind::FreebuffDesktop, // "Freebuff Desktop"
-        AgentKind::GeminiCli,       // "Gemini CLI"
-        AgentKind::CopilotCli,      // "GitHub Copilot CLI"
-        AgentKind::Hermes,          // "Hermes"
-        AgentKind::Kiro,            // "Kiro (AWS)"
-        AgentKind::LmStudio,        // "LM Studio"
-        AgentKind::Codex,           // "OpenAI Codex CLI"
-        AgentKind::OpenCode,        // "OpenCode"
-        AgentKind::PiAgent,         // "Pi Agent"
-        AgentKind::QwenCode,        // "Qwen Code (CLI)"
-        AgentKind::RooCode,         // "Roo Code (VS Code)"
-        AgentKind::VsCode,          // "VS Code (Copilot MCP)"
-        AgentKind::Windsurf,        // "Windsurf"
-        AgentKind::Zed,             // "Zed"
-    ]
+pub fn all_agent_kinds() -> Vec<AgentKind> {
+    AGENT_REGISTRY.iter().map(|d| d.kind).collect()
 }
 
 pub fn detect_all_agents(config: &AppConfig) -> Vec<AgentStatus> {
@@ -555,8 +25,8 @@ pub fn detect_all_agents_with_env(
     check_path: bool,
 ) -> Vec<AgentStatus> {
     let mut statuses: Vec<AgentStatus> = all_agent_kinds()
-        .iter()
-        .map(|&kind| detect_one(kind, config, env, check_path))
+        .into_iter()
+        .map(|kind| detect_one(kind, config, env, check_path))
         .collect();
     statuses.sort_by(|a, b| {
         a.display_name
@@ -567,23 +37,94 @@ pub fn detect_all_agents_with_env(
     statuses
 }
 
+fn any_cli_installed(bins: &[&str], env: &WindowsEnvDirs, check_path: bool) -> Option<String> {
+    for &bin in bins {
+        if check_path && which::which(bin).is_ok() {
+            let exe = if cfg!(windows) {
+                format!("{bin}.exe")
+            } else {
+                bin.to_string()
+            };
+            return Some(format!("Found {exe} in PATH"));
+        }
+        let local_name = if cfg!(windows) {
+            format!("{bin}.exe")
+        } else {
+            bin.to_string()
+        };
+        if env
+            .user_profile
+            .join(".local")
+            .join("bin")
+            .join(&local_name)
+            .is_file()
+        {
+            return Some(format!("Found ~/.local/bin/{local_name}"));
+        }
+        #[cfg(windows)]
+        if env
+            .app_data
+            .join("npm")
+            .join(format!("{bin}.cmd"))
+            .is_file()
+        {
+            return Some(format!("Found %APPDATA%\\npm\\{bin}.cmd"));
+        }
+    }
+    None
+}
+
+fn any_linux_desktop_or_flatpak(
+    desktop_files: &[&str],
+    flatpak_ids: &[&str],
+    env: &WindowsEnvDirs,
+) -> Option<String> {
+    for &df in desktop_files {
+        if env
+            .user_profile
+            .join(".local")
+            .join("share")
+            .join("applications")
+            .join(df)
+            .is_file()
+            || Path::new("/usr/share/applications").join(df).is_file()
+            || Path::new("/var/lib/flatpak/exports/share/applications")
+                .join(df)
+                .is_file()
+        {
+            return Some(format!("Found desktop entry {df}"));
+        }
+    }
+    for &fid in flatpak_ids {
+        if env
+            .user_profile
+            .join(".var")
+            .join("app")
+            .join(fid)
+            .is_dir()
+        {
+            return Some(format!("Found Flatpak app {fid}"));
+        }
+    }
+    None
+}
+
 fn detect_one(
     kind: AgentKind,
     config: &AppConfig,
     env: &WindowsEnvDirs,
     check_path: bool,
 ) -> AgentStatus {
-    let spec = agent_spec(kind, env);
+    let spec = agent_spec_with_config(kind, config, env);
+    let desc = descriptor_for(kind);
     let config_exists = spec.config_path.is_file();
 
     let (installed, reason) = match kind {
         AgentKind::ClaudeCode => {
-            let cli_name = if cfg!(windows) { "claude.exe" } else { "claude" };
-            if check_path && which::which("claude").is_ok() {
-                (true, format!("Found {cli_name} in PATH"))
-            } else if env.user_profile.join(".local").join("bin").join(cli_name).is_file() {
-                (true, format!("Found ~/.local/bin/{cli_name}"))
-            } else if config_exists || env.user_profile.join(".claude").is_dir() {
+            let claude_dir = resolve_claude_config_dir(env);
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists || claude_dir.is_dir() {
                 (true, "Found ~/.claude config".into())
             } else {
                 (false, "Not detected".into())
@@ -596,68 +137,109 @@ fn detect_one(
                 || Path::new("/Applications/Claude.app").is_dir()
             {
                 (true, "Found Claude Desktop install/config".into())
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::VsCode => {
-            if (check_path && which::which("code").is_ok())
-                || env.app_data.join("Code").join("User").join("settings.json").is_file()
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if env.app_data.join("Code").join("User").join("settings.json").is_file()
+                || env
+                    .app_data
+                    .join("Code - Insiders")
+                    .join("User")
+                    .join("settings.json")
+                    .is_file()
+                || env
+                    .app_data
+                    .join("VSCodium")
+                    .join("User")
+                    .join("settings.json")
+                    .is_file()
                 || Path::new("/Applications/Visual Studio Code.app").is_dir()
+                || Path::new("/Applications/Visual Studio Code - Insiders.app").is_dir()
+                || Path::new("/Applications/VSCodium.app").is_dir()
             {
                 (true, "Found VS Code installation".into())
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::Cursor => {
-            if (check_path && which::which("cursor").is_ok())
-                || env.local_app_data.join("Programs").join("cursor").is_dir()
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if env.local_app_data.join("Programs").join("cursor").is_dir()
                 || Path::new("/Applications/Cursor.app").is_dir()
                 || env.user_profile.join(".cursor").is_dir()
+                || config_exists
             {
                 (true, "Found Cursor installation".into())
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::Windsurf => {
-            if (check_path && which::which("windsurf").is_ok())
-                || env.user_profile.join(".codeium").join("windsurf").is_dir()
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if env.user_profile.join(".codeium").join("windsurf").is_dir()
                 || env.app_data.join("Windsurf").is_dir()
                 || Path::new("/Applications/Windsurf.app").is_dir()
+                || config_exists
             {
                 (true, "Found Windsurf installation".into())
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::GeminiCli => {
-            if (check_path && which::which("gemini").is_ok())
-                || env.user_profile.join(".gemini").join("settings.json").is_file()
-            {
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists || env.user_profile.join(".gemini").join("settings.json").is_file() {
                 (true, "Found Gemini CLI".into())
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::Antigravity => {
-            if config_exists
-                || (check_path && which::which("antigravity").is_ok())
-                || Path::new("/Applications/Antigravity.app").is_dir()
+            if config_exists {
+                (true, "Found Antigravity MCP config".into())
+            } else if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if Path::new("/Applications/Antigravity.app").is_dir()
                 || env.user_profile.join(".gemini").join("config").is_dir()
                 || env.user_profile.join(".gemini").join("antigravity").is_dir()
-                || env.user_profile.join(".agents").is_dir()
             {
                 (true, "Found Antigravity (~/.gemini/config)".into())
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::Codex => {
-            if (check_path && which::which("codex").is_ok())
-                || env.user_profile.join(".codex").is_dir()
-            {
+            let codex_home = resolve_codex_home(env);
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists || codex_home.is_dir() {
                 (true, "Found OpenAI Codex CLI".into())
             } else {
                 (false, "Not detected".into())
@@ -677,41 +259,46 @@ fn detect_one(
             }
         }
         AgentKind::Zed => {
-            if config_exists
-                || (check_path
-                    && (which::which("zed").is_ok() || which::which("zeditor").is_ok()))
-                || env.app_data.join("Zed").is_dir()
-                || env.user_profile.join(".config").join("zed").is_dir()
+            if config_exists {
+                (true, "Found Zed config".into())
+            } else if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if env.app_data.join("Zed").is_dir()
+                || xdg_config_dir(env).join("zed").is_dir()
                 || Path::new("/Applications/Zed.app").is_dir()
             {
                 (true, "Found Zed config directory".into())
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::OpenCode => {
-            if (check_path && which::which("opencode").is_ok())
-                || config_exists
-                || env.user_profile.join(".config").join("opencode").is_dir()
-            {
+            let opencode_dir = resolve_opencode_dir(env);
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists || opencode_dir.is_dir() {
                 (true, "Found OpenCode (~/.config/opencode)".into())
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::QwenCode => {
-            if (check_path && which::which("qwen").is_ok())
-                || config_exists
-                || env.user_profile.join(".qwen").is_dir()
-            {
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists || env.user_profile.join(".qwen").is_dir() {
                 (true, "Found Qwen Code (~/.qwen)".into())
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::CopilotCli => {
-            if (check_path && which::which("copilot").is_ok())
-                || config_exists
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists
                 || env
                     .user_profile
                     .join(".copilot")
@@ -737,21 +324,26 @@ fn detect_one(
             }
         }
         AgentKind::Kiro => {
-            if (check_path && (which::which("kiro").is_ok() || which::which("kiro-cli").is_ok()))
-                || config_exists
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists
                 || env.user_profile.join(".kiro").is_dir()
                 || Path::new("/Applications/Kiro.app").is_dir()
             {
                 (true, "Found Kiro (~/.kiro)".into())
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::Amp => {
-            if (check_path && which::which("amp").is_ok())
-                || config_exists
-                || env.user_profile.join(".config").join("amp").is_dir()
-            {
+            let amp_dir = xdg_config_dir(env).join("amp");
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if config_exists || amp_dir.is_dir() {
                 (true, "Found Amp (~/.config/amp)".into())
             } else {
                 (false, "Not detected".into())
@@ -763,21 +355,27 @@ fn detect_one(
                 || Path::new("/Applications/LM Studio.app").is_dir()
             {
                 (true, "Found LM Studio (~/.lmstudio)".into())
+            } else if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
         }
         AgentKind::FreebuffCli => {
+            let manicode_dir = xdg_config_dir(env).join("manicode");
             let cli_bin = if cfg!(windows) {
                 "freebuff.exe"
             } else {
                 "freebuff"
             };
-            let manicode_dir = env.user_profile.join(".config").join("manicode");
-            if (check_path && which::which("freebuff").is_ok())
-                || manicode_dir.join(cli_bin).is_file()
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if manicode_dir.join(cli_bin).is_file()
                 || manicode_dir.join("freebuff-metadata.json").is_file()
-                || env.app_data.join("npm").join("freebuff.cmd").is_file()
             {
                 (true, "Found Freebuff CLI (~/.config/manicode)".into())
             } else {
@@ -791,11 +389,7 @@ fn detect_one(
                 .join("@codebufffreebuff-desktop")
                 .join("Freebuff.exe")
                 .is_file()
-                || env
-                    .user_profile
-                    .join(".config")
-                    .join("freebuff-desktop")
-                    .is_dir()
+                || xdg_config_dir(env).join("freebuff-desktop").is_dir()
                 || env.app_data.join("Freebuff").is_dir()
                 || Path::new("/Applications/Freebuff.app").is_dir()
             {
@@ -803,6 +397,10 @@ fn detect_one(
                     true,
                     "Found Freebuff Desktop (~/.config/freebuff-desktop)".into(),
                 )
+            } else if let Some(r) =
+                any_linux_desktop_or_flatpak(desc.desktop_files, desc.flatpak_ids, env)
+            {
+                (true, r)
             } else {
                 (false, "Not detected".into())
             }
@@ -814,8 +412,9 @@ fn detect_one(
             } else {
                 "hermes"
             };
-            if (check_path && which::which("hermes").is_ok())
-                || hermes_home.join("bin").join(cli_bin).is_file()
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if hermes_home.join("bin").join(cli_bin).is_file()
                 || hermes_home.join("config.yaml").is_file()
                 || hermes_home.is_dir()
                 || env
@@ -835,12 +434,12 @@ fn detect_one(
             }
         }
         AgentKind::PiAgent => {
-            let pi_agent_dir = env.user_profile.join(".pi").join("agent");
-            if (check_path && which::which("pi").is_ok())
-                || pi_agent_dir.is_dir()
+            let pi_agent_dir = resolve_pi_agent_dir(env);
+            if let Some(r) = any_cli_installed(desc.cli_bins, env, check_path) {
+                (true, r)
+            } else if pi_agent_dir.is_dir()
                 || pi_agent_dir.join("settings.json").is_file()
                 || pi_agent_dir.join("mcp.json").is_file()
-                || env.app_data.join("npm").join("pi.cmd").is_file()
             {
                 (true, "Found Pi Agent (~/.pi/agent)".into())
             } else {
@@ -927,6 +526,11 @@ pub(crate) fn detect_connected_transport(
                         .map(|(_, v)| v)
                 })?;
             if let Some(tbl) = ws.as_table_like() {
+                if tbl.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+                    || tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    return None;
+                }
                 if tbl.contains_key("command") {
                     return Some(AgentTransport::Stdio);
                 }
@@ -937,7 +541,7 @@ pub(crate) fn detect_connected_transport(
             Some(AgentTransport::Http)
         }
         ConfigFormat::Json => {
-            let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+            let val = parse_jsonc(raw).ok()?;
             let ws = val
                 .get(root_key)
                 .and_then(|v| v.as_object())
@@ -947,6 +551,11 @@ pub(crate) fn detect_connected_transport(
                         .map(|(_, v)| v)
                 })?;
             if let Some(obj) = ws.as_object() {
+                if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+                    || obj.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    return None;
+                }
                 if obj.contains_key("command") {
                     return Some(AgentTransport::Stdio);
                 }
@@ -975,6 +584,10 @@ pub(crate) fn detect_connected_transport(
                 .get(serde_yaml::Value::String("enabled".into()))
                 .and_then(|v| v.as_bool())
                 == Some(false)
+                || entry
+                    .get(serde_yaml::Value::String("disabled".into()))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
             {
                 return None;
             }
@@ -1014,5 +627,56 @@ mod tests {
         let mut expected = names.clone();
         expected.sort_by_key(|n| n.to_lowercase());
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn antigravity_does_not_false_positive_on_dot_agents_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".agents")).unwrap();
+        let env = WindowsEnvDirs {
+            user_profile: home,
+            app_data: dir.path().join("roaming"),
+            local_app_data: dir.path().join("local"),
+        };
+        let cfg = AppConfig::default();
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        let ag = statuses
+            .iter()
+            .find(|s| s.kind == AgentKind::Antigravity)
+            .unwrap();
+        assert!(!ag.installed);
+    }
+
+    #[test]
+    fn config_path_override_and_disabled_flag_respected() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_cfg = dir.path().join("custom_cursor.json");
+        std::fs::write(
+            &custom_cfg,
+            r#"{ "mcpServers": { "waystone": { "url": "http://127.0.0.1:41900/mcp", "disabled": true } } }"#,
+        )
+        .unwrap();
+        let env = WindowsEnvDirs {
+            user_profile: dir.path().join("home"),
+            app_data: dir.path().join("roaming"),
+            local_app_data: dir.path().join("local"),
+        };
+        let mut cfg = AppConfig::default();
+        cfg.agent_prefs.insert(
+            AgentKind::Cursor.as_str().to_string(),
+            waystone_core::AgentPreference {
+                connected: Some(true),
+                transport: AgentTransport::Http,
+                install_router_skill: false,
+                guidance_mode: None,
+                config_path_override: Some(custom_cfg.to_string_lossy().into_owned()),
+            },
+        );
+        let statuses = detect_all_agents_with_env(&cfg, &env, false);
+        let cursor = statuses.iter().find(|s| s.kind == AgentKind::Cursor).unwrap();
+        assert!(cursor.installed);
+        assert!(cursor.config_exists);
+        assert!(!cursor.connected);
     }
 }

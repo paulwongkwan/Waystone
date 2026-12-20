@@ -1,0 +1,9 @@
+export global Tr {
+    in-out property <bool> zh-hk: false;
+    in-out property <bool> is-macos: false;
+    in-out property <bool> is-linux: false;
+
+    public pure function t(en: string, hk: string) -> string {
+        return zh-hk ? hk : en;
+    }
+}

@@ -19,6 +19,7 @@ const ENTRY_TTL: Duration = Duration::from_secs(1800);
 #[derive(Debug, Clone)]
 struct ScratchpadEntry {
     id: String,
+    session_id: String,
     #[allow(dead_code)]
     tool_name: String,
     created_at: Instant,
@@ -39,7 +40,7 @@ struct VarEntry {
 pub struct ResultScratchpad {
     next_id: AtomicU64,
     entries: RwLock<VecDeque<ScratchpadEntry>>,
-    vars: RwLock<HashMap<String, VarEntry>>,
+    vars: RwLock<HashMap<(String, String), VarEntry>>,
 }
 
 impl ResultScratchpad {
@@ -47,7 +48,17 @@ impl ResultScratchpad {
         Self::default()
     }
 
-    pub fn store(&self, tool_name: &str, mut raw_text: String, mut parsed_json: Option<Value>) -> String {
+    pub fn store(&self, tool_name: &str, raw_text: String, parsed_json: Option<Value>) -> String {
+        self.store_for_session("default", tool_name, raw_text, parsed_json)
+    }
+
+    pub fn store_for_session(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        mut raw_text: String,
+        mut parsed_json: Option<Value>,
+    ) -> String {
         if raw_text.len() > MAX_ENTRY_BYTES {
             let cut = floor_char_boundary(&raw_text, MAX_ENTRY_BYTES);
             raw_text.truncate(cut);
@@ -56,6 +67,7 @@ impl ResultScratchpad {
         let id = format!("res_{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
         let entry = ScratchpadEntry {
             id: id.clone(),
+            session_id: session_id.to_string(),
             tool_name: tool_name.to_string(),
             created_at: Instant::now(),
             byte_len: raw_text.len(),
@@ -80,16 +92,38 @@ impl ResultScratchpad {
     }
 
     pub fn get(&self, id: &str) -> Option<(String, Option<Value>)> {
+        self.get_for_session("default", id)
+    }
+
+    pub fn get_for_session(&self, session_id: &str, id: &str) -> Option<(String, Option<Value>)> {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut guard);
         guard
             .iter()
-            .find(|e| e.id == id)
+            .find(|e| e.id == id && e.session_id == session_id)
             .map(|e| (e.raw_text.clone(), e.parsed_json.clone()))
+    }
+
+    pub fn clear_session(&self, session_id: &str) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.retain(|e| e.session_id != session_id);
+        }
+        if let Ok(mut guard) = self.vars.write() {
+            guard.retain(|(sid, _), _| sid != session_id);
+        }
     }
 
     /// Saves a cross-turn session variable in memory (subject to TTL and byte caps).
     pub fn set_var(&self, key: &str, value: Value) -> Result<(), String> {
+        self.set_var_for_session("default", key, value)
+    }
+
+    pub fn set_var_for_session(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<(), String> {
         let trimmed = key.trim();
         if trimmed.is_empty() || trimmed.chars().count() > MAX_VAR_KEY_CHARS {
             return Err(format!(
@@ -108,7 +142,7 @@ impl ResultScratchpad {
         let mut guard = self.vars.write().unwrap_or_else(|e| e.into_inner());
         prune_expired_vars(&mut guard);
         guard.insert(
-            trimmed.to_string(),
+            (session_id.to_string(), trimmed.to_string()),
             VarEntry {
                 value,
                 byte_len,
@@ -146,25 +180,45 @@ impl ResultScratchpad {
 
     /// Retrieves a cross-turn session variable if present and not expired.
     pub fn get_var(&self, key: &str) -> Option<Value> {
+        self.get_var_for_session("default", key)
+    }
+
+    pub fn get_var_for_session(&self, session_id: &str, key: &str) -> Option<Value> {
         let trimmed = key.trim();
         let mut guard = self.vars.write().unwrap_or_else(|e| e.into_inner());
         prune_expired_vars(&mut guard);
-        guard.get(trimmed).map(|v| v.value.clone())
+        guard
+            .get(&(session_id.to_string(), trimmed.to_string()))
+            .map(|v| v.value.clone())
     }
 
     /// Deletes a cross-turn session variable, returning true if it existed.
     pub fn delete_var(&self, key: &str) -> bool {
+        self.delete_var_for_session("default", key)
+    }
+
+    pub fn delete_var_for_session(&self, session_id: &str, key: &str) -> bool {
         let trimmed = key.trim();
         let mut guard = self.vars.write().unwrap_or_else(|e| e.into_inner());
         prune_expired_vars(&mut guard);
-        guard.remove(trimmed).is_some()
+        guard
+            .remove(&(session_id.to_string(), trimmed.to_string()))
+            .is_some()
     }
 
     /// Lists active cross-turn session variable names sorted alphabetically.
     pub fn list_vars(&self) -> Vec<String> {
+        self.list_vars_for_session("default")
+    }
+
+    pub fn list_vars_for_session(&self, session_id: &str) -> Vec<String> {
         let mut guard = self.vars.write().unwrap_or_else(|e| e.into_inner());
         prune_expired_vars(&mut guard);
-        let mut keys: Vec<String> = guard.keys().cloned().collect();
+        let mut keys: Vec<String> = guard
+            .keys()
+            .filter(|(sid, _)| sid == session_id)
+            .map(|(_, k)| k.clone())
+            .collect();
         keys.sort();
         keys
     }
@@ -176,13 +230,32 @@ impl ResultScratchpad {
         tool_name: &str,
         out: McpCallToolResult,
     ) -> McpCallToolResult {
-        self.guard_result_with_threshold(tool_name, out, LARGE_RESULT_THRESHOLD_CHARS)
+        self.guard_result_for_session("default", tool_name, out, LARGE_RESULT_THRESHOLD_CHARS)
+    }
+
+    pub fn guard_single_call_result_for_session(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        out: McpCallToolResult,
+    ) -> McpCallToolResult {
+        self.guard_result_for_session(session_id, tool_name, out, LARGE_RESULT_THRESHOLD_CHARS)
     }
 
     /// Guards tool outputs exceeding `threshold_chars` by caching them in the scratchpad
     /// and auto-minifies pretty-printed JSON text blocks.
     pub fn guard_result_with_threshold(
         &self,
+        tool_name: &str,
+        out: McpCallToolResult,
+        threshold_chars: usize,
+    ) -> McpCallToolResult {
+        self.guard_result_for_session("default", tool_name, out, threshold_chars)
+    }
+
+    pub fn guard_result_for_session(
+        &self,
+        session_id: &str,
         tool_name: &str,
         mut out: McpCallToolResult,
         threshold_chars: usize,
@@ -233,7 +306,7 @@ impl ResultScratchpad {
             .as_ref()
             .map(|v| summarize_json_shape(v, 0));
         let preview = truncate_chars(&raw_text, PREVIEW_CHARS);
-        let result_id = self.store(tool_name, raw_text, parsed_json);
+        let result_id = self.store_for_session(session_id, tool_name, raw_text, parsed_json);
 
         let mut summary = json!({
             "truncated": true,
@@ -276,7 +349,7 @@ pub fn compact_json_text_blocks(out: &mut McpCallToolResult) {
     }
 }
 
-fn prune_expired_vars(vars: &mut HashMap<String, VarEntry>) {
+fn prune_expired_vars(vars: &mut HashMap<(String, String), VarEntry>) {
     let now = Instant::now();
     vars.retain(|_, v| now.duration_since(v.updated_at) < ENTRY_TTL);
 }

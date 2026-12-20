@@ -73,14 +73,29 @@ pub struct PluginManifest {
     pub secret_required: bool,
 }
 
+/// MCP tool annotations (2025-03-26+ spec hints).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ToolAnnotations {
+    #[serde(default, rename = "readOnlyHint")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, rename = "destructiveHint")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, rename = "idempotentHint")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, rename = "openWorldHint")]
+    pub open_world_hint: Option<bool>,
+}
+
 /// Cached MCP tool definition stored in SQLite for fast <5ms `search_tools`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolRecord {
     pub plugin_id: String,
     pub tool_name: String,
     pub qualified_name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
+    #[serde(default)]
+    pub annotations: Option<ToolAnnotations>,
     pub updated_at: String,
 }
 
@@ -98,6 +113,12 @@ pub struct SkillFrontmatter {
     pub license: Option<String>,
     pub version: Option<String>,
     pub plugin: Option<String>,
+    #[serde(default, alias = "requiresPlugins")]
+    pub requires_plugins: Vec<String>,
+    #[serde(default, alias = "requiresTools")]
+    pub requires_tools: Vec<String>,
+    #[serde(default, alias = "homepageUrl", alias = "homepage")]
+    pub homepage_url: Option<String>,
     #[serde(default, alias = "sourceUrl", alias = "url")]
     pub source_url: Option<String>,
 }
@@ -131,8 +152,16 @@ pub struct SkillSummary {
     pub version: Option<String>,
     pub license: Option<String>,
     pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub requires_plugins: Vec<String>,
+    #[serde(default)]
+    pub requires_tools: Vec<String>,
     pub source: String,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub homepage_url: Option<String>,
+    #[serde(default)]
+    pub pinned_commit: Option<String>,
     pub available: bool,
     pub usage_count: u64,
     pub last_used_at: Option<String>,
@@ -151,8 +180,16 @@ pub struct BatchSkillMetadata {
     pub version: Option<String>,
     pub license: Option<String>,
     pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub requires_plugins: Vec<String>,
+    #[serde(default)]
+    pub requires_tools: Vec<String>,
     pub source: String,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub homepage_url: Option<String>,
+    #[serde(default)]
+    pub pinned_commit: Option<String>,
     pub available: bool,
 }
 
@@ -168,8 +205,16 @@ pub struct SkillDetail {
     pub version: Option<String>,
     pub license: Option<String>,
     pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub requires_plugins: Vec<String>,
+    #[serde(default)]
+    pub requires_tools: Vec<String>,
     pub source: String,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub homepage_url: Option<String>,
+    #[serde(default)]
+    pub pinned_commit: Option<String>,
     pub skill_path: Option<String>,
     pub available: bool,
     pub usage_count: u64,
@@ -183,7 +228,7 @@ pub struct SkillDetail {
 }
 
 /// Internal record used when indexing a skill into SQLite.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SkillIndexEntry {
     pub qualified_name: String,
     pub name: String,
@@ -194,8 +239,12 @@ pub struct SkillIndexEntry {
     pub version: Option<String>,
     pub license: Option<String>,
     pub plugin_id: Option<String>,
+    pub requires_plugins: Vec<String>,
+    pub requires_tools: Vec<String>,
     pub source: String,
     pub source_url: Option<String>,
+    pub homepage_url: Option<String>,
+    pub pinned_commit: Option<String>,
     pub etag: Option<String>,
     pub skill_path: Option<String>,
     pub inline_content: Option<String>,

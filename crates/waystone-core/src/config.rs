@@ -2,11 +2,44 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::models::{AgentGuidanceMode, AgentKind, AgentTransport, PluginManifest};
 
 pub const DEFAULT_PORT: u16 = 18964;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a unique temporary file path in the same directory as `target`.
+pub fn unique_tmp_path(target: &Path, label: &str) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    target.with_file_name(format!(".{name}.{label}.{pid}.{seq}.tmp"))
+}
+
+/// Atomically renames `src` to `dst`, retrying transient Windows sharing/AV locks.
+pub fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let delays = [15u64, 30, 60, 120];
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < delays.len() =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delays[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PluginUserConfig {
@@ -27,7 +60,19 @@ pub struct PluginUserConfig {
     #[serde(default)]
     pub disabled_tools: Vec<String>,
     #[serde(default)]
+    pub require_approval_tools: Vec<String>,
+    #[serde(default)]
     pub active_oauth_account: Option<String>,
+    #[serde(default)]
+    pub auto_allow_elicitation: bool,
+    #[serde(default)]
+    pub auto_allow_elicitation_always: bool,
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    #[serde(default)]
+    pub rate_limit_per_min: Option<u32>,
+    #[serde(default)]
+    pub enable_read_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -41,6 +86,16 @@ pub struct AgentPreference {
     /// Whether the user connected this client through Waystone (None = unknown/legacy).
     #[serde(default)]
     pub connected: Option<bool>,
+    #[serde(default)]
+    pub config_path_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WorkspaceProfile {
+    #[serde(default)]
+    pub enabled_plugins: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub skill_overrides: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +135,22 @@ pub struct AppConfig {
     /// One-time migration marker: skills are off unless the user enabled them.
     #[serde(default)]
     pub skills_default_off_applied: bool,
+    #[serde(default)]
+    pub require_local_auth: bool,
+    #[serde(default)]
+    pub allow_agent_custom_plugins: bool,
+    #[serde(default)]
+    pub allow_private_remote_mcp: bool,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u32,
+    #[serde(default = "default_audit_log_retention")]
+    pub audit_log_retention: usize,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, WorkspaceProfile>,
+    #[serde(default)]
+    pub active_profile: Option<String>,
     /// Runtime-only port override (--port); never persisted.
     #[serde(skip)]
     pub runtime_port_override: Option<u16>,
@@ -99,6 +170,18 @@ fn default_true() -> bool {
 
 fn default_language() -> String {
     "en".to_string()
+}
+
+fn default_update_channel() -> String {
+    "beta".to_string()
+}
+
+fn default_log_retention_days() -> u32 {
+    7
+}
+
+fn default_audit_log_retention() -> usize {
+    2000
 }
 
 pub fn is_zh_hk(lang: &str) -> bool {
@@ -126,6 +209,14 @@ impl Default for AppConfig {
             agent_prefs: BTreeMap::new(),
             onboarding_dismissed: false,
             skills_default_off_applied: false,
+            require_local_auth: false,
+            allow_agent_custom_plugins: false,
+            allow_private_remote_mcp: false,
+            update_channel: default_update_channel(),
+            log_retention_days: default_log_retention_days(),
+            audit_log_retention: default_audit_log_retention(),
+            profiles: BTreeMap::new(),
+            active_profile: None,
             runtime_port_override: None,
         }
     }
@@ -271,9 +362,10 @@ impl AppConfig {
             Err(err) => {
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
+                    .map(|d| d.as_millis())
                     .unwrap_or(0);
-                let backup = path.with_extension(format!("toml.corrupt-{stamp}"));
+                let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let backup = path.with_extension(format!("toml.corrupt-{stamp}-{seq}"));
                 let _ = std::fs::copy(path, &backup);
                 tracing::error!("config.toml unreadable ({err:#}); copy at {}", backup.display());
                 if let Ok(cfg) = Self::load_from_path(&bak) {
@@ -313,18 +405,26 @@ impl AppConfig {
             std::fs::create_dir_all(parent)?;
         }
         let content = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = unique_tmp_path(path, "config");
         if path.is_file() {
             // Keep the previous good config so it can be restored after a bad write.
             let _ = std::fs::copy(path, path.with_extension("toml.bak"));
         }
-        {
+        let write_res = (|| -> Result<()> {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(content.as_bytes())?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
-        std::fs::rename(&tmp, path)?;
+        if let Err(err) = rename_with_retry(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -465,6 +565,7 @@ install_router_skill = false
                 install_router_skill: true,
                 guidance_mode: Some(AgentGuidanceMode::SkillAndRule),
                 connected: None,
+                config_path_override: None,
             },
         );
         per_client.agent_prefs.insert(
@@ -474,6 +575,7 @@ install_router_skill = false
                 install_router_skill: false,
                 guidance_mode: Some(AgentGuidanceMode::None),
                 connected: None,
+                config_path_override: None,
             },
         );
         assert_eq!(

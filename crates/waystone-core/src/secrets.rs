@@ -2,12 +2,31 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::waystone_data_dir;
+use crate::config::{rename_with_retry, unique_tmp_path, waystone_data_dir};
 
-/// OAuth token payload stored encrypted via Windows DPAPI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+static CORRUPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized u8.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+struct ZeroizingVec(Vec<u8>);
+
+impl Drop for ZeroizingVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// OAuth token payload stored encrypted via OS-native vault.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthTokenBundle {
     pub access_token: String,
     #[serde(default)]
@@ -26,6 +45,28 @@ pub struct OAuthTokenBundle {
     pub token_endpoint: Option<String>,
     #[serde(default)]
     pub account_label: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthTokenBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokenBundle")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_type", &self.token_type)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("scope", &self.scope)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_endpoint", &self.token_endpoint)
+            .field("account_label", &self.account_label)
+            .finish()
+    }
 }
 
 /// Windows DPAPI encrypted secret store persisted to `%APPDATA%\Waystone\secrets.bin`.
@@ -63,10 +104,16 @@ impl SecretVault {
                 Err(err) => {
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
+                        .map(|d| d.as_millis())
                         .unwrap_or(0);
-                    let corrupt = path.with_extension(format!("bin.corrupt-{stamp}"));
+                    let seq = CORRUPT_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let corrupt = path.with_extension(format!("bin.corrupt-{stamp}-{seq}"));
                     let _ = std::fs::copy(&path, &corrupt);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600));
+                    }
                     tracing::error!(
                         "Secret vault unreadable ({err:#}); saved copy to {}",
                         corrupt.display()
@@ -103,8 +150,8 @@ impl SecretVault {
         if cipher.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let plain = vault_unprotect(key_vault_path, &cipher)?;
-        let map: BTreeMap<String, String> = serde_json::from_slice(&plain).with_context(|| {
+        let plain = ZeroizingVec(vault_unprotect(key_vault_path, &cipher)?);
+        let map: BTreeMap<String, String> = serde_json::from_slice(&plain.0).with_context(|| {
             format!("Failed to parse secret vault JSON at {}", file_path.display())
         })?;
         Ok(map)
@@ -236,19 +283,30 @@ impl SecretVault {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let plain = serde_json::to_vec(map)?;
-        let cipher = vault_protect(path, &plain)?;
-        let tmp = path.with_extension("bin.tmp");
-        {
+        let plain = ZeroizingVec(serde_json::to_vec(map)?);
+        let cipher = vault_protect(path, &plain.0)?;
+        let tmp = unique_tmp_path(path, "secrets");
+        let write_res = (|| -> Result<()> {
             use std::io::Write;
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?
+            };
+            #[cfg(not(unix))]
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&cipher)?;
             f.sync_all()?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
         if path.is_file() {
             let bak = path.with_extension("bin.bak");
@@ -260,7 +318,10 @@ impl SecretVault {
                 }
             }
         }
-        std::fs::rename(&tmp, path)?;
+        if let Err(err) = rename_with_retry(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 }
@@ -365,8 +426,18 @@ fn load_or_create_key_file(vault_path: &Path) -> Result<[u8; 32]> {
     }
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
-    std::fs::write(&key_path, key)?;
-    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&key_path)?;
+        f.write_all(&key)?;
+        f.sync_all()?;
+    }
     Ok(key)
 }
 
@@ -484,9 +555,10 @@ fn vault_protect(vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
     };
     use rand::RngCore;
 
-    let key = load_or_create_unix_key(vault_path)?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
+    let mut key = load_or_create_unix_key(vault_path)?;
+    let cipher_res = Aes256Gcm::new_from_slice(&key);
+    zeroize_bytes(&mut key);
+    let cipher = cipher_res.map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
@@ -511,9 +583,10 @@ fn vault_unprotect(vault_path: &Path, cipher_bytes: &[u8]) -> Result<Vec<u8>> {
     if cipher_bytes.len() < 16 || &cipher_bytes[..4] != UNIX_VAULT_MAGIC {
         anyhow::bail!("Corrupted or unrecognized Unix secret vault format");
     }
-    let key = load_or_create_unix_key(vault_path)?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
+    let mut key = load_or_create_unix_key(vault_path)?;
+    let cipher_res = Aes256Gcm::new_from_slice(&key);
+    zeroize_bytes(&mut key);
+    let cipher = cipher_res.map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
     let nonce = Nonce::from_slice(&cipher_bytes[4..16]);
     cipher
         .decrypt(nonce, &cipher_bytes[16..])
@@ -521,13 +594,13 @@ fn vault_unprotect(vault_path: &Path, cipher_bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn vault_protect(_vault_path: &Path, plain: &[u8]) -> Result<Vec<u8>> {
-    Ok(plain.to_vec())
+fn vault_protect(_vault_path: &Path, _plain: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!("Unsupported platform: no secure secret vault backend available")
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn vault_unprotect(_vault_path: &Path, cipher: &[u8]) -> Result<Vec<u8>> {
-    Ok(cipher.to_vec())
+fn vault_unprotect(_vault_path: &Path, _cipher: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!("Unsupported platform: no secure secret vault backend available")
 }
 
 #[cfg(test)]

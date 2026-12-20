@@ -184,9 +184,83 @@ pub fn normalize_github_url(raw: &str) -> Result<SkillLinkTarget> {
     })
 }
 
+fn is_insecure_skill_urls_allowed() -> bool {
+    cfg!(test)
+        || std::env::var("WAYSTONE_ALLOW_INSECURE_SKILL_URLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+pub(crate) fn validate_remote_skill_url(raw: &str) -> Result<Url> {
+    let parsed = Url::parse(raw).context("Invalid skill URL")?;
+    let allow_insecure = is_insecure_skill_urls_allowed();
+    if !allow_insecure && parsed.scheme() != "https" {
+        anyhow::bail!("Skill URL must use https:// (got `{}`)", parsed.scheme());
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("Unsupported skill URL scheme `{}`", parsed.scheme());
+    }
+    let Some(host) = parsed.host_str() else {
+        anyhow::bail!("Skill URL missing host");
+    };
+    if !allow_insecure {
+        if host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+            anyhow::bail!("Skill URL host `{host}` is blocked by SSRF policy");
+        }
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            if is_disallowed_ip(ip) {
+                anyhow::bail!("Skill URL IP `{ip}` is blocked by SSRF policy");
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            anyhow::bail!("Response size ({cl} bytes) exceeds limit of {max_bytes} bytes");
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("Response body exceeded {max_bytes} byte limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 fn build_http_client() -> Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        if let Err(err) = validate_remote_skill_url(attempt.url().as_str()) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    });
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
+        .redirect(policy)
         .user_agent("Waystone/0.1 (Cross-Platform Skill Gateway)")
         .build()?)
 }
@@ -240,6 +314,7 @@ where
                 "link",
                 true,
                 None,
+                github_token,
             )
             .await?;
             synced.push(qname);
@@ -282,12 +357,14 @@ where
                 unchanged: 0,
                 failed: 0,
             });
+            validate_remote_skill_url(&url)?;
             let resp = client.get(&url).send().await?;
             if !resp.status().is_success() {
                 anyhow::bail!("HTTP {} fetching {}", resp.status(), url);
             }
-            let body = resp.text().await?;
-            synced = import_json_str(db, &body, &url)?;
+            let bytes = read_body_capped(resp, 5 * 1024 * 1024).await?;
+            let body = String::from_utf8(bytes).context("Catalog JSON is not valid UTF-8")?;
+            synced = import_json_catalog_str(db, &body, &format!("link:{url}"))?;
             on_progress(SkillUpdateProgress {
                 current: 1,
                 total: 1,
@@ -298,6 +375,7 @@ where
             });
         }
         SkillLinkTarget::DirectUrl { url } => {
+            validate_remote_skill_url(&url)?;
             on_progress(SkillUpdateProgress {
                 current: 0,
                 total: 1,
@@ -306,7 +384,13 @@ where
                 unchanged: 0,
                 failed: 0,
             });
-            let resp = client.get(&url).send().await?;
+            let mut req = client.get(&url);
+            if let Some(tok) = github_token {
+                if url.starts_with("https://") && is_github_url(&url) {
+                    req = req.bearer_auth(tok);
+                }
+            }
+            let resp = req.send().await?;
             if !resp.status().is_success() {
                 anyhow::bail!("HTTP {} fetching {}", resp.status(), url);
             }
@@ -321,10 +405,12 @@ where
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_lowercase();
-            let body = resp.text().await?;
+            let is_json_hint = ct.contains("json") || url.to_ascii_lowercase().ends_with(".json");
+            let bytes = read_body_capped(resp, if is_json_hint { 5 * 1024 * 1024 } else { 1024 * 1024 }).await?;
+            let body = String::from_utf8(bytes).context("Skill response is not valid UTF-8")?;
             let trimmed = body.trim_start();
             if ct.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
-                synced = import_json_str(db, &body, &url)?;
+                synced = import_json_catalog_str(db, &body, &format!("link:{url}"))?;
             } else {
                 let qname = save_and_upsert_markdown_with_files(
                     db,
@@ -447,29 +533,25 @@ pub async fn update_single_skill_with_token(
     if let Some(sp) = skill_path {
         let path = PathBuf::from(&sp);
         if path.is_file() {
-            let body = std::fs::read_to_string(&path)?;
-            let existing_files = db
-                .with_conn(|c| Database::get_skill_files(c, qualified_name))
-                .unwrap_or_default();
-            let _ = save_and_upsert_markdown_with_existing_files(
-                db,
-                &body,
-                "",
-                None,
-                plugin_id,
-                "local:reloaded",
-                available,
-                Some(qualified_name),
-                existing_files,
-            )?;
-            let freshness = db.bump_catalog_revision(None)?;
-            return Ok(SkillUpdateResult {
-                qualified_name: qualified_name.to_string(),
-                status: "updated".into(),
-                source_url: None,
-                message: "Reloaded from local SKILL.md".into(),
-                freshness,
-            });
+            if let Some(dir) = path.parent() {
+                let owner_fallback = qualified_name
+                    .split('/')
+                    .next()
+                    .unwrap_or("local");
+                let mut entry = crate::parser::parse_skill_dir(dir, owner_fallback, "local")?;
+                entry.qualified_name = qualified_name.to_string();
+                entry.plugin_id = plugin_id;
+                entry.available = available;
+                db.upsert_skill(&entry)?;
+                let freshness = db.bump_catalog_revision(None)?;
+                return Ok(SkillUpdateResult {
+                    qualified_name: qualified_name.to_string(),
+                    status: "updated".into(),
+                    source_url: None,
+                    message: "Reloaded in-place from local SKILL.md".into(),
+                    freshness,
+                });
+            }
         }
     }
 
@@ -653,6 +735,7 @@ fn is_github_url(raw_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_markdown_url(
     client: &reqwest::Client,
     db: &Database,
@@ -661,8 +744,16 @@ async fn sync_markdown_url(
     source: &str,
     available: bool,
     force_qname: Option<&str>,
+    github_token: Option<&str>,
 ) -> Result<String> {
-    let resp = client.get(fetch_url).send().await?;
+    validate_remote_skill_url(fetch_url)?;
+    let mut req = client.get(fetch_url);
+    if let Some(tok) = github_token {
+        if fetch_url.starts_with("https://") && is_github_url(fetch_url) {
+            req = req.bearer_auth(tok);
+        }
+    }
+    let resp = req.send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("HTTP {} fetching {}", resp.status(), fetch_url);
     }
@@ -671,7 +762,8 @@ async fn sync_markdown_url(
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
-    let body = resp.text().await?;
+    let bytes = read_body_capped(resp, 1024 * 1024).await?;
+    let body = String::from_utf8(bytes).context("Skill markdown is not valid UTF-8")?;
     let canonical = display_url.unwrap_or(fetch_url);
     save_and_upsert_markdown_with_files(
         db,
@@ -841,6 +933,8 @@ struct GitTreeEntry {
 #[derive(Debug, Deserialize)]
 struct GitTreeResponse {
     tree: Vec<GitTreeEntry>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[cfg(test)]
@@ -933,6 +1027,11 @@ where
         anyhow::bail!("GitHub Git Trees API HTTP {} for {}", tree_resp.status(), tree_url);
     }
     let tree_data: GitTreeResponse = tree_resp.json().await?;
+    if tree_data.truncated {
+        tracing::warn!(
+            "GitHub Trees API response for `{owner}/{repo}` was truncated; some skills or sibling files may be omitted."
+        );
+    }
 
     let prefix = path.trim_matches('/');
     let prefix_slash = if prefix.is_empty() {
@@ -1087,24 +1186,30 @@ struct RemoteJsonSkill {
     source_url: Option<String>,
 }
 
-fn import_json_str(db: &Database, raw: &str, catalog_url: &str) -> Result<Vec<String>> {
+/// Shared JSON skill catalog importer used by both remote skill links and local `import_json_catalog`.
+pub fn import_json_catalog_str(db: &Database, raw: &str, source_name: &str) -> Result<Vec<String>> {
+    const MAX_CATALOG_ITEMS: usize = 500;
     let val: serde_json::Value = serde_json::from_str(raw)?;
     let arr = if val.is_array() {
         serde_json::from_value::<Vec<RemoteJsonSkill>>(val)?
     } else if let Some(skills_val) = val.get("skills").cloned() {
         serde_json::from_value::<Vec<RemoteJsonSkill>>(skills_val)?
     } else {
-        anyhow::bail!("Remote JSON must be an array or an object with a `skills` array");
+        anyhow::bail!("Catalog JSON must be an array or an object with a `skills` array");
     };
 
     let mut synced = Vec::new();
-    for item in arr {
+    for item in arr.into_iter().take(MAX_CATALOG_ITEMS) {
+        let name = item.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
         let owner = item
             .owner
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("remote")
+            .unwrap_or(if source_name.starts_with("import:") { "community" } else { "remote" })
             .to_string();
         let qname = item
             .qualified_name
@@ -1112,30 +1217,50 @@ fn import_json_str(db: &Database, raw: &str, catalog_url: &str) -> Result<Vec<St
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{owner}/{}", item.name));
+            .unwrap_or_else(|| format!("{owner}/{name}"));
+        let tags: Vec<String> = item
+            .tags
+            .into_iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let source_url = item
+            .source_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && validate_remote_skill_url(u).is_ok());
 
         let entry = SkillIndexEntry {
             qualified_name: qname.clone(),
-            name: item.name,
+            name,
             owner,
             description: item.description,
             category: item.category.filter(|c| !c.trim().is_empty()),
-            tags: item.tags,
+            tags,
             version: item.version,
             license: item.license,
             plugin_id: None,
-            source: format!("link:{catalog_url}"),
-            source_url: item.source_url.filter(|u| !u.trim().is_empty()),
+            source: source_name.to_string(),
+            source_url,
             etag: None,
             skill_path: None,
             inline_content: item.content,
             available: true,
             files: Vec::<SkillFileEntry>::new(),
+            requires_plugins: Vec::new(),
+            requires_tools: Vec::new(),
+            homepage_url: None,
+            pinned_commit: None,
         };
         db.upsert_skill(&entry)?;
         synced.push(qname);
     }
     Ok(synced)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn import_json_str(db: &Database, raw: &str, catalog_url: &str) -> Result<Vec<String>> {
+    import_json_catalog_str(db, raw, &format!("link:{catalog_url}"))
 }
 
 fn sanitize_segment(s: &str) -> String {

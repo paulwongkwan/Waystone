@@ -1,3 +1,9 @@
+pub mod approval;
+pub mod ctx;
+pub mod doctor;
+pub mod helpers;
+pub mod settings_ext;
+
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -3440,6 +3446,15 @@ pub fn run_gui(
         );
         timer
     };
+
+    let gui_ctx = ctx::GuiContext {
+        gateway: Arc::clone(&gateway),
+        rt: rt_handle.clone(),
+        ui_weak: ui.as_weak(),
+    };
+    doctor::wire_doctor_callbacks(&ui, gui_ctx.clone());
+    approval::wire_approval_callbacks(&ui, gui_ctx.clone());
+    settings_ext::wire_extended_callbacks(&ui, gui_ctx);
 
     if !start_minimized {
         ui.show()?;

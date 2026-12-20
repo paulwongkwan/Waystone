@@ -7,8 +7,10 @@ use crate::model::{
     ElementRecord, ImageMeta, Rect, ReturnStateMode, TextLimit, WindowInfo,
 };
 use crate::overlay_render::AnnotationShape;
+use crate::safety::SafetyMode;
 use crate::session::SessionStore;
 
+pub mod common;
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "macos")]
@@ -22,8 +24,10 @@ pub struct DesktopConfig {
     pub default_max_image_edge: u32,
     pub default_return_state: ReturnStateMode,
     pub safety_gate: bool,
+    pub safety_mode: SafetyMode,
     pub verify_visual_patch: bool,
     pub skip_post_sleep: bool,
+    pub sensitive_app_denylist: Vec<String>,
 }
 
 impl Default for DesktopConfig {
@@ -40,15 +44,35 @@ impl DesktopConfig {
         let max_edge = env_u32(env_map, "WAYSTONE_DESKTOP_MAX_IMAGE_EDGE")
             .filter(|&v| v >= 256)
             .unwrap_or(DEFAULT_MAX_IMAGE_EDGE);
-        let safety_gate = env_flag_opt(env_map, "WAYSTONE_DESKTOP_SAFETY_GATE").unwrap_or(false);
-        let verify_visual_patch = env_flag_opt(env_map, "WAYSTONE_DESKTOP_VERIFY_PATCH").unwrap_or(safety_gate);
+        let legacy_gate = env_flag_opt(env_map, "WAYSTONE_DESKTOP_SAFETY_GATE");
+        let mode_raw = env_map
+            .get("WAYSTONE_DESKTOP_SAFETY_MODE")
+            .cloned()
+            .or_else(|| std::env::var("WAYSTONE_DESKTOP_SAFETY_MODE").ok());
+        let safety_mode = SafetyMode::parse(mode_raw.as_deref(), legacy_gate);
+        let safety_gate = safety_mode.is_strict();
+        let verify_visual_patch =
+            env_flag_opt(env_map, "WAYSTONE_DESKTOP_VERIFY_PATCH").unwrap_or(safety_gate);
+        let sensitive_app_denylist = env_map
+            .get("WAYSTONE_DESKTOP_SENSITIVE_APPS")
+            .cloned()
+            .or_else(|| std::env::var("WAYSTONE_DESKTOP_SENSITIVE_APPS").ok())
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             allow_global_input: allow_global,
             default_max_image_edge: max_edge,
             default_return_state: ReturnStateMode::Ax,
             safety_gate,
+            safety_mode,
             verify_visual_patch,
             skip_post_sleep: false,
+            sensitive_app_denylist,
         }
     }
 }
@@ -92,6 +116,8 @@ pub struct GetStateParams {
     pub only_if_changed: bool,
     pub private_window_only: bool,
     pub interactive_only: bool,
+    pub include_ocr: bool,
+    pub diff_crop: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -127,11 +153,25 @@ pub struct ScreenCapture {
 pub struct MoveWindowParams {
     pub app: String,
     pub window_id: Option<i64>,
-    pub x: i32,
-    pub y: i32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
     pub width: Option<i32>,
     pub height: Option<i32>,
     pub display: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManageWindowParams {
+    pub app: String,
+    pub window_id: Option<i64>,
+    pub action: String,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipboardParams {
+    pub action: String,
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -608,6 +648,45 @@ pub fn annotate_screen(
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (params, session);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn manage_window(
+    params: &ManageWindowParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ActionReceipt, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::manage_window(params, cfg, session);
+    #[cfg(target_os = "macos")]
+    return macos::manage_window(params, cfg, session);
+    #[cfg(target_os = "linux")]
+    return linux::manage_window(params, cfg, session);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (params, cfg, session);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn clipboard_op(
+    params: &ClipboardParams,
+    cfg: &DesktopConfig,
+) -> Result<String, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::clipboard_op(params, cfg);
+    #[cfg(target_os = "macos")]
+    return macos::clipboard_op(params, cfg);
+    #[cfg(target_os = "linux")]
+    return linux::clipboard_op(params, cfg);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (params, cfg);
         Err(DesktopError::not_supported(
             "Desktop Pilot is not supported on this OS",
         ))

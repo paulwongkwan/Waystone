@@ -22,6 +22,7 @@ pub enum ProjectionTarget {
     Kiro,
     Hermes,
     PiAgent,
+    Amp,
 }
 
 fn hermes_home_dir() -> PathBuf {
@@ -60,6 +61,7 @@ impl ProjectionTarget {
             Self::Kiro,
             Self::Hermes,
             Self::PiAgent,
+            Self::Amp,
         ]
     }
 
@@ -77,6 +79,7 @@ impl ProjectionTarget {
             Self::Kiro => "kiro",
             Self::Hermes => "hermes",
             Self::PiAgent => "pi-agent",
+            Self::Amp => "amp",
         }
     }
 
@@ -94,6 +97,7 @@ impl ProjectionTarget {
             Self::Kiro => "Kiro",
             Self::Hermes => "Hermes",
             Self::PiAgent => "Pi Agent",
+            Self::Amp => "Amp",
         }
     }
 
@@ -111,25 +115,30 @@ impl ProjectionTarget {
             "kiro" => Some(Self::Kiro),
             "hermes" | "hermes-agent" => Some(Self::Hermes),
             "pi-agent" | "pi" => Some(Self::PiAgent),
+            "amp" => Some(Self::Amp),
             _ => None,
         }
     }
 
     pub fn default_base_dir(self) -> PathBuf {
         let home = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
         match self {
             Self::ClaudeCode => home.join(".claude").join("skills"),
             Self::Antigravity => home.join(".gemini").join("config").join("skills"),
             Self::Agents => home.join(".agents").join("skills"),
             Self::Cursor => home.join(".cursor").join("skills"),
             Self::GeminiCli => home.join(".gemini").join("skills"),
-            Self::OpenCode => home.join(".config").join("opencode").join("skills"),
+            Self::OpenCode => xdg_cfg.join("opencode").join("skills"),
             Self::QwenCode => home.join(".qwen").join("skills"),
             Self::CopilotCli => home.join(".copilot").join("skills"),
             Self::RooCode => home.join(".roo").join("skills"),
             Self::Kiro => home.join(".kiro").join("skills"),
             Self::Hermes => hermes_home_dir().join("skills"),
             Self::PiAgent => home.join(".pi").join("agent").join("skills"),
+            Self::Amp => xdg_cfg.join("amp").join("skills"),
         }
     }
 
@@ -137,19 +146,23 @@ impl ProjectionTarget {
     /// avoiding phantom dot-directories for uninstalled tools.
     pub fn is_agent_present(self) -> bool {
         let home = waystone_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
         match self {
             Self::ClaudeCode => home.join(".claude").is_dir(),
             Self::Antigravity => home.join(".gemini").join("config").is_dir(),
             Self::Agents => home.join(".agents").is_dir(),
             Self::Cursor => home.join(".cursor").is_dir(),
             Self::GeminiCli => home.join(".gemini").join("settings.json").is_file(),
-            Self::OpenCode => home.join(".config").join("opencode").is_dir(),
+            Self::OpenCode => xdg_cfg.join("opencode").is_dir(),
             Self::QwenCode => home.join(".qwen").is_dir(),
             Self::CopilotCli => home.join(".copilot").is_dir(),
             Self::RooCode => home.join(".roo").is_dir(),
             Self::Kiro => home.join(".kiro").is_dir(),
             Self::Hermes => hermes_home_dir().is_dir(),
             Self::PiAgent => home.join(".pi").join("agent").is_dir(),
+            Self::Amp => xdg_cfg.join("amp").is_dir(),
         }
     }
 }
@@ -171,10 +184,21 @@ fn sanitize_skill_dir_name(qualified_name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_matches('.').trim();
-    if trimmed.is_empty() {
+    let base = if trimmed.is_empty() {
         "skill".to_string()
     } else {
         trimmed.to_string()
+    };
+    let upper = base.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        format!("skill-{base}")
+    } else {
+        base
     }
 }
 
@@ -204,24 +228,47 @@ pub fn project_skill_to_dir(
         .context("Skill content unavailable for projection")?;
 
     let dir_name = sanitize_skill_dir_name(&detail.qualified_name);
-    let dest_dir = base_dir.join(&dir_name);
-    let marker_path = dest_dir.join(MARKER_FILE);
-    if dest_dir.exists() && !marker_path.exists() {
-        anyhow::bail!(
-            "Refusing to overwrite unmanaged skill directory `{}`",
-            dest_dir.display()
-        );
+    let mut dest_dir = base_dir.join(&dir_name);
+    let mut marker_path = dest_dir.join(MARKER_FILE);
+    if dest_dir.exists() {
+        let meta = std::fs::symlink_metadata(&dest_dir)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("Refusing to project into symlink `{}`", dest_dir.display());
+        }
+        if !marker_path.exists() {
+            anyhow::bail!(
+                "Refusing to overwrite unmanaged skill directory `{}`",
+                dest_dir.display()
+            );
+        }
+        // Check if marker belongs to a different owner's colliding short name
+        let marker_owner_mismatch = std::fs::read_to_string(&marker_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("qualifiedName").and_then(|q| q.as_str()).map(ToString::to_string))
+            .is_some_and(|qn| qn != detail.qualified_name);
+        if marker_owner_mismatch {
+            let disambig = sanitize_skill_dir_name(&detail.qualified_name.replace('/', "--"));
+            dest_dir = base_dir.join(disambig);
+            marker_path = dest_dir.join(MARKER_FILE);
+            if dest_dir.exists() && !marker_path.exists() {
+                anyhow::bail!(
+                    "Refusing to overwrite unmanaged skill directory `{}`",
+                    dest_dir.display()
+                );
+            }
+        }
     }
 
-    let mut file_blobs: Vec<(String, String)> = Vec::new();
+    let mut file_blobs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     for f in &detail.files {
-        if let Ok(Some(text)) = catalog.read_skill_file(&detail.qualified_name, &f.rel_path) {
+        if let Ok(Some(bytes)) = catalog.read_skill_file_bytes(&detail.qualified_name, &f.rel_path) {
             let rel_clean = f.rel_path.replace('\\', "/");
             hasher.update(rel_clean.as_bytes());
-            hasher.update(text.as_bytes());
-            file_blobs.push((rel_clean, text));
+            hasher.update(&bytes);
+            file_blobs.push((rel_clean, bytes));
         }
     }
 
@@ -249,12 +296,12 @@ pub fn project_skill_to_dir(
         std::fs::create_dir_all(&dest_dir)?;
         std::fs::write(dest_dir.join("SKILL.md"), content)?;
 
-        for (rel_clean, text) in &file_blobs {
+        for (rel_clean, bytes) in &file_blobs {
             let file_dest = dest_dir.join(rel_clean);
             if let Some(parent) = file_dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&file_dest, text.as_bytes())?;
+            std::fs::write(&file_dest, bytes)?;
         }
 
         let marker = serde_json::json!({
@@ -378,8 +425,16 @@ pub fn unproject_skill_from_target(
         .find(|p| p.target == target.as_str());
     if let Some(rec) = existing {
         let dest_dir = PathBuf::from(&rec.projected_path);
-        if dest_dir.join(MARKER_FILE).exists() {
-            let _ = std::fs::remove_dir_all(&dest_dir);
+        let marker_path = dest_dir.join(MARKER_FILE);
+        if marker_path.exists() {
+            let owned = std::fs::read_to_string(&marker_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("qualifiedName").and_then(|q| q.as_str()).map(ToString::to_string))
+                .is_none_or(|qn| qn == qualified_name);
+            if owned {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+            }
         }
         return db.delete_skill_projection(qualified_name, target.as_str());
     }
@@ -481,6 +536,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec1.projected_hash, rec2.projected_hash);
-        assert_eq!(ProjectionTarget::all().len(), 12);
+        assert_eq!(ProjectionTarget::all().len(), 13);
     }
 }

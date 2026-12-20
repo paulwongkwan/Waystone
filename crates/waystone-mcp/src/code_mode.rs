@@ -4,14 +4,17 @@ use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Function
 use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
-use crate::gateway::{is_write_or_destructive_tool, McpGateway};
+use crate::gateway::McpGateway;
 use crate::protocol::McpCallToolResult;
 use crate::scratchpad::LARGE_RESULT_THRESHOLD_CHARS;
 use crate::ts_schema::SchemaFormat;
+
+static CODE_MODE_SEM: Semaphore = Semaphore::const_new(4);
 
 /// Resource and safety limits for a single `call_tool({ code })` QuickJS isolate run.
 #[derive(Debug, Clone)]
@@ -195,116 +198,157 @@ pub fn unwrap_tool_result_for_js(out: McpCallToolResult) -> std::result::Result<
 }
 
 const JS_PRELUDE: &str = r#"
-const __unwrap = (raw) => {
-  const parsed = JSON.parse(raw);
-  if (parsed && typeof parsed.err === "string") {
-    throw new Error(parsed.err);
-  }
-  return parsed ? parsed.ok : null;
-};
+(() => {
+  const __parse = JSON.parse;
+  const __stringify = JSON.stringify;
+  const __wsCall = globalThis.__ws_call;
+  const __wsSearch = globalThis.__ws_search;
+  const __wsLoadSkill = globalThis.__ws_load_skill;
+  const __wsReadResult = globalThis.__ws_read_result;
+  const __wsSaveVar = globalThis.__ws_save_var;
+  const __wsGetVar = globalThis.__ws_get_var;
+  const __wsDeleteVar = globalThis.__ws_delete_var;
+  const __wsListVars = globalThis.__ws_list_vars;
+  const __wsLog = globalThis.__ws_log;
 
-globalThis.call = async (name, args = {}) => {
-  if (typeof name !== "string" || !name.trim()) {
-    throw new Error("call(name, args): `name` must be a non-empty string");
-  }
-  const raw = await __ws_call(name, JSON.stringify(args ?? {}));
-  return __unwrap(raw);
-};
+  delete globalThis.__ws_call;
+  delete globalThis.__ws_search;
+  delete globalThis.__ws_load_skill;
+  delete globalThis.__ws_read_result;
+  delete globalThis.__ws_save_var;
+  delete globalThis.__ws_get_var;
+  delete globalThis.__ws_delete_var;
+  delete globalThis.__ws_list_vars;
+  delete globalThis.__ws_log;
 
-globalThis.search = async (query = "", opts = {}) => {
-  const o = opts && typeof opts === "object" ? opts : {};
-  const raw = await __ws_search(
-    String(query ?? ""),
-    typeof o.plugin === "string" ? o.plugin : "",
-    typeof o.kind === "string" ? o.kind : "all",
-    typeof o.limit === "number" ? Math.trunc(o.limit) : 10
-  );
-  return __unwrap(raw);
-};
+  const __unwrap = (raw) => {
+    const parsed = __parse(raw);
+    if (parsed && typeof parsed.err === "string") {
+      throw new Error(parsed.err);
+    }
+    return parsed ? parsed.ok : null;
+  };
 
-globalThis.loadSkill = async (qualifiedName, includeFiles = false) => {
-  if (typeof qualifiedName !== "string" || !qualifiedName.trim()) {
-    throw new Error("loadSkill(name): `qualifiedName` must be a non-empty string");
-  }
-  const raw = await __ws_load_skill(qualifiedName, Boolean(includeFiles));
-  return __unwrap(raw);
-};
+  globalThis.call = async (name, args = {}) => {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new Error("call(name, args): `name` must be a non-empty string");
+    }
+    const raw = await __wsCall(name, __stringify(args ?? {}));
+    return __unwrap(raw);
+  };
 
-globalThis.readResult = async (resultId) => {
-  if (typeof resultId !== "string" || !resultId.trim()) {
-    throw new Error("readResult(id): `resultId` must be a non-empty string");
-  }
-  const raw = await __ws_read_result(resultId);
-  return __unwrap(raw);
-};
+  globalThis.search = async (query = "", opts = {}) => {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const raw = await __wsSearch(
+      String(query ?? ""),
+      typeof o.plugin === "string" ? o.plugin : "",
+      typeof o.kind === "string" ? o.kind : "all",
+      typeof o.limit === "number" ? Math.trunc(o.limit) : 10
+    );
+    return __unwrap(raw);
+  };
 
-globalThis.saveVar = async (key, value) => {
-  if (typeof key !== "string" || !key.trim()) {
-    throw new Error("saveVar(key, value): `key` must be a non-empty string");
-  }
-  const raw = await __ws_save_var(key, JSON.stringify(value === undefined ? null : value));
-  return __unwrap(raw);
-};
+  globalThis.loadSkill = async (qualifiedName, includeFiles = false) => {
+    if (typeof qualifiedName !== "string" || !qualifiedName.trim()) {
+      throw new Error("loadSkill(name): `qualifiedName` must be a non-empty string");
+    }
+    const raw = await __wsLoadSkill(qualifiedName, Boolean(includeFiles));
+    return __unwrap(raw);
+  };
 
-globalThis.getVar = async (key) => {
-  if (typeof key !== "string" || !key.trim()) {
-    throw new Error("getVar(key): `key` must be a non-empty string");
-  }
-  const raw = await __ws_get_var(key);
-  return __unwrap(raw);
-};
+  globalThis.readResult = async (resultId) => {
+    if (typeof resultId !== "string" || !resultId.trim()) {
+      throw new Error("readResult(id): `resultId` must be a non-empty string");
+    }
+    const raw = await __wsReadResult(resultId);
+    return __unwrap(raw);
+  };
 
-globalThis.deleteVar = async (key) => {
-  if (typeof key !== "string" || !key.trim()) {
-    throw new Error("deleteVar(key): `key` must be a non-empty string");
-  }
-  const raw = await __ws_delete_var(key);
-  return __unwrap(raw);
-};
+  globalThis.saveVar = async (key, value) => {
+    if (typeof key !== "string" || !key.trim()) {
+      throw new Error("saveVar(key, value): `key` must be a non-empty string");
+    }
+    const raw = await __wsSaveVar(key, __stringify(value === undefined ? null : value));
+    return __unwrap(raw);
+  };
 
-globalThis.listVars = async () => {
-  const raw = await __ws_list_vars();
-  return __unwrap(raw);
-};
+  globalThis.getVar = async (key) => {
+    if (typeof key !== "string" || !key.trim()) {
+      throw new Error("getVar(key): `key` must be a non-empty string");
+    }
+    const raw = await __wsGetVar(key);
+    return __unwrap(raw);
+  };
 
-globalThis.mcp = {
-  call: globalThis.call,
-  search: globalThis.search,
-  loadSkill: globalThis.loadSkill,
-  readResult: globalThis.readResult,
-  saveVar: globalThis.saveVar,
-  getVar: globalThis.getVar,
-  deleteVar: globalThis.deleteVar,
-  listVars: globalThis.listVars,
-};
+  globalThis.deleteVar = async (key) => {
+    if (typeof key !== "string" || !key.trim()) {
+      throw new Error("deleteVar(key): `key` must be a non-empty string");
+    }
+    const raw = await __wsDeleteVar(key);
+    return __unwrap(raw);
+  };
 
-const __fmt = (args) => args.map((a) => {
-  if (typeof a === "string") return a;
-  try { return JSON.stringify(a); } catch (_) { return String(a); }
-}).join(" ");
+  globalThis.listVars = async () => {
+    const raw = await __wsListVars();
+    return __unwrap(raw);
+  };
 
-globalThis.console = {
-  log: (...args) => __ws_log(__fmt(args)),
-  info: (...args) => __ws_log(__fmt(args)),
-  warn: (...args) => __ws_log("[warn] " + __fmt(args)),
-  error: (...args) => __ws_log("[error] " + __fmt(args)),
-};
+  globalThis.mcp = {
+    call: globalThis.call,
+    search: globalThis.search,
+    loadSkill: globalThis.loadSkill,
+    readResult: globalThis.readResult,
+    saveVar: globalThis.saveVar,
+    getVar: globalThis.getVar,
+    deleteVar: globalThis.deleteVar,
+    listVars: globalThis.listVars,
+  };
+
+  const __fmt = (args) => args.map((a) => {
+    if (typeof a === "string") return a;
+    try { return __stringify(a); } catch (_) { return String(a); }
+  }).join(" ");
+
+  globalThis.console = {
+    log: (...args) => __wsLog(__fmt(args)),
+    info: (...args) => __wsLog(__fmt(args)),
+    warn: (...args) => __wsLog("[warn] " + __fmt(args)),
+    error: (...args) => __wsLog("[error] " + __fmt(args)),
+  };
+})();
 "#;
 
 impl McpGateway {
     /// Executes a sandboxed JavaScript snippet in QuickJS with access to `call`, `search`,
     /// `loadSkill`, `readResult`, and `console.log`, enforcing memory, timeout, and call caps.
     pub async fn execute_code(&self, code: &str, limits: CodeExecLimits) -> McpCallToolResult {
+        self.execute_code_in_session("default", code, limits, None)
+            .await
+    }
+
+    pub async fn execute_code_in_session(
+        &self,
+        session_id: &str,
+        code: &str,
+        limits: CodeExecLimits,
+        external_cancel: Option<Arc<AtomicBool>>,
+    ) -> McpCallToolResult {
         let start = Instant::now();
         if code.trim().is_empty() {
             return McpCallToolResult::error("Missing `code` for Code Mode execution.");
         }
+
+        let Ok(_permit) = CODE_MODE_SEM.acquire().await else {
+            return McpCallToolResult::error("Code Mode isolate semaphore closed.");
+        };
 
         let (req_tx, mut req_rx) = mpsc::channel::<HostOp>(32);
         let logs = Arc::new(Mutex::new(LogBuffer::default()));
         let logs_for_js = Arc::clone(&logs);
         let code_owned = code.to_string();
         let limits_for_js = limits.clone();
+        let cancel_flag = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let cancel_for_js = Arc::clone(&cancel_flag);
 
         let (done_tx, done_rx) = oneshot::channel::<std::result::Result<String, String>>();
         if let Err(e) = std::thread::Builder::new()
@@ -317,7 +361,13 @@ impl McpGateway {
                     let _ = done_tx.send(Err("Failed to create QuickJS Tokio runtime".into()));
                     return;
                 };
-                let res = rt.block_on(run_js_isolate(code_owned, limits_for_js, req_tx, logs_for_js));
+                let res = rt.block_on(run_js_isolate(
+                    code_owned,
+                    limits_for_js,
+                    req_tx,
+                    logs_for_js,
+                    cancel_for_js,
+                ));
                 let _ = done_tx.send(res);
             })
         {
@@ -361,10 +411,7 @@ impl McpGateway {
                                     )));
                                     continue;
                                 }
-                                let is_write = self
-                                    .resolve_tool_target(&name)
-                                    .map(|(_, t)| is_write_or_destructive_tool(&t))
-                                    .unwrap_or_else(|_| is_write_or_destructive_tool(&name));
+                                let is_write = self.is_tool_mutating(&name);
                                 if is_write && write_calls_used >= limits.max_write_calls {
                                     let _ = reply.send(Err(format!(
                                         "Code Mode exceeded max mutating/write tool calls limit ({}).",
@@ -423,7 +470,7 @@ impl McpGateway {
                                 let _ = reply.send(unwrap_tool_result_for_js(out));
                             }
                             HostOp::ReadResult { id, reply } => {
-                                let res = match self.scratchpad().get(&id) {
+                                let res = match self.scratchpad().get_for_session(session_id, &id) {
                                     Some((raw_text, parsed_json)) => {
                                         Ok(parsed_json.unwrap_or(Value::String(raw_text)))
                                     }
@@ -436,20 +483,23 @@ impl McpGateway {
                             HostOp::SaveVar { key, value, reply } => {
                                 let res = self
                                     .scratchpad()
-                                    .set_var(&key, value)
+                                    .set_var_for_session(session_id, &key, value)
                                     .map(|()| Value::Bool(true));
                                 let _ = reply.send(res);
                             }
                             HostOp::GetVar { key, reply } => {
-                                let val = self.scratchpad().get_var(&key).unwrap_or(Value::Null);
+                                let val = self
+                                    .scratchpad()
+                                    .get_var_for_session(session_id, &key)
+                                    .unwrap_or(Value::Null);
                                 let _ = reply.send(Ok(val));
                             }
                             HostOp::DeleteVar { key, reply } => {
-                                let removed = self.scratchpad().delete_var(&key);
+                                let removed = self.scratchpad().delete_var_for_session(session_id, &key);
                                 let _ = reply.send(Ok(Value::Bool(removed)));
                             }
                             HostOp::ListVars { reply } => {
-                                let keys = self.scratchpad().list_vars();
+                                let keys = self.scratchpad().list_vars_for_session(session_id);
                                 let _ = reply.send(Ok(json!(keys)));
                             }
                         }
@@ -464,6 +514,9 @@ impl McpGateway {
             js_res
         })
         .await;
+        if outcome.is_err() {
+            cancel_flag.store(true, Ordering::Relaxed);
+        }
 
         let ms = start.elapsed().as_millis() as i64;
         let captured_logs = logs
@@ -550,14 +603,17 @@ async fn run_js_isolate(
     limits: CodeExecLimits,
     req_tx: mpsc::Sender<HostOp>,
     logs: Arc<Mutex<LogBuffer>>,
+    cancel_flag: Arc<AtomicBool>,
 ) -> std::result::Result<String, String> {
     let rt = AsyncRuntime::new().map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
     rt.set_memory_limit(limits.memory_limit_bytes).await;
     rt.set_max_stack_size(limits.max_stack_size_bytes).await;
 
     let deadline = Instant::now() + limits.timeout;
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)))
-        .await;
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        cancel_flag.load(Ordering::Relaxed) || Instant::now() >= deadline
+    })))
+    .await;
 
     let ctx = AsyncContext::full(&rt)
         .await
@@ -578,8 +634,14 @@ async fn run_js_isolate(
                 Async(move |name: String, args_json: String| {
                     let tx = tx_call.clone();
                     async move {
-                        let arguments: Value =
-                            serde_json::from_str(&args_json).unwrap_or_else(|_| json!({}));
+                        let arguments: Value = match serde_json::from_str(&args_json) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return Ok::<_, rquickjs::Error>(encode_tagged_result(Err(
+                                    format!("Invalid arguments JSON for `{name}`: {e}"),
+                                )));
+                            }
+                        };
                         let (reply_tx, reply_rx) = oneshot::channel();
                         if tx
                             .send(HostOp::CallTool {

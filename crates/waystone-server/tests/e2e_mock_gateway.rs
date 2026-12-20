@@ -449,6 +449,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     std::fs::create_dir_all(&data_dir).unwrap();
     // Isolate config writes from real %APPDATA%\Waystone
     std::env::set_var("WAYSTONE_DATA_DIR", &data_dir);
+    std::env::set_var("WAYSTONE_ALLOW_INSECURE_SKILL_URLS", "1");
 
     let mock_stdio_script = temp.path().join("mock_stdio_mcp.py");
     std::fs::write(&mock_stdio_script, MOCK_STDIO_PY).unwrap();
@@ -475,6 +476,8 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     let mut cfg = AppConfig {
         port: 0,
         watched_skill_dirs: vec![],
+        allow_agent_custom_plugins: true,
+        allow_private_remote_mcp: true,
         ..Default::default()
     };
     cfg.plugins.insert(

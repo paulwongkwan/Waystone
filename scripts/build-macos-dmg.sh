@@ -14,7 +14,7 @@ cd "$REPO_ROOT"
 
 echo "Building Waystone ($VERSION) for $TARGET..."
 rustup target add "$TARGET" >/dev/null 2>&1 || true
-cargo build --release --target "$TARGET"
+WAYSTONE_RELEASE_VERSION="$VERSION" cargo build --release --target "$TARGET"
 
 BIN_PATH="$REPO_ROOT/target/$TARGET/release/waystone"
 if [[ ! -f "$BIN_PATH" ]]; then

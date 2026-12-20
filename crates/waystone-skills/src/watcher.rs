@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -160,83 +159,19 @@ fn scan_dir_recursive(
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct ImportedSkillItem {
-    #[serde(alias = "qualifiedName")]
-    qualified_name: Option<String>,
-    name: String,
-    owner: Option<String>,
-    description: String,
-    category: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    version: Option<String>,
-    license: Option<String>,
-    content: Option<String>,
-    #[serde(default, alias = "sourceUrl", alias = "url")]
-    source_url: Option<String>,
-}
-
 /// Imports an external JSON array (or `{ "skills": [...] }`) catalog into SQLite.
 pub fn import_json_catalog(db: &Database, path: &Path) -> Result<usize> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read catalog JSON {}", path.display()))?;
-    let val: serde_json::Value = serde_json::from_str(&raw)?;
-    let arr = if val.is_array() {
-        serde_json::from_value::<Vec<ImportedSkillItem>>(val)?
-    } else if let Some(skills_val) = val.get("skills").cloned() {
-        serde_json::from_value::<Vec<ImportedSkillItem>>(skills_val)?
-    } else {
-        anyhow::bail!("Catalog JSON must be an array or an object with a `skills` array");
-    };
-
     let source_name = format!(
         "import:{}",
         path.file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("catalog.json")
     );
-    let mut count = 0usize;
-    for item in arr {
-        let owner = item
-            .owner
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("community")
-            .to_string();
-        let qname = item
-            .qualified_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{owner}/{}", item.name));
-
-        let entry = SkillIndexEntry {
-            qualified_name: qname,
-            name: item.name,
-            owner,
-            description: item.description,
-            category: item.category.filter(|c| !c.trim().is_empty()),
-            tags: item.tags,
-            version: item.version,
-            license: item.license,
-            plugin_id: None,
-            source: source_name.clone(),
-            source_url: item.source_url.filter(|u| !u.trim().is_empty()),
-            etag: None,
-            skill_path: None,
-            inline_content: item.content,
-            available: true,
-            files: Vec::new(),
-        };
-        db.upsert_skill(&entry)?;
-        count += 1;
-    }
-
+    let synced = crate::links::import_json_catalog_str(db, &raw, &source_name)?;
     db.bump_catalog_revision(None)?;
-    Ok(count)
+    Ok(synced.len())
 }
 
 /// Starts a low-overhead filesystem watcher thread that re-syncs watched skill directories on changes
@@ -279,10 +214,39 @@ pub fn start_skill_watcher_with_callback(
         .spawn(move || {
             loop {
                 match rx.recv() {
-                    Ok(Ok(_ev)) => {
-                        // Debounce rapid bursts of file events.
-                        while rx.recv_timeout(Duration::from_millis(350)).is_ok() {}
-                        let snapshot = dirs_bg.read().unwrap().clone();
+                    Ok(Ok(ev)) => {
+                        if matches!(ev.kind, notify::EventKind::Access(_)) {
+                            continue;
+                        }
+                        let is_ignored = ev.paths.iter().all(|p| {
+                            p.components().any(|c| {
+                                let s = c.as_os_str().to_string_lossy();
+                                matches!(
+                                    s.as_ref(),
+                                    ".git"
+                                        | "node_modules"
+                                        | "target"
+                                        | "dist"
+                                        | "build"
+                                        | "__pycache__"
+                                        | "venv"
+                                        | "vendor"
+                                        | ".waystone-managed.json"
+                                        | "waystone-gateway"
+                                )
+                            })
+                        });
+                        if is_ignored && !ev.paths.is_empty() {
+                            continue;
+                        }
+                        // Debounce rapid bursts of file events, capped at 2s total wait.
+                        let debounce_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        while std::time::Instant::now() < debounce_deadline {
+                            if rx.recv_timeout(Duration::from_millis(350)).is_err() {
+                                break;
+                            }
+                        }
+                        let snapshot = dirs_bg.read().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Err(err) = sync_skill_directories(&db, &snapshot) {
                             tracing::warn!("Skill resync error: {err}");
                         }
@@ -358,6 +322,10 @@ mod tests {
             inline_content: None,
             available: true,
             files: vec![],
+            requires_plugins: vec![],
+            requires_tools: vec![],
+            homepage_url: None,
+            pinned_commit: None,
         })
         .unwrap();
 

@@ -1,0 +1,1503 @@
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use crate::backend::{self, AnnotateAction, AnnotateParams, AnnotationItem, CaptureScreenParams, ClickParams, ClipboardParams, DesktopConfig, DragParams, FocusWindowParams, GetStateParams, HoverParams, ManageWindowParams, MoveWindowParams, PressKeyParams, QueryParams, ScrollParams, SecondaryActionParams, SetValueParams, TypeTextParams};
+use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_BYTES};
+use crate::model::{format_snapshot_header, ActionReceipt, CoordSpace, DeliveryStatus, DesktopContent, DesktopError, DesktopToolResult, Rect, ReturnStateMode, TextLimit};
+use crate::overlay_render::AnnotationShape;
+use crate::session::SessionStore;
+use super::{parse::*, trace, worker::run_desktop_blocking, batch::execute_batch_actions};
+pub(super) fn snapshot_to_result(
+    snap: crate::model::AppSnapshot,
+    extra_prefix: Option<&ActionReceipt>,
+) -> DesktopToolResult {
+    let mut text = String::new();
+    if let Some(r) = extra_prefix {
+        text.push_str(&r.message);
+        text.push_str("\n\n");
+    }
+    text.push_str(&format_snapshot_header(&snap));
+
+    let mut content = vec![DesktopContent::Text(text)];
+    if let Some(b64) = snap.screenshot_base64 {
+        let mime_type = snap
+            .image_meta
+            .as_ref()
+            .map(|m| m.mime_type.clone())
+            .unwrap_or_else(|| "image/jpeg".to_string());
+        content.push(DesktopContent::Image {
+            data: b64,
+            mime_type,
+        });
+    }
+
+    let structured = extra_prefix.map(|r| {
+        json!({
+            "delivery": r.delivery,
+            "via": r.via,
+            "window_id": r.window_id,
+        })
+    });
+
+    DesktopToolResult {
+        content,
+        is_error: false,
+        structured_content: structured,
+    }
+}
+
+pub(super) async fn finish_action(
+    app: String,
+    action_sig: String,
+    mut receipt: ActionReceipt,
+    mode: ReturnStateMode,
+    cfg: DesktopConfig,
+    session: Arc<SessionStore>,
+) -> DesktopToolResult {
+    let start_t = Instant::now();
+    if mode == ReturnStateMode::None {
+        let is_verified = receipt.delivery == DeliveryStatus::DeliveredVerified;
+        if session.record_action_outcome(receipt.window_id, action_sig.clone(), is_verified) {
+            receipt.message.push_str(
+                " [Warning: repeated identical unverified action had no observed effect -- inspect state or try an alternative element/method.]",
+            );
+        }
+        trace::record_trace(
+            &receipt.via,
+            &app,
+            Some(receipt.window_id),
+            &receipt.message,
+            true,
+            start_t.elapsed().as_millis() as u64,
+        );
+        return DesktopToolResult {
+            content: vec![DesktopContent::Text(receipt.message.clone())],
+            is_error: false,
+            structured_content: Some(json!({
+                "delivery": receipt.delivery,
+                "via": receipt.via,
+                "window_id": receipt.window_id,
+            })),
+        };
+    }
+
+    let include_screenshot = mode == ReturnStateMode::Full;
+    let receipt_wid = receipt.window_id;
+    let make_params = |with_ax: bool, with_shot: bool| GetStateParams {
+        app: app.clone(),
+        window_id: Some(receipt_wid),
+        include_ax: with_ax,
+        include_screenshot: with_shot,
+        text_limit: TextLimit::Default500,
+        max_tree_nodes: 1200,
+        max_tree_depth: 64,
+        max_image_edge: cfg.default_max_image_edge,
+        image_format: ImageFormat::Jpeg,
+        max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+        region: None,
+        since_tree_hash: None,
+        since_image_hash: None,
+        only_if_changed: false,
+        private_window_only: false,
+        interactive_only: false,
+        include_ocr: false,
+        diff_crop: false,
+    };
+
+    let finalize_outcome = |receipt: &mut ActionReceipt| {
+        let is_verified = receipt.delivery == DeliveryStatus::DeliveredVerified;
+        if session.record_action_outcome(receipt.window_id, action_sig.clone(), is_verified) {
+            receipt.message.push_str(
+                " [Warning: repeated identical unverified action had no observed effect -- inspect state or try an alternative element/method.]",
+            );
+        }
+        trace::record_trace(
+            &receipt.via,
+            &app,
+            Some(receipt.window_id),
+            &receipt.message,
+            true,
+            start_t.elapsed().as_millis() as u64,
+        );
+    };
+
+    if receipt.settle_after_action {
+        let mut backoff_ms = 45u64;
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        let deadline = Instant::now() + Duration::from_millis(700);
+        let mut saw_change = receipt.pre_action_tree_hash.is_none();
+        let mut prev_hash: Option<u64> = None;
+        let mut last_snap: Option<crate::model::AppSnapshot> = None;
+        loop {
+            let p = make_params(true, false);
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::get_app_state(&p, &s2)).await {
+                Ok(Ok(mut snap)) => {
+                    let h = snap.tree_hash;
+                    if receipt
+                        .pre_action_tree_hash
+                        .is_some_and(|bh| bh != h)
+                    {
+                        saw_change = true;
+                        if receipt.allow_hash_verification
+                            && receipt.delivery == DeliveryStatus::DeliveredUnverified
+                        {
+                            receipt.delivery = DeliveryStatus::DeliveredVerified;
+                        }
+                    }
+                    let settled = (saw_change && prev_hash == Some(h)) || Instant::now() >= deadline;
+                    if settled {
+                        if !saw_change {
+                            receipt.message.push_str(
+                                " (Note: viewport tree did not visibly change within 700ms; state may still lag -- re-read with `get_app_state` if needed.)",
+                            );
+                        }
+                        finalize_outcome(&mut receipt);
+                        if include_screenshot && snap.screenshot_base64.is_none() {
+                            let p2 = make_params(false, true);
+                            let s3 = Arc::clone(&session);
+                            if let Ok(Ok(shot_snap)) = run_desktop_blocking(move || backend::get_app_state(&p2, &s3)).await {
+                                snap.screenshot_base64 = shot_snap.screenshot_base64;
+                                snap.image_meta = shot_snap.image_meta;
+                            }
+                        }
+                        return snapshot_to_result(snap, Some(&receipt));
+                    }
+                    prev_hash = Some(h);
+                    last_snap = Some(snap);
+                }
+                Ok(Err(err)) => {
+                    finalize_outcome(&mut receipt);
+                    if let Some(snap) = last_snap {
+                        return snapshot_to_result(snap, Some(&receipt));
+                    }
+                    return DesktopToolResult {
+                        content: vec![DesktopContent::Text(format!(
+                            "{}\n\nNote: post-action refresh failed: {}",
+                            receipt.message, err.message
+                        ))],
+                        is_error: false,
+                        structured_content: Some(json!({
+                            "delivery": receipt.delivery,
+                            "via": receipt.via,
+                            "window_id": receipt.window_id,
+                            "observation_error": err.message,
+                        })),
+                    };
+                }
+                Err(join_err) => {
+                    return DesktopToolResult::from_error(&DesktopError::action_failed(format!(
+                        "Worker join error: {join_err}"
+                    )))
+                }
+            }
+            backoff_ms = match backoff_ms {
+                0..=45 => 90,
+                _ => 150,
+            };
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+    }
+
+    let params = make_params(true, include_screenshot);
+    let s2 = Arc::clone(&session);
+    match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
+        Ok(Ok(snap)) => {
+            if receipt.allow_hash_verification
+                && receipt.delivery == DeliveryStatus::DeliveredUnverified
+                && snap.tree_hash != 0
+                && receipt.pre_action_tree_hash.is_some_and(|bh| bh != snap.tree_hash)
+            {
+                receipt.delivery = DeliveryStatus::DeliveredVerified;
+            }
+            finalize_outcome(&mut receipt);
+            snapshot_to_result(snap, Some(&receipt))
+        }
+        Ok(Err(err)) => {
+            finalize_outcome(&mut receipt);
+            DesktopToolResult {
+                content: vec![DesktopContent::Text(format!(
+                    "{}\n\nNote: post-action refresh failed: {}",
+                    receipt.message, err.message
+                ))],
+                is_error: false,
+                structured_content: Some(json!({
+                    "delivery": receipt.delivery,
+                    "via": receipt.via,
+                    "window_id": receipt.window_id,
+                    "observation_error": err.message,
+                })),
+            }
+        }
+        Err(join_err) => DesktopToolResult::from_error(&DesktopError::action_failed(format!(
+            "Worker join error: {join_err}"
+        ))),
+    }
+}
+
+pub async fn execute_tool(
+    tool_name: &str,
+    args: Value,
+    cfg: DesktopConfig,
+    session: Arc<SessionStore>,
+) -> DesktopToolResult {
+    match tool_name {
+        "list_displays" => {
+            let res = run_desktop_blocking(backend::list_displays).await;
+            match res {
+                Ok(Ok(layout)) => {
+                    let body = serde_json::to_string_pretty(&json!({
+                        "coordinate_space": "physical_screen_pixels",
+                        "coordinate_note": "All display bounds, work_area, virtual_bounds, and coord_space=\"screen\" coordinates are physical pixels on the virtual desktop (which may include negative x/y on monitors left of or above the primary display), NOT logical DIPs.",
+                        "virtual_bounds": layout.virtual_bounds,
+                        "displays": layout.displays,
+                    }))
+                    .unwrap_or_else(|_| "{}".into());
+                    DesktopToolResult::ok_text(body)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "capture_screen" => {
+            let display = opt_str(&args, "display");
+            let max_image_edge = args
+                .get("max_image_edge")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as u32).clamp(256, 4096))
+                .unwrap_or(cfg.default_max_image_edge);
+            let image_format = match ImageFormat::parse(opt_str(&args, "image_format").as_deref()) {
+                Ok(f) => f,
+                Err(e) => return DesktopToolResult::from_error(&DesktopError::invalid_args(e.to_string())),
+            };
+            let max_image_bytes = args
+                .get("max_image_bytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(16_384, 2_000_000))
+                .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+            let region = if let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) {
+                let (Some(x), Some(y), Some(w), Some(h)) = (
+                    reg_val.get("x").and_then(|v| v.as_f64()),
+                    reg_val.get("y").and_then(|v| v.as_f64()),
+                    reg_val.get("width").and_then(|v| v.as_f64()),
+                    reg_val.get("height").and_then(|v| v.as_f64()),
+                ) else {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` requires finite numeric `x`, `y`, `width`, and `height`",
+                    ));
+                };
+                if w < 24.0 || h < 24.0 {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` width and height must be >= 24",
+                    ));
+                }
+                Some(Rect { x, y, width: w, height: h })
+            } else {
+                None
+            };
+            let since_image_hash = opt_str(&args, "since_image_hash");
+            let only_if_changed = args
+                .get("only_if_changed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let private_app = opt_str(&args, "private_app");
+            let params = CaptureScreenParams {
+                display,
+                max_image_edge,
+                image_format,
+                max_image_bytes,
+                region,
+                since_image_hash,
+                only_if_changed,
+                private_app,
+            };
+            match run_desktop_blocking(move || backend::capture_screen(&params)).await {
+                Ok(Ok(cap)) => {
+                    let meta_text = serde_json::to_string_pretty(&json!({
+                        "display_id": cap.display_id,
+                        "unchanged": cap.unchanged,
+                        "coordinate_space": "physical_screen_pixels",
+                        "coordinate_note": "Bounds and screen coordinates are physical pixels on the virtual desktop (may include negative x/y), NOT logical DIPs.",
+                        "bounds": cap.bounds,
+                        "scale_factor": cap.scale_factor,
+                        "image": cap.image_meta,
+                        "displays": cap.displays,
+                    }))
+                    .unwrap_or_else(|_| "{}".into());
+                    let mut content = vec![DesktopContent::Text(meta_text)];
+                    if !cap.unchanged && !cap.screenshot_base64.is_empty() {
+                        content.push(DesktopContent::Image {
+                            data: cap.screenshot_base64,
+                            mime_type: cap.image_meta.mime_type,
+                        });
+                    }
+                    DesktopToolResult {
+                        content,
+                        is_error: false,
+                        structured_content: None,
+                    }
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "list_apps" => {
+            let res = run_desktop_blocking(backend::list_apps).await;
+            match res {
+                Ok(Ok(apps)) => {
+                    let body = serde_json::to_string_pretty(&json!({ "apps": apps }))
+                        .unwrap_or_else(|_| "{}".into());
+                    DesktopToolResult::ok_text(body)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "list_windows" => {
+            let app = match req_str(&args, "app") {
+                Ok(a) => a,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let display = opt_str(&args, "display");
+            let display_copy = display.clone();
+            let app_copy = app.clone();
+            let res = run_desktop_blocking(move || backend::list_windows(&app, display.as_deref())).await;
+            match res {
+                Ok(Ok(windows)) => {
+                    let val = if windows.is_empty() {
+                        if let Some(d) = display_copy {
+                            json!({
+                                "windows": windows,
+                                "display": d,
+                                "note": format!("`{app_copy}` has no visible windows on `{d}`.")
+                            })
+                        } else {
+                            json!({ "windows": windows })
+                        }
+                    } else {
+                        json!({ "windows": windows })
+                    };
+                    let body = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
+                    DesktopToolResult::ok_text(body)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "get_app_state" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let include_ax = args.get("include_ax").and_then(|v| v.as_bool()).unwrap_or(true);
+            let include_screenshot = args
+                .get("include_screenshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !include_ax && !include_screenshot {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "At least one of `include_ax` or `include_screenshot` must be true",
+                ));
+            }
+            let text_limit = match parse_text_limit(&args) {
+                Ok(t) => t,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let max_tree_nodes = match opt_usize(&args, "max_tree_nodes") {
+                Ok(Some(n)) if n >= 1 => n.min(5000),
+                Ok(Some(_)) => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`max_tree_nodes` must be >= 1",
+                    ))
+                }
+                Ok(None) => 1200,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let max_tree_depth = match opt_usize(&args, "max_tree_depth") {
+                Ok(Some(d)) if d >= 1 => d.min(128),
+                Ok(Some(_)) => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`max_tree_depth` must be >= 1",
+                    ))
+                }
+                Ok(None) => 64,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let max_image_edge = args
+                .get("max_image_edge")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as u32).clamp(256, 4096))
+                .unwrap_or(cfg.default_max_image_edge);
+            let image_format = match ImageFormat::parse(opt_str(&args, "image_format").as_deref()) {
+                Ok(f) => f,
+                Err(e) => return DesktopToolResult::from_error(&DesktopError::invalid_args(e.to_string())),
+            };
+            let max_image_bytes = args
+                .get("max_image_bytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(16_384, 2_000_000))
+                .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+            let region = if let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) {
+                let Some(obj) = reg_val.as_object() else {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` must be an object with x, y, width, height",
+                    ));
+                };
+                let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
+                    obj.get("x").and_then(|v| v.as_f64()),
+                    obj.get("y").and_then(|v| v.as_f64()),
+                    obj.get("width").and_then(|v| v.as_f64()),
+                    obj.get("height").and_then(|v| v.as_f64()),
+                ) else {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` requires finite numeric x, y, width, height",
+                    ));
+                };
+                if rw < 24.0 || rh < 24.0 {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` width and height must be >= 24",
+                    ));
+                }
+                Some(Rect {
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                })
+            } else {
+                None
+            };
+
+            let since_tree_hash = match parse_u64_hash(&args, "since_tree_hash") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let since_image_hash = opt_str(&args, "since_image_hash");
+            let only_if_changed = args
+                .get("only_if_changed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let private_window_only = args
+                .get("private_window_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let interactive_only = args
+                .get("interactive_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let include_ocr = args
+                .get("include_ocr")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let diff_crop = args
+                .get("diff_crop")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let params = GetStateParams {
+                app,
+                window_id,
+                include_ax,
+                include_screenshot,
+                text_limit,
+                max_tree_nodes,
+                max_tree_depth,
+                max_image_edge,
+                image_format,
+                max_image_bytes,
+                region,
+                since_tree_hash,
+                since_image_hash,
+                only_if_changed,
+                private_window_only,
+                interactive_only,
+                include_ocr,
+                diff_crop,
+            };
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
+                Ok(Ok(snap)) => snapshot_to_result(snap, None),
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "query_elements" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let limit = match opt_usize(&args, "limit") {
+                Ok(Some(n)) => n.clamp(1, 100),
+                Ok(None) => 20,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let params = QueryParams {
+                app,
+                window_id,
+                text: opt_str(&args, "text"),
+                role: opt_str(&args, "role"),
+                automation_id: opt_str(&args, "automation_id"),
+                exact: args.get("exact").and_then(|v| v.as_bool()).unwrap_or(false),
+                limit,
+            };
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::query_elements(&params, &s2)).await {
+                Ok(Ok(res)) => {
+                    let wb = res.window_bounds;
+                    let matches_json: Vec<Value> = res
+                        .matches
+                        .into_iter()
+                        .map(|m| {
+                            let mut val = serde_json::to_value(&m).unwrap_or(Value::Null);
+                            if let (Some(obj), Some(b)) = (val.as_object_mut(), m.bounds) {
+                                obj.insert(
+                                    "bounds".into(),
+                                    json!({
+                                        "x": (b.x - wb.x).round(),
+                                        "y": (b.y - wb.y).round(),
+                                        "width": b.width.round(),
+                                        "height": b.height.round(),
+                                    }),
+                                );
+                                obj.insert(
+                                    "screen_bounds".into(),
+                                    json!({
+                                        "x": b.x,
+                                        "y": b.y,
+                                        "width": b.width,
+                                        "height": b.height,
+                                    }),
+                                );
+                            }
+                            val
+                        })
+                        .collect();
+                    let body = serde_json::to_string_pretty(&json!({
+                        "app": res.app_name,
+                        "pid": res.pid,
+                        "window_id": res.window_id,
+                        "coordinate_space": "window_local",
+                        "window_bounds": res.window_bounds,
+                        "visited_nodes": res.visited_nodes,
+                        "truncated": res.truncated,
+                        "matches": matches_json,
+                    }))
+                    .unwrap_or_else(|_| "{}".into());
+                    DesktopToolResult::ok_text(body)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "wait_for_state" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let wait_for_text = opt_str(&args, "wait_for_text");
+            let wait_for_role = opt_str(&args, "wait_for_role");
+            let wait_for_visual_change = args
+                .get("wait_for_visual_change")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let absent = args.get("absent").and_then(|v| v.as_bool()).unwrap_or(false);
+            let settle_ms = args
+                .get("settle_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(150)
+                .clamp(50, 5000);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000)
+                .clamp(100, 30_000);
+
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_hash: Option<u64> = None;
+            let mut initial_image_hash: Option<String> = None;
+            let mut steady_since = Instant::now();
+
+            loop {
+                let params = GetStateParams {
+                    app: app.clone(),
+                    window_id,
+                    include_ax: !wait_for_visual_change || wait_for_text.is_some() || wait_for_role.is_some(),
+                    include_screenshot: wait_for_visual_change,
+                    text_limit: TextLimit::Default500,
+                    max_tree_nodes: 1200,
+                    max_tree_depth: 64,
+                    max_image_edge: cfg.default_max_image_edge,
+                    image_format: ImageFormat::Jpeg,
+                    max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                    region: None,
+                    since_tree_hash: None,
+                    since_image_hash: None,
+                    only_if_changed: false,
+                    private_window_only: false,
+                    interactive_only: false,
+                    include_ocr: false,
+                    diff_crop: false,
+                };
+                let s2 = Arc::clone(&session);
+                let snap = match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return DesktopToolResult::from_error(&e),
+                    Err(e) => return DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+                };
+
+                if wait_for_visual_change {
+                    if let Some(ref im) = snap.image_meta {
+                        if let Some(ref init_h) = initial_image_hash {
+                            if &im.image_hash != init_h && !im.image_hash.is_empty() {
+                                return snapshot_to_result(snap, None);
+                            }
+                        } else if !im.image_hash.is_empty() {
+                            initial_image_hash = Some(im.image_hash.clone());
+                        }
+                    }
+                }
+
+                let has_filter = wait_for_text.is_some() || wait_for_role.is_some();
+                if has_filter {
+                    let matched = snap.elements.iter().any(|el| {
+                        let role_ok = wait_for_role
+                            .as_deref()
+                            .map(|r| el.role.eq_ignore_ascii_case(r))
+                            .unwrap_or(true);
+                        let text_ok = wait_for_text
+                            .as_deref()
+                            .map(|t| {
+                                let tl = t.to_ascii_lowercase();
+                                el.name.to_ascii_lowercase().contains(&tl)
+                                    || el
+                                        .value
+                                        .as_deref()
+                                        .map(|v| v.to_ascii_lowercase().contains(&tl))
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(true);
+                        role_ok && text_ok
+                    });
+                    if (!absent && matched) || (absent && !matched) {
+                        return snapshot_to_result(snap, None);
+                    }
+                } else {
+                    if last_hash == Some(snap.tree_hash) {
+                        if steady_since.elapsed() >= Duration::from_millis(settle_ms) {
+                            return snapshot_to_result(snap, None);
+                        }
+                    } else {
+                        last_hash = Some(snap.tree_hash);
+                        steady_since = Instant::now();
+                    }
+                }
+
+                if Instant::now() >= deadline {
+                    return DesktopToolResult::from_error(&DesktopError::action_failed(format!(
+                        "Timed out after {timeout_ms}ms waiting for state in `{app}`"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(45)).await;
+            }
+        }
+        "click" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let element_id = opt_str(&args, "element_id");
+            let element_index = match opt_usize(&args, "element_index") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let x = match opt_f64(&args, "x") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let y = match opt_f64(&args, "y") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                ));
+            }
+            let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
+                Ok(cs) => cs,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let screenshot_id = opt_str(&args, "screenshot_id");
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let click_count = match args.get("click_count").filter(|v| !v.is_null()) {
+                None => 1,
+                Some(v) => match v.as_u64() {
+                    Some(n @ 1..=3) => n as u32,
+                    _ => {
+                        return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                            "`click_count` must be an integer between 1 and 3",
+                        ))
+                    }
+                },
+            };
+            let mouse_button = opt_str(&args, "mouse_button")
+                .unwrap_or_else(|| "left".into())
+                .to_ascii_lowercase();
+            if !matches!(mouse_button.as_str(), "left" | "right" | "middle") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`mouse_button` must be `left`, `right`, or `middle` (got `{mouse_button}`)"
+                )));
+            }
+            let click_method = opt_str(&args, "click_method")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(
+                click_method.as_str(),
+                "auto" | "accessibility" | "app_post" | "global"
+            ) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`click_method` must be `auto`, `accessibility`, `app_post`, or `global` (got `{click_method}`)"
+                )));
+            }
+            let modifiers = match parse_modifiers(&args) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let verify_patch = args.get("verify_patch").and_then(|v| v.as_bool());
+            let sig = format!(
+                "click:{}:{:?}:{:?}:{:?}:{:?}:{}",
+                app,
+                element_id,
+                element_index,
+                x.map(|v| v.round() as i64),
+                y.map(|v| v.round() as i64),
+                mouse_button
+            );
+            let params = ClickParams {
+                app: app.clone(),
+                window_id,
+                element_index,
+                element_id,
+                x,
+                y,
+                coord_space,
+                screenshot_id,
+                click_count,
+                mouse_button,
+                click_method,
+                modifiers,
+                confirm,
+                verify_patch,
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::click(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "hover" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let element_id = opt_str(&args, "element_id");
+            let element_index = match opt_usize(&args, "element_index") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let x = match opt_f64(&args, "x") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let y = match opt_f64(&args, "y") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                ));
+            }
+            if element_index.is_none() && element_id.is_none() && (x.is_none() || y.is_none()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide `element_id`/`element_index` or both `x` and `y`",
+                ));
+            }
+            let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
+                Ok(cs) => cs,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let screenshot_id = opt_str(&args, "screenshot_id");
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let sig = format!(
+                "hover:{}:{:?}:{:?}:{:?}:{:?}",
+                app,
+                element_id,
+                element_index,
+                x.map(|v| v.round() as i64),
+                y.map(|v| v.round() as i64),
+            );
+            let params = HoverParams {
+                app: app.clone(),
+                window_id,
+                element_index,
+                element_id,
+                x,
+                y,
+                coord_space,
+                screenshot_id,
+                dwell_ms: args.get("dwell_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                hover_method: opt_str(&args, "hover_method").unwrap_or_else(|| "auto".into()),
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::hover(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "perform_secondary_action" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let element_id = opt_str(&args, "element_id");
+            let element_index = match opt_usize(&args, "element_index") {
+                Ok(Some(v)) => v,
+                Ok(None) if element_id.is_some() => 0,
+                _ => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "Provide `element_id` or `element_index`",
+                    ))
+                }
+            };
+            let action = match req_str(&args, "action") {
+                Ok(a) => a,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let sig = format!(
+                "sec:{}:{}:{:?}:{}",
+                app, action, element_id, element_index
+            );
+            let params = SecondaryActionParams {
+                app: app.clone(),
+                window_id,
+                element_index,
+                element_id,
+                action,
+                confirm,
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || {
+                backend::perform_secondary_action(&params, &cfg2, &s2)
+            })
+            .await
+            {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "scroll" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let direction = match req_str(&args, "direction") {
+                Ok(d) => d,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let element_id = opt_str(&args, "element_id");
+            let element_index = match opt_usize(&args, "element_index") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let x = match opt_f64(&args, "x") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let y = match opt_f64(&args, "y") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                ));
+            }
+            let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
+                Ok(cs) => cs,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let screenshot_id = opt_str(&args, "screenshot_id");
+            let pages = match opt_f64(&args, "pages") {
+                Ok(Some(p)) if p > 0.0 => p,
+                Ok(Some(_)) => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`pages` must be greater than 0",
+                    ))
+                }
+                Ok(None) => 1.0,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let sig = format!(
+                "scroll:{}:{}:{:?}:{:?}",
+                app, direction, element_index, pages
+            );
+            let params = ScrollParams {
+                app: app.clone(),
+                window_id,
+                element_index,
+                element_id,
+                x,
+                y,
+                coord_space,
+                screenshot_id,
+                direction,
+                pages,
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::scroll(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "drag" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let (Some(from_x), Some(from_y), Some(to_x), Some(to_y)) = (
+                opt_f64(&args, "from_x").ok().flatten(),
+                opt_f64(&args, "from_y").ok().flatten(),
+                opt_f64(&args, "to_x").ok().flatten(),
+                opt_f64(&args, "to_y").ok().flatten(),
+            ) else {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Missing required numeric coordinates `from_x`, `from_y`, `to_x`, `to_y`",
+                ));
+            };
+            let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
+                Ok(cs) => cs,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let screenshot_id = opt_str(&args, "screenshot_id");
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let mouse_button = opt_str(&args, "mouse_button")
+                .unwrap_or_else(|| "left".into())
+                .to_ascii_lowercase();
+            if !matches!(mouse_button.as_str(), "left" | "right" | "middle") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`mouse_button` must be `left`, `right`, or `middle` (got `{mouse_button}`)"
+                )));
+            }
+            let modifiers = match parse_modifiers(&args) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let steps = args
+                .get("steps")
+                .and_then(|v| v.as_u64())
+                .map(|s| s.clamp(1, 60) as u32)
+                .unwrap_or(12);
+            let duration_ms = args
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .map(|d| d.min(5000))
+                .unwrap_or((steps as u64) * 15);
+            let sig = format!(
+                "drag:{}:{}:{}:{}:{}:{}",
+                app,
+                from_x.round() as i64,
+                from_y.round() as i64,
+                to_x.round() as i64,
+                to_y.round() as i64,
+                mouse_button
+            );
+            let params = DragParams {
+                app: app.clone(),
+                window_id,
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                coord_space,
+                screenshot_id,
+                mouse_button,
+                modifiers,
+                steps,
+                duration_ms,
+                confirm: args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::drag(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "type_text" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let Some(text) = args.get("text").and_then(|v| v.as_str()).map(ToString::to_string) else {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Missing required argument `text`",
+                ));
+            };
+            if text.is_empty() {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "`text` must not be empty; use `set_value` with \"\" to clear a field.",
+                ));
+            }
+            let element_id = opt_str(&args, "element_id");
+            let element_index = match opt_usize(&args, "element_index") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let key_method = opt_str(&args, "key_method")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(key_method.as_str(), "auto" | "global") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`key_method` must be `auto` or `global` (got `{key_method}`)"
+                )));
+            }
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sig = format!("type:{}:{}:{:?}", app, text, element_index);
+            let params = TypeTextParams {
+                app: app.clone(),
+                window_id,
+                text,
+                element_index,
+                element_id,
+                key_method,
+                confirm,
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::type_text(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "press_key" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let key = match req_str(&args, "key") {
+                Ok(k) => k,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let key_method = opt_str(&args, "key_method")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(key_method.as_str(), "auto" | "global") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`key_method` must be `auto` or `global` (got `{key_method}`)"
+                )));
+            }
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sig = format!("key:{}:{}", app, key);
+            let params = PressKeyParams {
+                app: app.clone(),
+                window_id,
+                key,
+                key_method,
+                confirm,
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::press_key(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "set_value" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let element_id = opt_str(&args, "element_id");
+            let element_index = match opt_usize(&args, "element_index") {
+                Ok(Some(v)) => v,
+                Ok(None) if element_id.is_some() => 0,
+                _ => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "Provide `element_id` or `element_index`",
+                    ))
+                }
+            };
+            let Some(value) = args.get("value").and_then(|v| v.as_str()).map(ToString::to_string) else {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Missing required argument `value`",
+                ));
+            };
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let confirm = args
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sig = format!("setval:{}:{}:{}", app, element_index, value);
+            let params = SetValueParams {
+                app: app.clone(),
+                window_id,
+                element_index,
+                element_id,
+                value,
+                confirm,
+            };
+            let mut cfg2 = cfg.clone();
+            cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::set_value(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "focus_window" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let sig = format!("focus:{}:{:?}", app, window_id);
+            let params = FocusWindowParams { app: app.clone(), window_id };
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::focus_window(&params, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "move_window" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let x = match opt_i64(&args, "x") {
+                Ok(v) => v.map(|n| n as i32),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let y = match opt_i64(&args, "y") {
+                Ok(v) => v.map(|n| n as i32),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let width = args
+                .get("width")
+                .and_then(|v| v.as_i64())
+                .map(|w| w.max(120) as i32);
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_i64())
+                .map(|h| h.max(80) as i32);
+            if x.is_none() && y.is_none() && width.is_none() && height.is_none() {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide at least one of `x`, `y`, `width`, or `height`",
+                ));
+            }
+            let display = opt_str(&args, "display");
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let sig = format!("move:{}:{:?}:{:?}", app, x, y);
+            let params = MoveWindowParams {
+                app: app.clone(),
+                window_id,
+                x,
+                y,
+                width,
+                height,
+                display,
+            };
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::move_window(&params, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "annotate_screen" => {
+            let action_str = opt_str(&args, "action").unwrap_or_else(|| "draw".into());
+            let action = match action_str.to_ascii_lowercase().as_str() {
+                "draw" => AnnotateAction::Draw,
+                "clear" => AnnotateAction::Clear,
+                other => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                        "`action` must be `draw` or `clear` (got `{other}`)"
+                    )));
+                }
+            };
+            let duration_ms = args
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4000)
+                .clamp(250, 30_000);
+            let mut items = Vec::new();
+            if action == AnnotateAction::Draw {
+                let raw_items = args
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        DesktopError::invalid_args("`items` array is required when action is `draw`")
+                    });
+                let arr = match raw_items {
+                    Ok(a) if !a.is_empty() => a,
+                    Ok(_) => {
+                        return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                            "`items` must not be empty when action is `draw`",
+                        ));
+                    }
+                    Err(e) => return DesktopToolResult::from_error(&e),
+                };
+                for it in arr {
+                    let cs = match CoordSpace::parse(opt_str(it, "coord_space").as_deref()) {
+                        Ok(c) => c,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let wid = match opt_i64(it, "window_id") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let el_idx = match opt_usize(it, "element_index") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let x = match opt_f64(it, "x") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let y = match opt_f64(it, "y") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let width = match opt_f64(it, "width") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let height = match opt_f64(it, "height") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let to_x = match opt_f64(it, "to_x") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let to_y = match opt_f64(it, "to_y") {
+                        Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    items.push(AnnotationItem {
+                        app: opt_str(it, "app"),
+                        window_id: wid,
+                        element_index: el_idx,
+                        element_id: opt_str(it, "element_id"),
+                        shape: AnnotationShape::parse(opt_str(it, "shape").as_deref()),
+                        label: opt_str(it, "label"),
+                        color: opt_str(it, "color"),
+                        step: it.get("step").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        x,
+                        y,
+                        width,
+                        height,
+                        to_x,
+                        to_y,
+                        coord_space: cs,
+                        screenshot_id: opt_str(it, "screenshot_id"),
+                    });
+                }
+            }
+            let params = AnnotateParams {
+                action,
+                items,
+                duration_ms,
+            };
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::annotate_screen(&params, &s2)).await {
+                Ok(Ok(msg)) => DesktopToolResult {
+                    content: vec![DesktopContent::Text(msg)],
+                    is_error: false,
+                    structured_content: None,
+                },
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "clipboard" => {
+            let action = match req_str(&args, "action") {
+                Ok(a) => a.to_ascii_lowercase(),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            if !matches!(action.as_str(), "read" | "write" | "clear") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`action` must be read, write, or clear (got `{action}`)"
+                )));
+            }
+            let text = args.get("text").and_then(|v| v.as_str()).map(ToString::to_string);
+            if action == "write" && text.as_ref().is_none_or(|t| t.len() > 262_144) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "`text` is required for clipboard write and must be <= 256 KiB",
+                ));
+            }
+            let params = ClipboardParams { action: action.clone(), text };
+            let cfg2 = cfg.clone();
+            match run_desktop_blocking(move || backend::clipboard_op(&params, &cfg2)).await {
+                Ok(Ok(out)) => {
+                    trace::record_trace("clipboard", "", None, format!("clipboard {action}"), true, 0);
+                    DesktopToolResult::ok_text(out)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "manage_window" => {
+            let (app, window_id) = match req_app_or_window(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let action = match req_str(&args, "action") {
+                Ok(a) => a.to_ascii_lowercase(),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            if !matches!(
+                action.as_str(),
+                "minimize" | "maximize" | "restore" | "close" | "snap_left" | "snap_right" | "center"
+            ) {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "Unsupported manage_window action `{action}`"
+                )));
+            }
+            let confirm = args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+            let return_state = match ReturnStateMode::parse(
+                opt_str(&args, "return_state").as_deref(),
+                cfg.default_return_state,
+            ) {
+                Ok(m) => m,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let sig = format!("manage:{}:{}:{:?}", action, app, window_id);
+            let params = ManageWindowParams {
+                app: app.clone(),
+                window_id,
+                action,
+                confirm,
+            };
+            let cfg2 = cfg.clone();
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::manage_window(&params, &cfg2, &s2)).await {
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "get_action_log" => {
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 200) as usize)
+                .unwrap_or(50);
+            let entries = trace::recent_traces(limit);
+            let body = serde_json::to_string(&json!({ "entries": entries }))
+                .unwrap_or_else(|_| "{\"entries\":[]}".into());
+            DesktopToolResult::ok_text(body)
+        }
+        "reset_kill_switch" => DesktopToolResult::ok_text("Kill switch reset."),
+        "batch_actions" => execute_batch_actions(args, cfg, session).await,
+        other => DesktopToolResult::from_error(&DesktopError::not_supported(format!("Unknown Desktop Pilot tool `{other}`"))),
+    }
+}

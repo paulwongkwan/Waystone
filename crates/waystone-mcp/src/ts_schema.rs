@@ -16,9 +16,21 @@ const MAX_SIGNATURE_CHARS: usize = 1_200;
 const MAX_ENUM_VARIANTS: usize = 8;
 const MAX_OBJECT_DEPTH: usize = 3;
 
+/// Resolves a local JSON Pointer `$ref` (`#/$defs/...` or `#/definitions/...`) against `root`.
+pub fn resolve_local_ref<'a>(root: &'a Value, schema: &'a Value) -> Option<&'a Value> {
+    let ref_str = schema.get("$ref").and_then(|v| v.as_str())?;
+    let pointer = ref_str.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    root.pointer(pointer)
+}
+
 /// Renders a JSON Schema `input_schema` as a compact single-line TypeScript call signature.
 pub fn render_tool_ts_signature(qualified_name: &str, schema: &Value) -> String {
-    let props = schema.get("properties").and_then(|v| v.as_object());
+    let mut visited = HashSet::new();
+    let resolved = deref_schema(schema, schema, &mut visited);
+    let props = resolved.get("properties").and_then(|v| v.as_object());
     let Some(props) = props else {
         return format!("{qualified_name}(args?: {{}})");
     };
@@ -26,14 +38,14 @@ pub fn render_tool_ts_signature(qualified_name: &str, schema: &Value) -> String 
         return format!("{qualified_name}(args?: {{}})");
     }
 
-    let required: HashSet<&str> = schema
+    let required: HashSet<&str> = resolved
         .get("required")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
 
     let args_optional = required.is_empty();
-    let body = render_object_body(props, &required, 0);
+    let body = render_object_body(schema, props, &required, 0);
     let sig = if args_optional {
         format!("{qualified_name}(args?: {body})")
     } else {
@@ -41,6 +53,25 @@ pub fn render_tool_ts_signature(qualified_name: &str, schema: &Value) -> String 
     };
 
     truncate_signature(sig, MAX_SIGNATURE_CHARS)
+}
+
+fn deref_schema<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    visited: &mut HashSet<String>,
+) -> &'a Value {
+    let mut cur = schema;
+    while let Some(ref_str) = cur.get("$ref").and_then(|v| v.as_str()) {
+        if !visited.insert(ref_str.to_string()) {
+            break;
+        }
+        if let Some(target) = resolve_local_ref(root, cur) {
+            cur = target;
+        } else {
+            break;
+        }
+    }
+    cur
 }
 
 fn is_valid_js_ident(s: &str) -> bool {
@@ -63,6 +94,7 @@ fn format_prop_key(key: &str) -> String {
 }
 
 fn render_object_body(
+    root: &Value,
     props: &serde_json::Map<String, Value>,
     required: &HashSet<&str>,
     depth: usize,
@@ -81,30 +113,48 @@ fn render_object_body(
         } else {
             "?"
         };
-        let ty = render_type(val, depth + 1);
+        let ty = render_type(root, val, depth + 1);
         parts.push(format!("{}{opt}: {ty}", format_prop_key(key)));
     }
     format!("{{ {} }}", parts.join("; "))
 }
 
-fn render_type(schema: &Value, depth: usize) -> String {
+fn render_literal(v: &Value) -> String {
+    match v {
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        _ => "any".to_string(),
+    }
+}
+
+fn render_type(root: &Value, schema: &Value, depth: usize) -> String {
+    let mut visited = HashSet::new();
+    let schema = deref_schema(root, schema, &mut visited);
+
+    if let Some(cval) = schema.get("const") {
+        return render_literal(cval);
+    }
+
     if let Some(enum_vals) = schema.get("enum").and_then(|v| v.as_array()) {
         if !enum_vals.is_empty() {
             let mut items: Vec<String> = enum_vals
                 .iter()
                 .take(MAX_ENUM_VARIANTS)
-                .map(|v| match v {
-                    Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    Value::Null => "null".to_string(),
-                    _ => "any".to_string(),
-                })
+                .map(render_literal)
                 .collect();
             if enum_vals.len() > MAX_ENUM_VARIANTS {
                 items.push("...".to_string());
             }
             return items.join(" | ");
+        }
+    }
+
+    if let Some(all_of) = schema.get("allOf").and_then(|v| v.as_array()) {
+        if !all_of.is_empty() {
+            let parts: Vec<String> = all_of.iter().map(|v| render_type(root, v, depth)).collect();
+            return parts.join(" & ");
         }
     }
 
@@ -114,7 +164,10 @@ fn render_type(schema: &Value, depth: usize) -> String {
         .and_then(|v| v.as_array())
     {
         if !variants.is_empty() {
-            let parts: Vec<String> = variants.iter().map(|v| render_type(v, depth)).collect();
+            let parts: Vec<String> = variants
+                .iter()
+                .map(|v| render_type(root, v, depth))
+                .collect();
             return parts.join(" | ");
         }
     }
@@ -123,7 +176,7 @@ fn render_type(schema: &Value, depth: usize) -> String {
         let parts: Vec<String> = ty_arr
             .iter()
             .filter_map(|v| v.as_str())
-            .map(|t| render_primitive_or_compound(t, schema, depth))
+            .map(|t| render_primitive_or_compound(root, t, schema, depth))
             .collect();
         if !parts.is_empty() {
             return parts.join(" | ");
@@ -131,17 +184,17 @@ fn render_type(schema: &Value, depth: usize) -> String {
     }
 
     if let Some(ty) = schema.get("type").and_then(|v| v.as_str()) {
-        return render_primitive_or_compound(ty, schema, depth);
+        return render_primitive_or_compound(root, ty, schema, depth);
     }
 
     if schema.get("properties").and_then(|v| v.as_object()).is_some() {
-        return render_primitive_or_compound("object", schema, depth);
+        return render_primitive_or_compound(root, "object", schema, depth);
     }
 
     "any".to_string()
 }
 
-fn render_primitive_or_compound(ty: &str, schema: &Value, depth: usize) -> String {
+fn render_primitive_or_compound(root: &Value, ty: &str, schema: &Value, depth: usize) -> String {
     match ty {
         "string" => "string".to_string(),
         "number" | "integer" => "number".to_string(),
@@ -150,9 +203,9 @@ fn render_primitive_or_compound(ty: &str, schema: &Value, depth: usize) -> Strin
         "array" => {
             let item_ty = schema
                 .get("items")
-                .map(|items| render_type(items, depth))
+                .map(|items| render_type(root, items, depth))
                 .unwrap_or_else(|| "any".to_string());
-            if item_ty.contains(" | ") {
+            if item_ty.contains(" | ") || item_ty.contains(" & ") {
                 format!("({item_ty})[]")
             } else {
                 format!("{item_ty}[]")
@@ -170,7 +223,7 @@ fn render_primitive_or_compound(ty: &str, schema: &Value, depth: usize) -> Strin
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
                 .unwrap_or_default();
-            render_object_body(props, &required, depth)
+            render_object_body(root, props, &required, depth)
         }
         _ => "any".to_string(),
     }

@@ -101,16 +101,33 @@ async fn list_skills_handler(
     }
 }
 
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 async fn get_skill_handler(
     State(state): State<AppState>,
     Path(raw_qname): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let (_, include_content) = parse_filter_and_query(raw.as_deref());
-    let decoded = url::form_urlencoded::parse(format!("x={raw_qname}").as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or(raw_qname);
+    let decoded = percent_decode_path(&raw_qname);
     let qname = decoded.trim_start_matches('/').to_string();
 
     match state.gateway.skills().get_skill(&qname, include_content, false) {
@@ -212,6 +229,20 @@ async fn add_skill_link_handler(
         )
             .into_response();
     }
+    let Ok(parsed_url) = url::Url::parse(&url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid skill link URL" })),
+        )
+            .into_response();
+    };
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Skill link URL must use http:// or https:// with a valid host" })),
+        )
+            .into_response();
+    }
 
     let gh_tok = state.gateway.github_token();
     match add_or_sync_skill_link_with_token(state.gateway.db(), &url, gh_tok.as_deref()).await {
@@ -303,10 +334,7 @@ async fn delete_skill_handler(
     if !crate::mcp_routes::is_allowed_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
     }
-    let decoded = url::form_urlencoded::parse(format!("x={raw_qname}").as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or(raw_qname);
+    let decoded = percent_decode_path(&raw_qname);
     let qname = decoded.trim_start_matches('/').to_string();
 
     let detail = match state.gateway.skills().get_skill(&qname, false, false) {
@@ -374,13 +402,19 @@ async fn delete_skill_handler(
             Some(src_url.clone())
         }
     });
-    let _ = state.gateway.update_config(|cfg| {
+    if let Err(err) = state.gateway.update_config(|cfg| {
         cfg.skill_overrides.remove(&detail.qualified_name);
         if let Some(ref src_url) = remove_url {
             cfg.linked_skill_urls
                 .retain(|u| !u.eq_ignore_ascii_case(src_url));
         }
-    });
+    }) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
 
     let freshness = state.gateway.db().bump_catalog_revision(None).ok();
     (
@@ -442,6 +476,10 @@ mod tests {
                     inline_content: Some(format!("# {qname}")),
                     available: true,
                     files: vec![],
+                    requires_plugins: vec![],
+                    requires_tools: vec![],
+                    homepage_url: None,
+                    pinned_commit: None,
                 })
                 .unwrap();
         }
@@ -595,6 +633,10 @@ mod tests {
                 inline_content: Some("# Temp".into()),
                 available: true,
                 files: vec![],
+                requires_plugins: vec![],
+                requires_tools: vec![],
+                homepage_url: None,
+                pinned_commit: None,
             })
             .unwrap();
         let del_imported = app

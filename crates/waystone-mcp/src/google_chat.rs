@@ -503,10 +503,7 @@ pub async fn execute(
         .await
         .with_context(|| format!("Google Chat API request failed: {url}"))?;
     let status = response.status().as_u16();
-    let text = response
-        .text()
-        .await
-        .context("Failed to read Google Chat API response body")?;
+    let text = read_chat_body_capped(response, 16 * 1024 * 1024).await?;
 
     if status == 401 {
         bail!(
@@ -528,6 +525,21 @@ pub async fn execute(
     } else {
         search_result(parsed, search_end_time(arguments))
     })
+}
+
+async fn read_chat_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("Failed to read Google Chat API response body")?
+    {
+        if buf.len() + chunk.len() > max_bytes {
+            bail!("Google Chat API response exceeded {max_bytes} byte limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]

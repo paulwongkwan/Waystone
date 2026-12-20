@@ -24,6 +24,7 @@ pub enum SortBy {
     #[default]
     Name,
     Usage,
+    Relevance,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -188,16 +189,16 @@ impl SkillCatalog {
 
         let effective_order = query.order.unwrap_or(match query.sort {
             SortBy::Name => SortOrder::Asc,
-            SortBy::Usage => SortOrder::Desc,
+            SortBy::Usage | SortBy::Relevance => SortOrder::Desc,
         });
 
         let order_sql = match (query.sort, effective_order) {
             (SortBy::Name, SortOrder::Asc) => "s.name_lower ASC, LOWER(s.qualified_name) ASC",
             (SortBy::Name, SortOrder::Desc) => "s.name_lower DESC, LOWER(s.qualified_name) ASC",
-            (SortBy::Usage, SortOrder::Desc) => {
+            (SortBy::Usage | SortBy::Relevance, SortOrder::Desc) => {
                 "s.usage_count DESC, s.name_lower ASC, LOWER(s.qualified_name) ASC"
             }
-            (SortBy::Usage, SortOrder::Asc) => {
+            (SortBy::Usage | SortBy::Relevance, SortOrder::Asc) => {
                 "s.usage_count ASC, s.name_lower ASC, LOWER(s.qualified_name) ASC"
             }
         };
@@ -245,25 +246,33 @@ impl SkillCatalog {
                 ))
             })?;
 
-            let mut items = Vec::new();
+            let mut raw_items = Vec::new();
+            let mut qnames = Vec::new();
             for r in rows {
-                let (
-                    qualified_name,
-                    name,
-                    owner,
-                    description,
-                    category,
-                    version,
-                    license,
-                    plugin_id,
-                    source,
-                    source_url,
-                    available,
-                    usage_count,
-                    last_used_at,
-                    updated_at,
-                ) = r?;
-                let tags = Database::get_skill_tags(c, &qualified_name)?;
+                let row = r?;
+                qnames.push(row.0.clone());
+                raw_items.push(row);
+            }
+            let tags_map = Database::get_skill_tags_batch(c, &qnames)?;
+            let mut items = Vec::with_capacity(raw_items.len());
+            for (
+                qualified_name,
+                name,
+                owner,
+                description,
+                category,
+                version,
+                license,
+                plugin_id,
+                source,
+                source_url,
+                available,
+                usage_count,
+                last_used_at,
+                updated_at,
+            ) in raw_items
+            {
+                let tags = tags_map.get(&qualified_name).cloned().unwrap_or_default();
                 items.push(SkillSummary {
                     qualified_name,
                     name,
@@ -280,6 +289,10 @@ impl SkillCatalog {
                     usage_count,
                     last_used_at,
                     updated_at,
+                    requires_plugins: Vec::new(),
+                    requires_tools: Vec::new(),
+                    homepage_url: None,
+                    pinned_commit: None,
                 });
             }
 
@@ -408,6 +421,10 @@ impl SkillCatalog {
                 files,
                 content,
                 freshness,
+                requires_plugins: Vec::new(),
+                requires_tools: Vec::new(),
+                homepage_url: None,
+                pinned_commit: None,
             }))
         })
     }
@@ -467,7 +484,7 @@ impl SkillCatalog {
 
     /// Reads an individual bundled file belonging to a skill on demand, confined strictly
     /// within the skill's directory.
-    pub fn read_skill_file(&self, qualified_name: &str, rel_path: &str) -> Result<Option<String>> {
+    pub fn read_skill_file_bytes(&self, qualified_name: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
         let trimmed = rel_path.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -505,13 +522,23 @@ impl SkillCatalog {
             return Ok(None);
         };
         let target = base_dir.join(candidate);
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(None);
+        }
         let Ok(canon_target) = std::fs::canonicalize(&target) else {
             return Ok(None);
         };
         if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
             return Ok(None);
         }
-        Ok(Some(std::fs::read_to_string(canon_target)?))
+        Ok(Some(std::fs::read(canon_target)?))
+    }
+
+    pub fn read_skill_file(&self, qualified_name: &str, rel_path: &str) -> Result<Option<String>> {
+        let Some(bytes) = self.read_skill_file_bytes(qualified_name, rel_path)? else {
+            return Ok(None);
+        };
+        Ok(String::from_utf8(bytes).ok())
     }
 
     /// Returns aggregate catalog statistics and top skills.
@@ -703,6 +730,10 @@ impl SkillCatalog {
                                 source,
                                 source_url,
                                 available,
+                                requires_plugins: Vec::new(),
+                                requires_tools: Vec::new(),
+                                homepage_url: None,
+                                pinned_commit: None,
                             }),
                         });
                     }
@@ -807,9 +838,14 @@ fn build_filter_where(filter: &SkillFilter) -> (String, Vec<SqlValue>) {
 
     if let Some(q) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         for tok in q.split_whitespace() {
-            let pattern = format!("%{}%", tok.to_lowercase());
+            let escaped = tok
+                .to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
             clauses.push(
-                "(LOWER(s.qualified_name) LIKE ? OR s.name_lower LIKE ? OR LOWER(s.description) LIKE ? OR LOWER(s.owner) LIKE ? OR LOWER(COALESCE(s.category, '')) LIKE ? OR EXISTS (SELECT 1 FROM skill_tags qt WHERE qt.qualified_name = s.qualified_name AND qt.tag LIKE ?))"
+                "(LOWER(s.qualified_name) LIKE ? ESCAPE '\\' OR s.name_lower LIKE ? ESCAPE '\\' OR LOWER(s.description) LIKE ? ESCAPE '\\' OR LOWER(s.owner) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(s.category, '')) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM skill_tags qt WHERE qt.qualified_name = s.qualified_name AND qt.tag LIKE ? ESCAPE '\\'))"
                     .to_string(),
             );
             for _ in 0..6 {
@@ -916,6 +952,10 @@ mod tests {
                     size_bytes: 42,
                     sha256: "abc".into(),
                 }],
+                requires_plugins: vec![],
+                requires_tools: vec![],
+                homepage_url: None,
+                pinned_commit: None,
             },
             SkillIndexEntry {
                 qualified_name: "bob/beta".into(),
@@ -934,6 +974,10 @@ mod tests {
                 inline_content: Some("# Beta".into()),
                 available: false,
                 files: vec![],
+                requires_plugins: vec![],
+                requires_tools: vec![],
+                homepage_url: None,
+                pinned_commit: None,
             },
             SkillIndexEntry {
                 qualified_name: "alice/gamma".into(),
@@ -952,6 +996,10 @@ mod tests {
                 inline_content: Some("# Gamma".into()),
                 available: true,
                 files: vec![],
+                requires_plugins: vec![],
+                requires_tools: vec![],
+                homepage_url: None,
+                pinned_commit: None,
             },
             SkillIndexEntry {
                 qualified_name: "carol/delta".into(),
@@ -970,6 +1018,10 @@ mod tests {
                 inline_content: Some("# Delta".into()),
                 available: true,
                 files: vec![],
+                requires_plugins: vec![],
+                requires_tools: vec![],
+                homepage_url: None,
+                pinned_commit: None,
             },
         ];
         for e in &entries {
