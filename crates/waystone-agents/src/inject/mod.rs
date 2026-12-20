@@ -687,11 +687,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = test_env(dir.path());
         let cfg = AppConfig::default();
-        let zed_cfg = if cfg!(windows) {
-            env.app_data.join("Zed").join("settings.json")
-        } else {
-            env.user_profile.join(".config").join("zed").join("settings.json")
-        };
+        let zed_cfg = agent_spec(AgentKind::Zed, &env).config_path;
         std::fs::create_dir_all(zed_cfg.parent().unwrap()).unwrap();
         let original = "{\n  // Keep Zed comment\n  \"theme\": \"One Dark\",\n}\n";
         std::fs::write(&zed_cfg, original).unwrap();
