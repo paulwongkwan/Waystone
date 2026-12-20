@@ -72,6 +72,7 @@ extern "C" {
         c_str: *const i8,
         encoding: u32,
     ) -> CFStringRef;
+    fn CFStringGetLength(the_string: CFStringRef) -> isize;
     fn CFStringGetCString(
         the_string: CFStringRef,
         buffer: *mut i8,

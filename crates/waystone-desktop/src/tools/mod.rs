@@ -10,8 +10,12 @@ pub use schema::{all_tool_definitions, is_tool_supported_on_current_os, tool_def
 mod tests {
     use super::*;
     use crate::tools::worker::run_desktop_blocking;
-    use crate::{DesktopConfig, DesktopContent, SessionStore};
-    use serde_json::{json, Value};
+    use crate::{DesktopConfig, SessionStore};
+    #[cfg(target_os = "windows")]
+    use crate::DesktopContent;
+    use serde_json::json;
+    #[cfg(target_os = "windows")]
+    use serde_json::Value;
     use std::sync::Arc;
 
     #[test]
