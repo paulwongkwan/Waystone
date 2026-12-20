@@ -410,7 +410,6 @@ const UNIX_VAULT_MAGIC: &[u8; 4] = b"WSV1";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn load_or_create_key_file(vault_path: &Path) -> Result<[u8; 32]> {
     use rand::RngCore;
-    use std::os::unix::fs::PermissionsExt;
 
     let key_path = vault_path.with_extension("key");
     if key_path.exists() {

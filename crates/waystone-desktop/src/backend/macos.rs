@@ -13,7 +13,7 @@ use crate::backend::{
     TypeTextParams,
 };
 use crate::image_enc::{capture_to_encoded_image, ImageFormat, DEFAULT_MAX_IMAGE_BYTES};
-use crate::keys::{parse_key_spec, to_macos_keycode, Modifier};
+use crate::keys::{parse_key_spec, Modifier};
 use crate::model::{
     compute_ax_delta_summary, compute_logical_element_id, format_element_line, hash_tree_text,
     is_interactive_or_stateful, is_prunable_wrapper, is_redundant_child_text, limit_text,
