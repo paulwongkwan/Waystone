@@ -1,3 +1,4 @@
+#[cfg(target_os = "windows")]
 fn parse_pe_version(raw: &str) -> u64 {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
     let base = clean.split('-').next().unwrap_or(clean);
