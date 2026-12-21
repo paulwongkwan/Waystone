@@ -192,6 +192,7 @@ export component WaystoneWindow inherits Window {
     in-out property <int> guidance-skill-full-tokens: 0;
     in-out property <int> guidance-rule-tokens: 0;
     in-out property <bool> setting-auto-check-updates: true;
+    in-out property <bool> setting-require-mutating-approval: false;
     in-out property <string> app-version: "0.1.0-beta.21";
     in-out property <bool> update-available: false;
     in-out property <bool> update-dismissed: false;
@@ -339,6 +340,7 @@ export component WaystoneWindow inherits Window {
     callback switch-plugin-oauth-account(string, string);
     callback remove-plugin-oauth-account(string, string);
     callback set-auto-check-updates(bool);
+    callback set-require-mutating-approval(bool);
     callback check-for-updates();
     callback download-and-install-update();
 
@@ -3121,6 +3123,13 @@ export component WaystoneWindow inherits Window {
                                                 clicked => { root.test-chrome-launch(); }
                                             }
                                         }
+                                    }
+                                    CheckBox {
+                                        text: Tr.zh-hk
+                                            ? "執行寫入／修改工具前顯示核准提示"
+                                            : "Prompt for approval before running mutating tools";
+                                        checked <=> root.setting-require-mutating-approval;
+                                        toggled => { root.set-require-mutating-approval(self.checked); }
                                     }
                                 }
                             }

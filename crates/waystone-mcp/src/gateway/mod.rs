@@ -10,7 +10,9 @@ mod skills_rpc;
 #[cfg(test)]
 mod tests;
 
-pub use approval::{ApprovalBroker, ApprovalDecision, GatewayMetrics, PendingApprovalRequest};
+pub use approval::{
+    ApprovalBroker, ApprovalDecision, ApprovalEvent, GatewayMetrics, PendingApprovalRequest,
+};
 pub use custom_json::parse_custom_mcp_json;
 use custom_json::{slugify_plugin_id, toggle_vec_item};
 pub use safety::{is_write_or_destructive_tool, validate_remote_mcp_url};

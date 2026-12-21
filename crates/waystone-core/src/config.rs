@@ -140,6 +140,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub allow_agent_custom_plugins: bool,
     #[serde(default)]
+    pub require_mutating_tool_approval: bool,
+    #[serde(default)]
     pub allow_private_remote_mcp: bool,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
@@ -211,6 +213,7 @@ impl Default for AppConfig {
             skills_default_off_applied: false,
             require_local_auth: false,
             allow_agent_custom_plugins: false,
+            require_mutating_tool_approval: false,
             allow_private_remote_mcp: false,
             update_channel: default_update_channel(),
             log_retention_days: default_log_retention_days(),

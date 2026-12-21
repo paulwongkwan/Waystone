@@ -211,6 +211,7 @@ pub fn run_gui(
             w.set_setting_minimize_to_tray(cfg.minimize_to_tray);
             w.set_setting_launch_on_startup(cfg.launch_on_startup);
             w.set_setting_auto_check_updates(cfg.auto_check_updates);
+            w.set_setting_require_mutating_approval(cfg.require_mutating_tool_approval);
             w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
             w.set_setting_data_dir(custom_data_dir_override().unwrap_or_default().into());
         }
@@ -1906,6 +1907,23 @@ pub fn run_gui(
             let _ = gw.update_config(|c| {
                 c.auto_check_updates = auto_chk;
             });
+        });
+    }
+
+    {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_set_require_mutating_approval(move |req| {
+            if let Err(e) = gw.update_config(|c| {
+                c.require_mutating_tool_approval = req;
+            }) {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_setting_require_mutating_approval(
+                        gw.config_snapshot().require_mutating_tool_approval,
+                    );
+                    set_banner(&w, true, format!("Failed to save setting: {e}"));
+                }
+            }
         });
     }
 

@@ -1012,7 +1012,8 @@ impl McpGateway {
             .iter()
             .any(|t| t == &tool_name || t == &format!("{plugin_id}__{tool_name}"));
         let needs_approval = explicit_approval
-            || (self.approval.has_ui_subscriber()
+            || (cfg.require_mutating_tool_approval
+                && self.approval.has_ui_subscriber()
                 && crate::gateway::safety::is_tool_mutating_with_annotations(
                     &tool_name,
                     annotations,
@@ -1020,11 +1021,18 @@ impl McpGateway {
                 ));
         if needs_approval {
             let preview = serde_json::to_string(&arguments).unwrap_or_default();
-            if let Err(reason) = self
+            let blocked_reason = match self
                 .approval
                 .request_approval(&manifest.id, &tool_name, preview)
                 .await
             {
+                Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession) => None,
+                Ok(ApprovalDecision::Deny) => Some(format!(
+                    "User denied execution of `{plugin_id}__{tool_name}`."
+                )),
+                Err(reason) => Some(reason),
+            };
+            if let Some(reason) = blocked_reason {
                 let ms = start.elapsed().as_millis() as i64;
                 self.metrics.record_call(false);
                 let _ = self.db.log_audit(

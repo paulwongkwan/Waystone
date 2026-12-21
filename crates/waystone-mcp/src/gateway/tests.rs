@@ -1789,4 +1789,87 @@ for line in sys.stdin:
         let text = res.content[0].text.as_deref().unwrap_or("");
         assert!(text.contains("allow_agent_custom_plugins"));
     }
+
+    #[tokio::test]
+    async fn mutating_tool_approval_opt_in_and_deny_enforced() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.require_mutating_tool_approval);
+        cfg.watched_skill_dirs.clear();
+        let (mock_manifest, mock_ucfg) =
+            write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        cfg.custom_plugins.push(mock_manifest);
+        cfg.plugins.insert("mock-time".into(), mock_ucfg);
+        let gw = Arc::new(McpGateway::new(db, cfg, vault).unwrap());
+        gw.refresh_plugin_tools("mock-time").await.unwrap();
+
+        let mut rx = gw.approval_broker().subscribe().unwrap();
+
+        // Default (require_mutating_tool_approval = false): mutating tool executes without prompt.
+        let ok_default = gw
+            .call_discovered_tool("mock-time__delete_timezone", json!({ "timezone": "UTC" }))
+            .await;
+        assert!(!ok_default.is_error);
+        assert!(rx.try_recv().is_err());
+
+        // Enable global mutating-tool approval.
+        gw.update_config(|c| {
+            c.require_mutating_tool_approval = true;
+        })
+        .unwrap();
+
+        // Deny must block execution and return an error.
+        let gw_deny = Arc::clone(&gw);
+        let deny_task = tokio::spawn(async move {
+            gw_deny
+                .call_discovered_tool("mock-time__delete_timezone", json!({ "timezone": "UTC" }))
+                .await
+        });
+        let deny_id = match rx.recv().await.unwrap() {
+            ApprovalEvent::Requested(req) => {
+                assert_eq!(req.plugin_id, "mock-time");
+                assert_eq!(req.tool_name, "delete_timezone");
+                req.id
+            }
+            ApprovalEvent::Expired { .. } => panic!("expected Requested event"),
+        };
+        assert!(gw.approval_broker().resolve(&deny_id, ApprovalDecision::Deny));
+        let deny_res = deny_task.await.unwrap();
+        assert!(deny_res.is_error);
+        let deny_text = deny_res.content[0].text.as_deref().unwrap_or("");
+        assert!(deny_text.to_ascii_lowercase().contains("denied"));
+
+        // AllowOnce must execute and succeed.
+        let gw_allow = Arc::clone(&gw);
+        let allow_task = tokio::spawn(async move {
+            gw_allow
+                .call_discovered_tool("mock-time__delete_timezone", json!({ "timezone": "UTC" }))
+                .await
+        });
+        let allow_id = match rx.recv().await.unwrap() {
+            ApprovalEvent::Requested(req) => req.id,
+            ApprovalEvent::Expired { .. } => panic!("expected Requested event"),
+        };
+        assert!(gw
+            .approval_broker()
+            .resolve(&allow_id, ApprovalDecision::AllowOnce));
+        let allow_res = allow_task.await.unwrap();
+        assert!(!allow_res.is_error);
+    }
 }
