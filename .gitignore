@@ -1,5 +1,6 @@
 /target/
 /dist/
+/.agents/
 **/*.rs.bk
 *.waystone.bak
 *.waystone.tmp
