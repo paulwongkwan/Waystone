@@ -212,6 +212,7 @@ pub fn run_gui(
             w.set_setting_launch_on_startup(cfg.launch_on_startup);
             w.set_setting_auto_check_updates(cfg.auto_check_updates);
             w.set_setting_require_mutating_approval(cfg.require_mutating_tool_approval);
+            w.set_setting_allow_private_remote_mcp(cfg.allow_private_remote_mcp);
             w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
             w.set_setting_data_dir(custom_data_dir_override().unwrap_or_default().into());
         }
@@ -1928,6 +1929,23 @@ pub fn run_gui(
     }
 
     {
+        let gw = Arc::clone(&gateway);
+        let ui_weak = ui.as_weak();
+        ui.on_set_allow_private_remote_mcp(move |allow| {
+            if let Err(e) = gw.update_config(|c| {
+                c.allow_private_remote_mcp = allow;
+            }) {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_setting_allow_private_remote_mcp(
+                        gw.config_snapshot().allow_private_remote_mcp,
+                    );
+                    set_banner(&w, true, format!("Failed to save setting: {e}"));
+                }
+            }
+        });
+    }
+
+    {
         let rt = rt_handle.clone();
         let ui_weak = ui.as_weak();
         let upd_arc = Arc::clone(&latest_update);
@@ -2534,7 +2552,9 @@ pub fn run_gui(
             let rp_c = rp.clone();
             let rd_c = rd.clone();
             rt.spawn(async move {
-                let res = gw_bg.add_custom_plugin(manifest, true, vec![]).await;
+                let res = gw_bg
+                    .add_custom_plugin_with_policy(manifest, true, vec![], true)
+                    .await;
                 let _ = slint::invoke_from_event_loop(move || {
                     match res {
                         Ok(_) => {
@@ -2582,7 +2602,7 @@ pub fn run_gui(
                 let opt_id = if fb_id.is_empty() { None } else { Some(fb_id.as_str()) };
                 let opt_name = if fb_name.is_empty() { None } else { Some(fb_name.as_str()) };
                 let res = gw_bg
-                    .add_custom_plugins_from_json(&raw_str, opt_id, opt_name, true)
+                    .add_custom_plugins_from_json_with_policy(&raw_str, opt_id, opt_name, true, true)
                     .await;
                 let _ = slint::invoke_from_event_loop(move || {
                     match res {

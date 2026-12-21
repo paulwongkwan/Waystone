@@ -13,6 +13,17 @@ impl McpGateway {
         attach: bool,
         secrets: Vec<(String, String)>,
     ) -> Result<Value> {
+        self.add_custom_plugin_with_policy(manifest, attach, secrets, false)
+            .await
+    }
+
+    pub async fn add_custom_plugin_with_policy(
+        &self,
+        manifest: PluginManifest,
+        attach: bool,
+        secrets: Vec<(String, String)>,
+        allow_private_urls: bool,
+    ) -> Result<Value> {
         let id = manifest.id.trim().to_string();
         let name = manifest.name.trim().to_string();
         if id.is_empty() || name.is_empty() {
@@ -25,7 +36,7 @@ impl McpGateway {
             }
             PluginRuntime::RemoteHttp { url, .. } => {
                 let cfg = self.config_snapshot();
-                validate_remote_mcp_url(url, cfg.allow_private_remote_mcp)?;
+                validate_remote_mcp_url(url, allow_private_urls || cfg.allow_private_remote_mcp)?;
             }
             _ => {}
         }
@@ -189,13 +200,34 @@ impl McpGateway {
         fallback_name: Option<&str>,
         attach: bool,
     ) -> Result<Value> {
+        self.add_custom_plugins_from_json_with_policy(
+            raw_json,
+            fallback_id,
+            fallback_name,
+            attach,
+            false,
+        )
+        .await
+    }
+
+    pub async fn add_custom_plugins_from_json_with_policy(
+        &self,
+        raw_json: &str,
+        fallback_id: Option<&str>,
+        fallback_name: Option<&str>,
+        attach: bool,
+        allow_private_urls: bool,
+    ) -> Result<Value> {
         let entries = parse_custom_mcp_json(raw_json, fallback_id, fallback_name)?;
         let mut added = Vec::new();
         let mut errors = Vec::new();
 
         for (manifest, secrets) in entries {
             let pid = manifest.id.clone();
-            match self.add_custom_plugin(manifest, attach, secrets).await {
+            match self
+                .add_custom_plugin_with_policy(manifest, attach, secrets, allow_private_urls)
+                .await
+            {
                 Ok(val) => added.push(val),
                 Err(err) => errors.push(format!("{pid}: {err}")),
             }

@@ -193,6 +193,7 @@ export component WaystoneWindow inherits Window {
     in-out property <int> guidance-rule-tokens: 0;
     in-out property <bool> setting-auto-check-updates: true;
     in-out property <bool> setting-require-mutating-approval: false;
+    in-out property <bool> setting-allow-private-remote-mcp: false;
     in-out property <string> app-version: "0.1.0-beta.22";
     in-out property <bool> update-available: false;
     in-out property <bool> update-dismissed: false;
@@ -341,6 +342,7 @@ export component WaystoneWindow inherits Window {
     callback remove-plugin-oauth-account(string, string);
     callback set-auto-check-updates(bool);
     callback set-require-mutating-approval(bool);
+    callback set-allow-private-remote-mcp(bool);
     callback check-for-updates();
     callback download-and-install-update();
 
@@ -1024,7 +1026,7 @@ export component WaystoneWindow inherits Window {
                             if root.custom-plugin-mode == "Remote HTTP" && root.width >= 880px : HorizontalLayout {
                                 vertical-stretch: 0;
                                 spacing: 8px;
-                                LineEdit { placeholder-text: Tr.zh-hk ? "MCP 端點網址 (https://...)" : "MCP Endpoint URL (https://...)"; text <=> root.custom-plugin-url; horizontal-stretch: 1; min-width: 0px; }
+                                LineEdit { placeholder-text: Tr.zh-hk ? "MCP 端點網址 (https://... 或 http://localhost:...)" : "MCP Endpoint URL (https://... or http://localhost:...)"; text <=> root.custom-plugin-url; horizontal-stretch: 1; min-width: 0px; }
                                 VerticalLayout {
                                     alignment: center;
                                     CheckBox { text: Tr.zh-hk ? "需要 OAuth 2.1 (Chrome)" : "Requires OAuth 2.1 (Chrome)"; checked <=> root.custom-plugin-oauth; }
@@ -1033,7 +1035,7 @@ export component WaystoneWindow inherits Window {
                             if root.custom-plugin-mode == "Remote HTTP" && root.width < 880px : VerticalLayout {
                                 vertical-stretch: 0;
                                 spacing: 8px;
-                                LineEdit { placeholder-text: Tr.zh-hk ? "MCP 端點網址 (https://...)" : "MCP Endpoint URL (https://...)"; text <=> root.custom-plugin-url; min-width: 0px; }
+                                LineEdit { placeholder-text: Tr.zh-hk ? "MCP 端點網址 (https://... 或 http://localhost:...)" : "MCP Endpoint URL (https://... or http://localhost:...)"; text <=> root.custom-plugin-url; min-width: 0px; }
                                 CheckBox { text: Tr.zh-hk ? "需要 OAuth 2.1 (Chrome)" : "Requires OAuth 2.1 (Chrome)"; checked <=> root.custom-plugin-oauth; }
                             }
                             if root.custom-plugin-mode == "Paste JSON" : VerticalLayout {
@@ -3130,6 +3132,13 @@ export component WaystoneWindow inherits Window {
                                             : "Prompt for approval before running mutating tools";
                                         checked <=> root.setting-require-mutating-approval;
                                         toggled => { root.set-require-mutating-approval(self.checked); }
+                                    }
+                                    CheckBox {
+                                        text: Tr.zh-hk
+                                            ? "允許代理註冊自訂 MCP 時使用區域網路／私人 HTTP 網址"
+                                            : "Allow private / LAN HTTP URLs for agent-added custom MCP plugins";
+                                        checked <=> root.setting-allow-private-remote-mcp;
+                                        toggled => { root.set-allow-private-remote-mcp(self.checked); }
                                     }
                                 }
                             }

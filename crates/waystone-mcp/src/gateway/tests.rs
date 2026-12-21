@@ -1872,4 +1872,76 @@ for line in sys.stdin:
         let allow_res = allow_task.await.unwrap();
         assert!(!allow_res.is_error);
     }
+
+    #[tokio::test]
+    async fn custom_plugin_local_and_lan_url_policy_works() {
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var("WAYSTONE_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("WAYSTONE_DATA_DIR");
+                }
+            }
+        }
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let _env_reset = EnvReset(std::env::var_os("WAYSTONE_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.allow_private_remote_mcp);
+        cfg.watched_skill_dirs.clear();
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        let make_http = |id: &str, url: &str| PluginManifest {
+            id: id.into(),
+            name: id.into(),
+            description: "Test HTTP plugin".into(),
+            category: "Custom".into(),
+            runtime: PluginRuntime::RemoteHttp {
+                url: url.into(),
+                auth_mode: AuthMode::None,
+            },
+            default_enabled: false,
+            custom: true,
+            bundled_skill_names: vec![],
+            setup_instructions: None,
+            setup_url: None,
+            source_url: Some(url.into()),
+            secret_required: false,
+        };
+
+        // Loopback HTTP URL works out of the box even when allow_private_remote_mcp is false.
+        assert!(gw
+            .add_custom_plugin(
+                make_http("local-loopback", "http://127.0.0.1:19999/mcp"),
+                false,
+                vec![],
+            )
+            .await
+            .is_ok());
+
+        // LAN HTTP URL is rejected under default agent policy, but allowed via UI policy.
+        assert!(gw
+            .add_custom_plugin(
+                make_http("lan-agent", "http://192.168.1.50:8080/mcp"),
+                false,
+                vec![],
+            )
+            .await
+            .is_err());
+        assert!(gw
+            .add_custom_plugin_with_policy(
+                make_http("lan-ui", "http://192.168.1.50:8080/mcp"),
+                false,
+                vec![],
+                true,
+            )
+            .await
+            .is_ok());
+    }
 }

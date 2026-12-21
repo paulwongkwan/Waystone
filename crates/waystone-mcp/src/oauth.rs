@@ -45,17 +45,18 @@ pub(crate) fn validate_oauth_endpoint_url(raw: &str, label: &str) -> Result<Url>
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("{label} is missing host"))?;
+    let host_unbracketed = host.trim_matches(['[', ']']);
+    let parsed_ip = host_unbracketed.parse::<std::net::IpAddr>().ok();
     let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "[::1]"
-        || host == "::1";
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback());
     match parsed.scheme() {
         "https" => {}
         "http" if is_loopback => {}
         other => anyhow::bail!("{label} must use https:// (got '{other}')"),
     }
     if !is_loopback {
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        if let Some(ip) = parsed_ip {
             if is_disallowed_ip(ip) {
                 anyhow::bail!("{label} targets a disallowed private/link-local IP");
             }

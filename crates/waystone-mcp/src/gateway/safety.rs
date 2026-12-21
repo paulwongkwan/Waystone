@@ -104,31 +104,82 @@ pub fn is_disallowed_remote_ip(ip: IpAddr) -> bool {
 }
 
 /// Validates a remote MCP server URL against SSRF targets unless `allow_private` is enabled.
+/// Loopback hosts (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`) are always permitted so local
+/// MCP servers work out of the box.
 pub fn validate_remote_mcp_url(raw: &str, allow_private: bool) -> Result<Url> {
     let parsed = Url::parse(raw.trim()).map_err(|e| anyhow::anyhow!("Invalid remote MCP URL: {e}"))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("Remote MCP URL missing host"))?;
-    let is_loopback_name = host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "[::1]"
-        || host == "::1";
+    let host_unbracketed = host.trim_matches(['[', ']']);
+    let parsed_ip = host_unbracketed.parse::<IpAddr>().ok();
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback());
 
     match parsed.scheme() {
         "https" => {}
-        "http" if allow_private || is_loopback_name => {}
-        other => anyhow::bail!("Remote MCP URL must use https:// (got '{other}')"),
+        "http" if is_loopback || allow_private => {}
+        other => anyhow::bail!(
+            "Remote MCP URL must use https:// (or http:// for localhost / when private URLs are enabled; got '{other}')"
+        ),
     }
 
-    if !allow_private {
-        if is_loopback_name || host.ends_with(".local") || host.ends_with(".internal") {
-            anyhow::bail!("Remote MCP URL targets a local/internal host (`{host}`)");
+    if !allow_private && !is_loopback {
+        if host.ends_with(".local") || host.ends_with(".internal") {
+            anyhow::bail!(
+                "Remote MCP URL targets a local/internal host (`{host}`). Enable \"Allow private / LAN HTTP URLs for agent-added custom MCP plugins\" (`allow_private_remote_mcp`) in Settings to allow LAN/internal hosts."
+            );
         }
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if let Some(ip) = parsed_ip {
             if is_disallowed_remote_ip(ip) {
-                anyhow::bail!("Remote MCP URL targets a disallowed private/loopback/metadata IP (`{ip}`)");
+                anyhow::bail!(
+                    "Remote MCP URL targets a disallowed private/metadata IP (`{ip}`). Enable \"Allow private / LAN HTTP URLs for agent-added custom MCP plugins\" (`allow_private_remote_mcp`) in Settings to allow LAN servers."
+                );
             }
         }
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_remote_mcp_url_allows_loopback_by_default() {
+        for url in [
+            "http://localhost:3000/mcp",
+            "http://127.0.0.1:12306/mcp",
+            "http://127.0.0.2:8080/mcp",
+            "http://[::1]:8080/mcp",
+            "https://localhost:8443/mcp",
+            "http://app.localhost:9000/mcp",
+            "https://example.com/mcp",
+        ] {
+            assert!(
+                validate_remote_mcp_url(url, false).is_ok(),
+                "expected allowed by default: {url}"
+            );
+        }
+
+        // Non-loopback http:// rejected by default
+        assert!(validate_remote_mcp_url("http://example.com/mcp", false).is_err());
+
+        // Private / LAN / metadata rejected by default, allowed when allow_private = true
+        for url in [
+            "http://192.168.1.50:8080/mcp",
+            "http://169.254.169.254/latest",
+            "http://nas.local:8080/mcp",
+        ] {
+            assert!(
+                validate_remote_mcp_url(url, false).is_err(),
+                "expected rejected by default: {url}"
+            );
+            assert!(
+                validate_remote_mcp_url(url, true).is_ok(),
+                "expected allowed when allow_private=true: {url}"
+            );
+        }
+    }
 }
