@@ -67,6 +67,29 @@ impl SessionStore {
         Self::enforce_cap_locked(&mut inner);
     }
 
+    /// Registers additional lookup aliases (e.g. executable name, `comm`, `WM_CLASS` tokens)
+    /// pointing to an already-cached `window_id`.
+    pub fn register_aliases(&self, window_id: i64, aliases: &[String]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.by_window.contains_key(&window_id) {
+            return;
+        }
+        for raw in aliases {
+            let cleaned = raw.replace('\0', " ");
+            let norm = Self::normalize_key(&cleaned);
+            if !norm.is_empty() {
+                inner.last_window_by_app.insert(norm.clone(), window_id);
+                for tok in norm.split_whitespace() {
+                    if !tok.is_empty() {
+                        inner
+                            .last_window_by_app
+                            .insert(tok.to_string(), window_id);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn get_by_window_id(&self, window_id: i64) -> Option<CachedAppState> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,6 +228,12 @@ impl SessionStore {
         }
     }
 
+    pub fn remove_window(&self, window_id: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.by_window.remove(&window_id);
+        inner.last_window_by_app.retain(|_, wid| *wid != window_id);
+    }
+
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.by_window.clear();
@@ -316,21 +345,15 @@ pub fn resolve_point_to_screen(
                 )
             })?;
             let req_sid = screenshot_id.map(str::trim).filter(|s| !s.is_empty());
-            if let Some(sid) = req_sid {
-                if meta.screenshot_id != sid {
-                    return Err(DesktopError::stale(format!(
-                        "Screenshot id `{sid}` does not match latest screenshot `{}` for this window; pass the latest screenshot_id or take a fresh screenshot.",
-                        meta.screenshot_id
-                    )));
-                }
-            } else if meta.is_region {
+            let Some(sid) = req_sid else {
                 return Err(DesktopError::invalid_args(format!(
-                    "Last screenshot (`{}`) for this window was a cropped region (offset:{:.0},{:.0}, {}x{}); pass `screenshot_id: \"{}\"` to target that crop, use `coord_space: \"window\"` for window-local pixels, or take a full-window screenshot first.",
-                    meta.screenshot_id,
-                    meta.offset_x,
-                    meta.offset_y,
-                    meta.width,
-                    meta.height,
+                    "`coord_space: \"screenshot\"` requires `screenshot_id` from a prior `get_app_state(include_screenshot: true)` call (latest for this window: `{}`).",
+                    meta.screenshot_id
+                )));
+            };
+            if meta.screenshot_id != sid {
+                return Err(DesktopError::stale(format!(
+                    "Screenshot id `{sid}` does not match latest screenshot `{}` for this window; pass the latest screenshot_id or take a fresh screenshot.",
                     meta.screenshot_id
                 )));
             }
@@ -696,5 +719,17 @@ mod tests {
         assert!(store.record_action_outcome(77, "click:10,20".into(), false));
         assert!(!store.record_action_outcome(77, "click:10,20".into(), true));
         assert!(!store.record_action_outcome(77, "click:10,20".into(), false));
+    }
+
+    #[test]
+    fn register_aliases_enables_executable_name_lookup() {
+        let store = SessionStore::new();
+        let mut s = dummy_state("Upload Section - Dreamstime - Chromium", 555, Instant::now());
+        s.window_id = 9001;
+        store.put(s);
+        assert!(store.get("chrome").is_none());
+        store.register_aliases(9001, &["chrome".into(), "chromium\0Chromium".into()]);
+        assert_eq!(store.get("chrome").unwrap().window_id, 9001);
+        assert_eq!(store.get("chromium").unwrap().window_id, 9001);
     }
 }

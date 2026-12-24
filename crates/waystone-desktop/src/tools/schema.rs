@@ -88,7 +88,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, Taskbar, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows" },
                     "include_ax": { "type": "boolean", "default": true, "description": "Include accessibility tree, focus, and selection" },
                     "include_screenshot": { "type": "boolean", "default": false, "description": "Capture and return a resized screenshot (default false)" },
@@ -98,7 +98,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                             { "type": "integer", "minimum": 1 },
                             { "type": "string", "enum": ["max"] }
                         ],
-                        "description": "Max characters per element text/value (default 500 or \"max\")"
+                        "description": "Max characters per element text/value (default 500 or \"max\"). Note: TreeHash hashes the rendered tree at the requested text_limit/interactive_only settings."
                     },
                     "max_tree_nodes": { "type": "integer", "minimum": 1, "description": "Max accessibility nodes (default 1200)" },
                     "max_tree_depth": { "type": "integer", "minimum": 1, "description": "Max accessibility tree depth (default 64)" },
@@ -110,7 +110,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                             { "type": "integer" },
                             { "type": "string" }
                         ],
-                        "description": "Previous tree_hash for delta/unchanged checks"
+                        "description": "Previous tree_hash for delta/unchanged checks (must be generated with matching text_limit/interactive_only settings)"
                     },
                     "since_image_hash": { "type": "string", "description": "Previous image_hash for delta/unchanged checks" },
                     "only_if_changed": { "type": "boolean", "default": false, "description": "Return unchanged: true when hashes match" },
@@ -139,7 +139,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "text": { "type": "string", "description": "Match element name or value" },
                     "role": { "type": "string", "description": "Control role (e.g. Button, Edit, MenuItem, CheckBox)" },
@@ -156,7 +156,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id" },
                     "wait_for_text": { "type": "string", "description": "Substring to wait for in the accessibility tree" },
                     "wait_for_role": { "type": "string", "description": "Role name to wait for" },
@@ -174,7 +174,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
@@ -188,7 +188,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional modifier keys held during click" },
                     "verify_patch": { "type": "boolean", "description": "Verify 16x16 visual patch matches cached screenshot before clicking" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh: ax (default), full, or none" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "additionalProperties": false
             }),
@@ -199,7 +199,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
@@ -209,7 +209,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\"" },
                     "dwell_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Optional hover dwell time in ms" },
                     "hover_method": { "type": "string", "enum": ["auto", "app_post", "global"], "description": "Hover delivery method (default auto)" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "additionalProperties": false
             }),
@@ -220,13 +220,13 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
                     "action": { "type": "string", "enum": ["invoke", "default_action", "toggle", "select", "expand", "collapse", "focus", "increment", "decrement"], "description": "Accessibility action name" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -238,7 +238,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
@@ -248,7 +248,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for (x, y)" },
                     "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\"" },
                     "pages": { "type": "number", "exclusiveMinimum": 0, "description": "Viewport pages to scroll (> 0, default 1)" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["direction"],
                 "additionalProperties": false
@@ -260,7 +260,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "from_x": { "type": "number" },
                     "from_y": { "type": "number" },
@@ -273,7 +273,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "steps": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Interpolation steps (default 12)" },
                     "duration_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Total drag duration in ms" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky drag" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["from_x", "from_y", "to_x", "to_y"],
                 "additionalProperties": false
@@ -285,14 +285,14 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "text": { "type": "string", "minLength": 1, "description": "Non-empty literal text to type" },
                     "element_id": { "type": "string", "description": "Element ID to focus before typing" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Optional element index to focus before typing" },
                     "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto)" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags risky input" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -304,12 +304,12 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "key": { "type": "string", "description": "Key or key-combination (e.g. Return, Ctrl+A)" },
                     "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto)" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky shortcut" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["key"],
                 "additionalProperties": false
@@ -321,13 +321,13 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "App name, window title, or PID (optional when `window_id` is provided)" },
+                    "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
                     "value": { "type": "string", "description": "Value to assign" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["value"],
                 "additionalProperties": false
@@ -341,7 +341,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                 "properties": {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"] }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "additionalProperties": false
             }),
@@ -359,7 +359,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "width": { "type": "integer", "minimum": 120, "description": "Optional target window width in physical pixels" },
                     "height": { "type": "integer", "minimum": 80, "description": "Optional target window height in physical pixels" },
                     "display": { "type": "string", "description": "Optional target display id (offsets x, y from that display's work_area)" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "additionalProperties": false
             }),
@@ -370,6 +370,8 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
+                    "app": { "type": "string", "description": "Optional default app name, executable, window title, or PID inherited by items that omit `app`" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional default window_id inherited by items that omit `window_id`" },
                     "action": { "type": "string", "enum": ["draw", "clear"], "default": "draw", "description": "Whether to draw annotations or clear active overlays" },
                     "duration_ms": { "type": "integer", "minimum": 250, "maximum": 30000, "description": "Auto-fade duration in ms (default 4000)" },
                     "items": {
@@ -408,7 +410,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "Default target app name, window title, or PID" },
+                    "app": { "type": "string", "description": "Default target app name, executable, window title, or PID" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Default target window_id" },
                     "steps": {
                         "type": "array",
@@ -456,7 +458,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "action": { "type": "string", "enum": ["minimize", "maximize", "restore", "close", "snap_left", "snap_right", "center"], "description": "Window management action" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation required for action=\"close\"" },
-                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "description": "Post-action state refresh (default ax)" }
+                    "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -464,11 +466,12 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "get_action_log".into(),
-            description: "Return recent Desktop Pilot action trace entries (up to 200 most recent).".into(),
+            description: "Return recent gateway audit activity (matching Overview -> Recent Gateway Activity) plus in-process Desktop Pilot action trace entries (up to 200 most recent).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max entries to return (default 50)" }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max entries to return (default 50)" },
+                    "plugin": { "type": "string", "description": "Optional plugin ID filter (e.g. \"desktop-pilot\"); omit for all recent gateway activity" }
                 },
                 "additionalProperties": false
             }),

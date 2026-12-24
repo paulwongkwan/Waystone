@@ -377,7 +377,12 @@ impl StdioClient {
     }
 
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value> {
-        self.request_with_timeout(method, params, Duration::from_secs(45))
+        let secs = std::env::var("WAYSTONE_STDIO_CALL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(5, 120))
+            .unwrap_or(20);
+        self.request_with_timeout(method, params, Duration::from_secs(secs))
             .await
     }
 

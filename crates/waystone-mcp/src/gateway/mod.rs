@@ -589,9 +589,9 @@ impl McpGateway {
     /// full server catalog already advertised on `search_tools`.
     pub fn build_mcp_instructions(&self) -> String {
         if self.enabled_manifests().is_empty() {
-            "Waystone MCP Gateway: use `search_tools` to find tools, skills, and `waystone__*` plugin tools; use `call_tool` for single calls, `skill:<name>`, or JS `code` mode.".into()
+            "Waystone MCP Gateway: use `search_tools` to find tools, skills, and `waystone__*` plugin tools. Returned `qualified_name` values are not direct top-level MCP tools — invoke them via `call_tool(name, arguments)`, `call_tool(name: \"skill:<qualified_name>\")` after `search_tools(kind: \"skills\")`, or JS `code` mode (`await call(name, args)`).".into()
         } else {
-            "Waystone MCP Gateway: use `search_tools` to discover enabled tools (TS signatures), skills, and `waystone__*` tools; use `call_tool` for single calls, `skill:<name>`, or JS `code` mode (prefer `code` mode for `list_*`/`search_*`/multi-step filtering and `saveVar`/`getVar`).".into()
+            "Waystone MCP Gateway: use `search_tools` to discover enabled tools (TS signatures), skills (`kind: \"skills\"`), and `waystone__*` tools. Returned `qualified_name` values are not direct top-level MCP tools — invoke them via `call_tool(name, arguments)`, `call_tool(name: \"skill:<qualified_name>\")`, or JS `code` mode (prefer `code` mode for `list_*`/`search_*`/multi-step filtering and `saveVar`/`getVar`).".into()
         }
     }
 

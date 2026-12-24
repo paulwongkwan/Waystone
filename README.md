@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v0.1.0--beta.21-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.21)
+[![Release](https://img.shields.io/badge/release-v0.1.0--beta.24-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
@@ -32,11 +32,11 @@ An **MCP Gateway** is a single local proxy and control plane that sits between y
 
 | Challenge Without a Gateway | With Waystone MCP Gateway |
 | :--- | :--- |
-| **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **2-Tool Code Mode (`search_tools` + `call_tool`)** — Clients see just 2 always-allowed meta-tools backed by hybrid **BM25 + SQLite FTS5** search with compact TypeScript signatures, an ephemeral >12 KB scratchpad, and a sandboxed **QuickJS** `code` runner (`saveVar`/`getVar`, `Promise.all`) to chain/filter calls in one turn. |
+| **Context Window Bloat** — Loading 150–400 raw MCP tool schemas into every turn consumes 30k–80k tokens before you even ask a question. | **2-Tool Code Mode (`search_tools` + `call_tool`)** — Clients see just 2 always-allowed meta-tools over stateless-compatible Streamable HTTP (`DELETE /mcp` terminates sessions and clears state), backed by hybrid **BM25 + SQLite FTS5** search with compact TypeScript signatures (`page` pagination), unguessable session-scoped >12 KB scratchpad IDs, and a sandboxed **QuickJS** `code` runner (15s default `timeout_ms`, async `await`ed `saveVar`/`getVar`, `Promise.all`). |
 | **Config Duplication Across Clients** — Adding GitHub, Firebase, Google Drive, or Playwright means copying JSON/TOML and tokens into 5+ apps manually. | **Configure Once, Connect Everywhere** — Manage 28 official & built-in MCP servers + custom servers once in Waystone (or on-demand via `waystone__add_plugin`/`waystone__remove_plugin`) and 1-click connect up to **21 AI clients** (with automatic `.waystone.bak` backups). |
 | **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
 | **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`), **macOS Keychain (AES-256-GCM)**, or **Linux Secret Service + AES-256-GCM**, alongside centralized OAuth 2.1 + PKCE sign-in. |
-| **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Approval Modal, Doctor & Profiles** — Toggle **Safe Mode (Read-Only)**, flag tools for **Interactive Human Approval**, switch **Workspace Profiles**, run **Doctor & Diagnostics ZIP** (`waystone doctor` / `waystone status` / `waystone export-diagnostics`), and inspect live `stderr` + SQLite audit logs. |
+| **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Approval Modal, Diagnostics & Profiles** — Toggle **Safe Mode (Read-Only)**, flag tools for **Interactive Human Approval**, switch **Workspace Profiles**, export **Diagnostics ZIP** in Settings (or run `waystone doctor` / `waystone status` / `waystone export-diagnostics`), and inspect live `stderr` + SQLite audit logs (`desktop-pilot__get_action_log`). |
 | **Heavy / Brittle Desktop Automation** — Separate Python/Docker computer-use sidecars burn hundreds of MBs of RAM and rely on blind screenshot clicks that break across DPI scales. | **Built-In Desktop Pilot (Native Computer Use)** — 23 in-process Rust tools with zero extra RAM: native accessibility trees (`interactive_only`), pure-Rust 4:2:0 JPEG encoding, OCR (`tesseract`), Guide Mode overlays, multi-monitor `PerMonitorV2` physical pixels, and read-back verification. |
 
 ---
@@ -85,7 +85,7 @@ flowchart LR
     end
 
     subgraph Servers["28 Official & Built-In MCP Servers + 36 External Skills"]
-        DP["Built-In Computer Use (1)<br/>Desktop Pilot (19 cross-platform UI, screen & guide tools)"]
+        DP["Built-In Computer Use (1)<br/>Desktop Pilot (23 cross-platform UI, screen & guide tools)"]
         ST["Lazy npx / uvx Stdio (6)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB · gflow"]
         OA["Remote HTTP & OAuth 2.1 (12)<br/>Docs · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
@@ -103,8 +103,8 @@ flowchart LR
 - 🖥️ **Adaptive Native Cross-Platform Desktop UI & Tray / Menu Bar** *(Slint Software Renderer)*:
   - Pure Rust native binary for **Windows (`x64` & `ARM64`)**, **macOS (Apple Silicon `arm64`)**, and **Linux (`x86_64` & `aarch64` ARM64)** — ~15–28 MB RAM with window open, ~4–8 MB minimized.
   - Fully adaptive layouts across compact (`800×600`), default, and wide windows with shrink-to-fit Inspector drawers, responsive server cards/badges, quick dismiss (`×`) on **My Catalog**, bilingual UI (**English** & **繁體中文（香港）**), **Dark / Light** themes, **Minimize to System Tray / Menu Bar**, and **Start on Login**.
-- 🖱️ **Built-In Desktop Pilot (Native Computer Use, 19 Tools, Zero Extra RAM)**:
-  - Runs in-process inside Waystone with zero child processes across **Windows, macOS & Linux** (`list_displays`, `capture_screen`, `list_apps`, `list_windows`, `get_app_state`, `query_elements`, `wait_for_state`, `annotate_screen`, `click`, `hover`, `perform_secondary_action`, `scroll`, `drag`, `type_text`, `press_key`, `set_value`, `focus_window`, `move_window`, `batch_actions`).
+- 🖱️ **Built-In Desktop Pilot (Native Computer Use, 23 Tools, Zero Extra RAM)**:
+  - Runs in-process inside Waystone with zero child processes across **Windows, macOS & Linux** (23 tools including `clipboard`, `manage_window`, `get_action_log`, and `reset_kill_switch`).
   - Full **multi-monitor & mixed-DPI awareness** (`PerMonitorV2`, `normalized` `0..=1000` & physical screen coordinates, `capture_screen` per-display or full virtual desktop, exact `move_window` across scaling boundaries), click-through **Guide Mode** overlays (`annotate_screen`), **Slim & Fast** engine (`interactive_only` compact filtering, pure-Rust zero-dep baseline JPEG encoder, `O(1)` live UIA re-acquisition, zero-copy GDI capture, and a warm 30s auto-expiring worker thread with 0 idle background threads), Read-Only Safe Mode compatibility, live **Global Physical Input & Shortcuts** toggle, and optional deterministic safety gate (`WAYSTONE_DESKTOP_SAFETY_GATE=1`).
 - 🧩 **28 Curated Official & Built-In MCP Servers (Zero Docker)**:
   - **1 built-in native Computer Use plugin** (`Desktop Pilot`), **6 lazy-spawned `npx` / `uvx` / CLI stdio servers** (including **Google Flow (`gflow`)**, Windows Job Object / Unix PGID supervision, neutral `npx` working directory, and direct Windows `node.exe` + bundled `npx-cli.js` invocation), **3 public no-auth Docs HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **7 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace `/mcp/v1` remote servers** with real-time MCP `list_changed` SSE / stdio notifications and dynamic `add_tool` / `remove_tool` support.
@@ -125,17 +125,17 @@ flowchart LR
 
 ## 🖱️ Desktop Pilot — Built-In Computer Use
 
-**Desktop Pilot** (`desktop-pilot`, powered by `waystone-desktop`) is Waystone's built-in native Computer Use MCP server. It runs **in-process inside Waystone with zero child processes and zero extra RAM**, and exposes **19 tools** to every connected AI client through `search_tools` → `call_tool`.
+**Desktop Pilot** (`desktop-pilot`, powered by `waystone-desktop`) is Waystone's built-in native Computer Use MCP server. It runs **in-process inside Waystone with zero child processes and zero extra RAM**, and exposes **23 tools** to every connected AI client through `search_tools` → `call_tool`.
 
 ### Key Capabilities
 
 - **Accessibility-First + Adaptive Vision**: Inspects native UI accessibility trees (`include_screenshot=false` by default, with `interactive_only` compact filtering and `ax_delta_summary` / `only_if_changed` delta checks), and captures resized screenshots using a **pure-Rust zero-dep baseline JPEG encoder**, **zero-copy GDI/`BitBlt` capture**, and `max_image_bytes` adaptive budgets only when visual inspection is needed.
 - **Slim & Fast Execution Engine**: Reuses a single warm worker thread that auto-exits after 30s idle (**0 idle background threads**), caches thread-local UIA/COM interfaces, skips redundant pre-action tree walks via fresh session hashes, and performs `O(1)` live UIA element re-acquisition before bounded DFS fallback.
-- **Multi-Monitor & Mixed-DPI Native**: Full `PerMonitorV2` DPI awareness using physical virtual-desktop pixel coordinates (including negative-origin displays) and `normalized` `0..=1000` coordinates, `list_displays`, per-display or full virtual-desktop `capture_screen`, and 2-pass cross-DPI `move_window` for exact window placement across scaling boundaries.
-- **Reliable Targeting & Post-Action Verification**: Direct `window_id` targeting that keeps working even after window titles change, automatic Chrome/Chromium cold-start accessibility warm-up, ComboBox dropdown auto-collapse, read-back verification for `type_text` / `set_value` / title-bar `drag`, and auto-refreshed window bounds on chained actions.
+- **Multi-Monitor & Mixed-DPI Native**: Full `PerMonitorV2` DPI awareness using physical virtual-desktop pixel coordinates (including negative-origin displays) and `normalized` `0..=1000` coordinates, `list_displays`, per-display or full virtual-desktop `capture_screen`, and 2-pass DWM-frame-compensated cross-DPI `move_window` for exact window placement across scaling boundaries.
+- **Lean Defaults & Reliable Verification**: Action tools default to `return_state: "none"` (lean receipts; pass `ax` or `full` when needed, or override with `WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE`), direct `window_id` targeting that keeps working even after window titles change, automatic Chrome/Chromium cold-start accessibility warm-up, ComboBox dropdown auto-collapse, read-back verification for `type_text` / `set_value` / title-bar `drag`, and auto-refreshed window bounds on chained actions.
 - **Safety & Input Controls**: Full **Safe Mode (Read-Only)** support (permits observation tools + `annotate_screen` Guide Mode and blocks all 11 input/window mutation tools), a live **Global Physical Input & Shortcuts** toggle in Desktop Pilot's inspector drawer (enabled by default; disable to restrict input to background-safe accessibility and window messages), and an opt-in **Deterministic Safety Gate** (`WAYSTONE_DESKTOP_SAFETY_GATE=1`, off by default) that blocks obfuscated destructive terminal commands and requires `confirm: true` on risky shortcuts/targets.
 
-### All 19 Tools
+### All 23 Tools
 
 | Tool | Category | Read-Only Safe Mode | Description |
 | :--- | :--- | :---: | :--- |
@@ -158,6 +158,10 @@ flowchart LR
 | `focus_window` | Input & Window Control | Blocked | Restore if minimized and bring the target window into the foreground |
 | `move_window` | Input & Window Control | Blocked | Place and optionally resize a window in physical screen pixels (or relative to a `display` work area) across mixed-DPI monitors |
 | `batch_actions` | Input & Window Control | Blocked | Execute `1..=32` ordered UI actions in one call with fail-fast error reporting and a single settled final snapshot |
+| `clipboard` | System & Diagnostics | Allowed | Read, write, or clear the OS clipboard (secrets such as `sk-ws-*` are redacted on read when SafetyMode is active; contents are never logged) |
+| `manage_window` | Input & Window Control | Blocked | Minimize, maximize, restore, close (`confirm: true` required), snap left/right, or center a window |
+| `get_action_log` | System & Diagnostics | Allowed | Return recent gateway SQLite audit activity (matching Overview → Recent Gateway Activity) plus in-process Desktop Pilot trace entries |
+| `reset_kill_switch` | System & Diagnostics | Allowed | Reset the Desktop Pilot double-Esc kill switch latch after user interruption |
 
 ### Coordinate Spaces & Typical Agent Workflow
 
@@ -173,9 +177,9 @@ flowchart LR
 
 ### Platform Support
 
-- **Windows (`x64` & `ARM64`)**: All 19 tools via UI Automation (UIA, including UWP `CoreWindow` & `LegacyIAccessible`) + Win32 + `PerMonitorV2` multi-monitor & GDI/BitBlt capture.
-- **macOS (`Apple Silicon arm64`)**: All 19 tools via Accessibility (`AXUIElement`) + `CGEvent` (with private `CGEventSource` & PID/window routing) + `CoreGraphics` screen/window capture — grant **Accessibility** and **Screen Recording** permissions to Waystone in **System Settings → Privacy & Security**.
-- **Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)**: All 19 tools via pure-Rust `zbus` AT-SPI2 + `x11rb` X11/XTest/XFixes + Wayland XDG Desktop Portals (`Screenshot`).
+- **Windows (`x64` & `ARM64`)**: All 23 tools via UI Automation (UIA, including UWP `CoreWindow` & `LegacyIAccessible`) + Win32 + `PerMonitorV2` multi-monitor & GDI/BitBlt capture.
+- **macOS (`Apple Silicon arm64`)**: All 23 tools via Accessibility (`AXUIElement`) + `CGEvent` (with private `CGEventSource` & PID/window routing) + `CoreGraphics` screen/window capture — grant **Accessibility** and **Screen Recording** permissions to Waystone in **System Settings → Privacy & Security**.
+- **Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)**: All 23 tools via pure-Rust `zbus` AT-SPI2 + `x11rb` X11/XTest/XFixes + Wayland XDG Desktop Portals (`Screenshot`).
 
 ---
 
@@ -242,12 +246,12 @@ flowchart LR
 
 ### Windows 10 / 11 (`x64` & `ARM64`)
 
-1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.18-x64-setup.exe`** (or **`Waystone-0.1.0-beta.18-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.18). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
-2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.18-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.24-x64-setup.exe`** (or **`Waystone-0.1.0-beta.24-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.24-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 
 ### macOS (Apple Silicon `arm64`, macOS 13+)
 
-1. Download **`Waystone-0.1.0-beta.18-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.18).
+1. Download **`Waystone-0.1.0-beta.24-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24).
 2. Open the `.dmg` and drag **`Waystone.app`** into **Applications**.
 3. **First-launch Gatekeeper note *(ad-hoc signed build)***: Because this open-source build is ad-hoc signed without a paid Apple Developer ID certificate, macOS Gatekeeper may quarantine the downloaded app on first launch. Run in Terminal:
    ```bash
@@ -257,16 +261,16 @@ flowchart LR
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
-1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.18-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.18), then run:
+1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.24-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24), then run:
    ```bash
-   chmod +x Waystone-0.1.0-beta.18-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.18-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.24-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.24-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.18-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.24-linux-amd64.deb
    ```
-3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.18-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.24-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
 ### Build from Source (Windows, macOS & Linux)
 
@@ -279,20 +283,20 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.18" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.18" -Arch arm64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.24" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.24" -Arch arm64
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.18
+./scripts/build-macos-dmg.sh 0.1.0-beta.24
 ```
 
 ```bash
 # Linux (x86_64 or aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.18
+bash scripts/build-linux.sh 0.1.0-beta.24
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*

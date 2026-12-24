@@ -1,6 +1,6 @@
+use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,32 @@ const MAX_VAR_KEY_CHARS: usize = 64;
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const ENTRY_TTL: Duration = Duration::from_secs(1800);
+
+/// Validates a Code Mode session variable key, rejecting empty, oversized, and prototype-polluting keys.
+pub fn validate_var_key(key: &str) -> Result<String, String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_VAR_KEY_CHARS {
+        return Err(format!(
+            "Variable key must be 1..={MAX_VAR_KEY_CHARS} characters."
+        ));
+    }
+    if matches!(trimmed, "__proto__" | "prototype" | "constructor") {
+        return Err(format!("Reserved variable key `{trimmed}` is not allowed."));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn random_result_id() -> String {
+    let mut bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(28);
+    out.push_str("res_");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 struct ScratchpadEntry {
@@ -38,7 +64,6 @@ struct VarEntry {
 /// Ephemeral in-memory ring buffer for large tool outputs and cross-turn Code Mode variables.
 #[derive(Debug, Default)]
 pub struct ResultScratchpad {
-    next_id: AtomicU64,
     entries: RwLock<VecDeque<ScratchpadEntry>>,
     vars: RwLock<HashMap<(String, String), VarEntry>>,
 }
@@ -64,7 +89,7 @@ impl ResultScratchpad {
             raw_text.truncate(cut);
             parsed_json = None;
         }
-        let id = format!("res_{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = random_result_id();
         let entry = ScratchpadEntry {
             id: id.clone(),
             session_id: session_id.to_string(),
@@ -124,11 +149,12 @@ impl ResultScratchpad {
         key: &str,
         value: Value,
     ) -> Result<(), String> {
-        let trimmed = key.trim();
-        if trimmed.is_empty() || trimmed.chars().count() > MAX_VAR_KEY_CHARS {
-            return Err(format!(
-                "Variable key must be 1..={MAX_VAR_KEY_CHARS} characters."
-            ));
+        let trimmed = validate_var_key(key)?;
+        if value.is_null() {
+            let mut guard = self.vars.write().unwrap_or_else(|e| e.into_inner());
+            prune_expired_vars(&mut guard);
+            guard.remove(&(session_id.to_string(), trimmed));
+            return Ok(());
         }
         let serialized = serde_json::to_string(&value)
             .map_err(|e| format!("Failed to serialize variable `{trimmed}`: {e}"))?;
@@ -142,7 +168,7 @@ impl ResultScratchpad {
         let mut guard = self.vars.write().unwrap_or_else(|e| e.into_inner());
         prune_expired_vars(&mut guard);
         guard.insert(
-            (session_id.to_string(), trimmed.to_string()),
+            (session_id.to_string(), trimmed),
             VarEntry {
                 value,
                 byte_len,
@@ -491,5 +517,22 @@ mod tests {
         assert_eq!(pad.list_vars(), vec!["items".to_string()]);
         assert!(pad.delete_var("items"));
         assert_eq!(pad.get_var("items"), None);
+
+        // M3: null clears var; missing returns None; reserved keys rejected (L6)
+        pad.set_var("clearme", json!("value")).unwrap();
+        pad.set_var("clearme", Value::Null).unwrap();
+        assert_eq!(pad.get_var("clearme"), None);
+        assert!(validate_var_key("__proto__").is_err());
+        assert!(validate_var_key("constructor").is_err());
+        assert!(validate_var_key("prototype").is_err());
+        assert!(pad.set_var("__proto__", json!({"polluted": true})).is_err());
+
+        // M1: unguessable non-sequential IDs and session isolation
+        let id_a = pad.store_for_session("sess-a", "t", "secret-a".into(), None);
+        let id_b = pad.store_for_session("sess-b", "t", "secret-b".into(), None);
+        assert!(id_a.starts_with("res_") && id_a.len() == 28);
+        assert_ne!(id_a, id_b);
+        assert!(pad.get_for_session("sess-b", &id_a).is_none());
+        assert!(pad.get_for_session("sess-a", &id_a).is_some());
     }
 }

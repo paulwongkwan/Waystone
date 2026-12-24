@@ -58,12 +58,13 @@ pub(super) async fn execute_batch_actions(args: Value, cfg: DesktopConfig, sessi
                     )));
                 }
                 if tool != "wait" {
-                    let step_args = step.get("args").and_then(|v| v.as_object());
-                    if step_args.is_none() {
-                        return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
-                            "Step {} (`{tool}`) requires an `args` object",
-                            idx + 1
-                        )));
+                    if let Some(a) = step.get("args").filter(|v| !v.is_null()) {
+                        if !a.is_object() {
+                            return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                                "Step {} (`{tool}`) `args` must be an object when provided",
+                                idx + 1
+                            )));
+                        }
                     }
                 }
             }
@@ -95,6 +96,39 @@ pub(super) async fn execute_batch_actions(args: Value, cfg: DesktopConfig, sessi
                 }
                 let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
                 if tool == "wait" {
+                    let wait_wid = step
+                        .get("args")
+                        .and_then(|a| a.get("window_id"))
+                        .and_then(|v| v.as_i64())
+                        .or(default_wid);
+                    if let Some(wid) = wait_wid {
+                        let check_params = GetStateParams {
+                            app: default_app.clone().unwrap_or_default(),
+                            window_id: Some(wid),
+                            include_ax: true,
+                            include_screenshot: false,
+                            text_limit: TextLimit::Default500,
+                            max_tree_nodes: 1,
+                            max_tree_depth: 1,
+                            max_image_edge: cfg.default_max_image_edge,
+                            image_format: ImageFormat::Jpeg,
+                            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                            region: None,
+                            since_tree_hash: None,
+                            since_image_hash: None,
+                            only_if_changed: false,
+                            private_window_only: false,
+                            interactive_only: false,
+                            include_ocr: false,
+                            diff_crop: false,
+                        };
+                        let s_chk = Arc::clone(&session);
+                        match run_desktop_blocking(move || backend::get_app_state(&check_params, &s_chk)).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => return DesktopToolResult::from_error(&e),
+                            Err(e) => return DesktopToolResult::from_error(&DesktopError::action_failed(e)),
+                        }
+                    }
                     let ms = step
                         .get("ms")
                         .and_then(|v| v.as_u64())
@@ -106,6 +140,7 @@ pub(super) async fn execute_batch_actions(args: Value, cfg: DesktopConfig, sessi
                 }
                 let mut step_args = step
                     .get("args")
+                    .filter(|v| !v.is_null())
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 if let Some(obj) = step_args.as_object_mut() {
@@ -213,17 +248,7 @@ pub(super) async fn execute_batch_actions(args: Value, cfg: DesktopConfig, sessi
                     }
                     out
                 }
-                Ok(Err(e)) => DesktopToolResult {
-                    content: vec![DesktopContent::Text(format!(
-                        "Completed {completed_steps} batch step(s) (post-batch state unavailable: {}).",
-                        e.message
-                    ))],
-                    is_error: false,
-                    structured_content: Some(json!({
-                        "completed_steps": completed_steps,
-                        "window_id": last_wid,
-                    })),
-                },
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
         }

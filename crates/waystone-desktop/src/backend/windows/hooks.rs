@@ -4,6 +4,10 @@ pub(super) struct HeldModifiersGuard {
 }
 
 impl HeldModifiersGuard {
+    pub(super) fn vks(&self) -> &[VIRTUAL_KEY] {
+        &self.vks
+    }
+
     pub(super) fn press(modifiers: &[Modifier]) -> Result<Self, DesktopError> {
         if modifiers.is_empty() {
             return Ok(Self { vks: Vec::new() });
@@ -12,23 +16,31 @@ impl HeldModifiersGuard {
         ensure_no_user_modifiers_held(&[])?;
         let inputs: Vec<INPUT> = vks
             .iter()
-            .map(|&vk| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: KEYBD_EVENT_FLAGS(0),
-                        time: 0,
-                        dwExtraInfo: EVENT_TAG,
+            .map(|&vk| {
+                let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+                let mut flags = KEYBD_EVENT_FLAGS(0);
+                if crate::keys::is_windows_extended_vk(vk.0) {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: scan,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: EVENT_TAG,
+                        },
                     },
-                },
+                }
             })
             .collect();
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
+        if sent != inputs.len() as u32 {
             return Err(DesktopError::action_failed("Failed to press modifier keys"));
         }
+        std::thread::sleep(Duration::from_millis(10));
         Ok(Self { vks })
     }
 }
@@ -42,17 +54,24 @@ impl Drop for HeldModifiersGuard {
             .vks
             .iter()
             .rev()
-            .map(|&vk| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: EVENT_TAG,
+            .map(|&vk| {
+                let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+                let mut flags = KEYEVENTF_KEYUP;
+                if crate::keys::is_windows_extended_vk(vk.0) {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: scan,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: EVENT_TAG,
+                        },
                     },
-                },
+                }
             })
             .collect();
         unsafe {

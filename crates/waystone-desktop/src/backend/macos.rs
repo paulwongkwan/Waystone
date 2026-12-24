@@ -850,9 +850,28 @@ pub fn get_app_state(
     let tree_text = lines.join("\n");
     let tree_hash = hash_tree_text(&tree_text);
     let prev_cached = session.get_by_window_id(win.window_id);
-    let ax_delta_summary = prev_cached
-        .as_ref()
-        .map(|prev| compute_ax_delta_summary(&prev.elements, &elements));
+    let ax_delta_summary = if params.include_ax {
+        if let Some(req_h) = params.since_tree_hash {
+            if req_h == tree_hash {
+                Some("no structural changes".into())
+            } else if let Some(prev) = prev_cached
+                .as_ref()
+                .filter(|c| c.ax_valid && c.tree_hash == req_h)
+            {
+                Some(compute_ax_delta_summary(&prev.elements, &elements))
+            } else {
+                Some(format!(
+                    "tree changed from since_tree_hash={req_h:016x} (current={tree_hash:016x}; baseline not in cache)"
+                ))
+            }
+        } else {
+            prev_cached
+                .as_ref()
+                .map(|prev| compute_ax_delta_summary(&prev.elements, &elements))
+        }
+    } else {
+        None
+    };
     let tree_matches = params.since_tree_hash == Some(tree_hash);
     let image_matches = match (params.since_image_hash.as_deref(), image_meta.as_ref()) {
         (Some(sh), Some(im)) => !im.image_hash.is_empty() && im.image_hash == sh,
@@ -1851,8 +1870,12 @@ pub fn annotate_screen(
     let mut items_js = Vec::with_capacity(params.items.len());
     for item in &params.items {
         let mut rect_opt = None;
-        let (bounds, img_meta) = if let Some(ref app) = item.app {
-            if let Some(cached) = session.get(app) {
+        let (bounds, img_meta) = if item.app.is_some() || item.window_id.is_some() {
+            let cached_opt = item
+                .window_id
+                .and_then(|wid| session.get_by_window_id(wid))
+                .or_else(|| item.app.as_deref().and_then(|a| session.get(a)));
+            if let Some(cached) = cached_opt {
                 if item.element_index.is_some() || item.element_id.is_some() {
                     if let Ok(rec) = lookup_cached_mac_element(
                         &cached,

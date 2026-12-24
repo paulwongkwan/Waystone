@@ -27,6 +27,7 @@ const LIST_CHANGED_METHODS: [&str; 3] = [
 
 pub struct SessionRegistry {
     sessions: RwLock<HashMap<String, Instant>>,
+    terminated: RwLock<HashMap<String, Instant>>,
     next_event_id: AtomicU64,
     recent_events: RwLock<VecDeque<(u64, String)>>,
 }
@@ -35,6 +36,7 @@ impl SessionRegistry {
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            terminated: RwLock::new(HashMap::new()),
             next_event_id: AtomicU64::new(1),
             recent_events: RwLock::new(VecDeque::with_capacity(64)),
         }
@@ -48,10 +50,26 @@ impl SessionRegistry {
         }
     }
 
-    pub fn remove(&self, session_id: &str) {
+    pub fn terminate(&self, session_id: &str) {
         if let Ok(mut guard) = self.sessions.write() {
             guard.remove(session_id);
         }
+        if let Ok(mut tguard) = self.terminated.write() {
+            let now = Instant::now();
+            tguard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
+            tguard.insert(session_id.to_string(), now);
+        }
+    }
+
+    pub fn is_terminated(&self, session_id: &str) -> bool {
+        self.terminated
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(session_id))
+    }
+
+    pub fn remove(&self, session_id: &str) {
+        self.terminate(session_id);
     }
 
     pub fn record_event(&self, payload: String) -> u64 {
@@ -139,6 +157,9 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
     if wants_sse {
         let incoming_session = extract_session_id(&headers);
         if let Some(ref sid) = incoming_session {
+            if state.sessions.is_terminated(sid) {
+                return (StatusCode::NOT_FOUND, "Session terminated").into_response();
+            }
             state.sessions.touch(sid);
         }
         let mut pending: VecDeque<Event> = VecDeque::new();
@@ -211,6 +232,7 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
         Json(json!({
             "name": "Waystone",
             "protocol": "mcp-streamable-http",
+            "mode": "stateless-compatible",
             "version": "2025-03-26",
             "tools": tools
         })),
@@ -223,7 +245,8 @@ async fn mcp_delete_handler(State(state): State<AppState>, headers: HeaderMap) -
         return StatusCode::FORBIDDEN;
     }
     if let Some(sid) = extract_session_id(&headers) {
-        state.sessions.remove(&sid);
+        state.sessions.terminate(&sid);
+        state.gateway.scratchpad().clear_session(&sid);
     }
     StatusCode::NO_CONTENT
 }
@@ -262,6 +285,11 @@ async fn mcp_post_handler(
             .into_response();
     }
     let incoming_session = extract_session_id(&headers);
+    if let Some(ref sid) = incoming_session {
+        if state.sessions.is_terminated(sid) {
+            return (StatusCode::NOT_FOUND, "Session terminated").into_response();
+        }
+    }
     let wants_sse = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -617,7 +645,9 @@ mod tests {
             .unwrap();
         assert_eq!(local_origin.status(), StatusCode::OK);
 
-        // 5. DELETE /mcp -> 204 No Content
+        // 5. DELETE /mcp -> 204 No Content, clears session scratchpad, and rejects session reuse with 404
+        gw.scratchpad()
+            .store_for_session(&session_id, "t", "session-secret-payload".into(), None);
         let del_resp = app
             .clone()
             .oneshot(
@@ -631,6 +661,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+        let reused_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(MCP_SESSION_ID_HEADER, session_id.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused_resp.status(), StatusCode::NOT_FOUND);
+
+        // Stateless POST without Mcp-Session-Id still succeeds (L5)
+        let stateless_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stateless_resp.status(), StatusCode::OK);
 
         // 6. Legacy /internal/rpc is removed (404 Not Found)
         let old_rpc = app

@@ -77,6 +77,13 @@ fn read_proc_exe(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+fn read_proc_comm(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
 fn x11_connect() -> Result<(RustConnection, usize), DesktopError> {
     RustConnection::connect(None)
         .map_err(|e| DesktopError::state_unavailable(format!("X11 connect failed: {e}")))
@@ -372,6 +379,8 @@ fn x11_list_windows() -> Result<Vec<WindowInfo>, DesktopError> {
             .unwrap_or_default();
         let class_name =
             get_prop_string(&conn, wid, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())
+                .map(|raw| raw.replace('\0', " ").trim().to_string())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| read_proc_exe(pid));
         let bounds = Rect {
             x: ax,
@@ -482,22 +491,31 @@ fn resolve_live_window(window_id: Option<i64>, app: &str) -> Result<WindowInfo, 
             .find(|w| w.window_id == wid)
             .ok_or_else(|| DesktopError::stale(format!("Window ID {wid} not found")));
     }
-    let q = app.trim().to_ascii_lowercase();
-    let mut matched: Vec<WindowInfo> = wins
+    let mut pid_meta: HashMap<u32, (String, String)> = HashMap::new();
+    let mut matched: Vec<(u8, WindowInfo)> = wins
         .into_iter()
-        .filter(|w| {
-            w.title.to_ascii_lowercase().contains(&q)
-                || w.class_name.to_ascii_lowercase().contains(&q)
-                || w.pid.to_string() == q
+        .filter_map(|w| {
+            let (exe, comm) = pid_meta
+                .entry(w.pid)
+                .or_insert_with(|| (read_proc_exe(w.pid), read_proc_comm(w.pid)));
+            let rank = crate::backend::common::match_linux_app_query(
+                app,
+                &w.title,
+                &w.class_name,
+                exe,
+                comm,
+                w.pid,
+            )?;
+            Some((rank, w))
         })
         .collect();
     if matched.is_empty() {
         return Err(DesktopError::app_not_found(format!(
-            "No visible windows matched `{app}`"
+            "No visible windows matched `{app}` (matches executable name, WM_CLASS, PID, or window title)"
         )));
     }
-    matched.sort_by_key(|w| std::cmp::Reverse(w.is_focused as u8));
-    Ok(matched.remove(0))
+    matched.sort_by_key(|(rank, w)| std::cmp::Reverse((*rank, w.is_focused as u8)));
+    Ok(matched.remove(0).1)
 }
 
 struct DbusAtspiSource {
@@ -1055,12 +1073,22 @@ pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>,
         None
     };
 
+    let mut pid_meta: HashMap<u32, (String, String)> = HashMap::new();
     let mut wins: Vec<WindowInfo> = parse_wmctrl_windows()?
         .into_iter()
         .filter(|w| {
-            w.title.to_ascii_lowercase().contains(&q)
-                || w.class_name.to_ascii_lowercase().contains(&q)
-                || w.pid.to_string() == q
+            let (exe, comm) = pid_meta
+                .entry(w.pid)
+                .or_insert_with(|| (read_proc_exe(w.pid), read_proc_comm(w.pid)));
+            crate::backend::common::match_linux_app_query(
+                &q,
+                &w.title,
+                &w.class_name,
+                exe,
+                comm,
+                w.pid,
+            )
+            .is_some()
         })
         .collect();
     if wins.is_empty() {
@@ -1154,9 +1182,28 @@ pub fn get_app_state(
 
     let tree_hash = hash_tree_text(&tree_text);
     let prev_cached = session.get_by_window_id(win.window_id);
-    let ax_delta_summary = prev_cached
-        .as_ref()
-        .map(|prev| compute_ax_delta_summary(&prev.elements, &elements));
+    let ax_delta_summary = if params.include_ax {
+        if let Some(req_h) = params.since_tree_hash {
+            if req_h == tree_hash {
+                Some("no structural changes".into())
+            } else if let Some(prev) = prev_cached
+                .as_ref()
+                .filter(|c| c.ax_valid && c.tree_hash == req_h)
+            {
+                Some(compute_ax_delta_summary(&prev.elements, &elements))
+            } else {
+                Some(format!(
+                    "tree changed from since_tree_hash={req_h:016x} (current={tree_hash:016x}; baseline not in cache)"
+                ))
+            }
+        } else {
+            prev_cached
+                .as_ref()
+                .map(|prev| compute_ax_delta_summary(&prev.elements, &elements))
+        }
+    } else {
+        None
+    };
     let tree_matches = params.since_tree_hash == Some(tree_hash);
     let image_matches = match (params.since_image_hash.as_deref(), image_meta.as_ref()) {
         (Some(sh), Some(im)) => !im.image_hash.is_empty() && im.image_hash == sh,
@@ -1182,6 +1229,12 @@ pub fn get_app_state(
         last_unverified_action_sig: None,
         updated_at: Instant::now(),
     });
+    let exe_alias = read_proc_exe(win.pid);
+    let comm_alias = read_proc_comm(win.pid);
+    session.register_aliases(
+        win.window_id,
+        &[exe_alias, comm_alias, win.class_name.clone()],
+    );
 
     if unchanged {
         return Ok(AppSnapshot {
@@ -1368,7 +1421,22 @@ pub fn click(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_display_session()?;
-    let cached = session.get(&params.app);
+    let cached = params
+        .window_id
+        .and_then(|wid| session.get_by_window_id(wid))
+        .or_else(|| session.get(&params.app));
+    if params.verify_patch == Some(true)
+        && params
+            .screenshot_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return Err(DesktopError::invalid_args(
+            "`verify_patch: true` requires `screenshot_id` from a prior `get_app_state(include_screenshot: true)` call.",
+        ));
+    }
 
     let (sx, sy, wid, pid) = if params.element_index.is_some() || params.element_id.is_some() {
         let c = cached.as_ref().ok_or_else(|| {
@@ -1534,7 +1602,10 @@ pub fn hover(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_display_session()?;
-    let cached = session.get(&params.app);
+    let cached = params
+        .window_id
+        .and_then(|wid| session.get_by_window_id(wid))
+        .or_else(|| session.get(&params.app));
     let (sx, sy, wid) = if params.element_index.is_some() || params.element_id.is_some() {
         let c = cached.as_ref().ok_or_else(|| {
             DesktopError::stale("Call `get_app_state` first before hovering an element on Linux.")
@@ -1614,9 +1685,13 @@ pub fn perform_secondary_action(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_display_session()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first before performing action on Linux.")
-    })?;
+    let cached = params
+        .window_id
+        .and_then(|wid| session.get_by_window_id(wid))
+        .or_else(|| session.get(&params.app))
+        .ok_or_else(|| {
+            DesktopError::stale("Call `get_app_state` first before performing action on Linux.")
+        })?;
     let rec = lookup_cached_linux_element(
         &cached,
         Some(params.element_index),
@@ -1844,7 +1919,11 @@ pub fn type_text(
         safety::check_type_text(&params.text, is_term, params.confirm)?;
     }
     if params.element_index.is_some() || params.element_id.is_some() {
-        if let Some(cached) = session.get(&params.app) {
+        if let Some(cached) = params
+            .window_id
+            .and_then(|wid| session.get_by_window_id(wid))
+            .or_else(|| session.get(&params.app))
+        {
             if let Ok(rec) = lookup_cached_linux_element(
                 &cached,
                 params.element_index,
@@ -1969,9 +2048,13 @@ pub fn set_value(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_display_session()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first before set_value on Linux.")
-    })?;
+    let cached = params
+        .window_id
+        .and_then(|wid| session.get_by_window_id(wid))
+        .or_else(|| session.get(&params.app))
+        .ok_or_else(|| {
+            DesktopError::stale("Call `get_app_state` first before set_value on Linux.")
+        })?;
     let rec = lookup_cached_linux_element(
         &cached,
         Some(params.element_index),
@@ -1993,8 +2076,12 @@ pub fn set_value(
             DesktopError::stale("AT-SPI2 object reference not cached; call `get_app_state`.")
         })?;
     let mut src = DbusAtspiSource::connect().map_err(DesktopError::state_unavailable)?;
-    src.set_text(&obj, &params.value)
-        .map_err(DesktopError::not_supported)?;
+    src.set_text(&obj, &params.value).map_err(|_| {
+        DesktopError::not_supported(format!(
+            "Element [{}] ({}, \"{}\") does not support AT-SPI EditableText or Value. Use `query_elements` with `role: \"entry\"`, `\"text\"`, or `\"spin button\"` to find an editable input node, or click the element and use `type_text` instead.",
+            rec.index, rec.role, rec.name
+        ))
+    })?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "atspi_value".into(),
@@ -2207,8 +2294,12 @@ pub fn annotate_screen(
     let mut resolved = Vec::with_capacity(params.items.len());
     for item in &params.items {
         let mut rect_opt = None;
-        let (bounds, img_meta) = if let Some(ref app) = item.app {
-            if let Some(cached) = session.get(app) {
+        let (bounds, img_meta) = if item.app.is_some() || item.window_id.is_some() {
+            let cached_opt = item
+                .window_id
+                .and_then(|wid| session.get_by_window_id(wid))
+                .or_else(|| item.app.as_deref().and_then(|a| session.get(a)));
+            if let Some(cached) = cached_opt {
                 if item.element_index.is_some() || item.element_id.is_some() {
                     if let Ok(rec) = lookup_cached_linux_element(
                         &cached,
@@ -2422,6 +2513,9 @@ pub fn manage_window(
             )));
         }
     }
+    if params.action == "close" {
+        session.remove_window(win.window_id);
+    }
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: format!("manage_window:{}", params.action),
@@ -2437,20 +2531,62 @@ pub fn clipboard_op(
     params: &crate::backend::ClipboardParams,
     cfg: &DesktopConfig,
 ) -> Result<String, DesktopError> {
+    let wayland = has_wayland();
+    let x11 = has_x11();
     match params.action.as_str() {
         "read" => {
-            let out = if has_wayland() {
-                Command::new("wl-paste").arg("--no-newline").output()
+            let candidates: &[(&str, &[&str])] = if wayland {
+                &[
+                    ("wl-paste", &["--no-newline"]),
+                    ("xclip", &["-o", "-selection", "clipboard"]),
+                    ("xsel", &["--clipboard", "--output"]),
+                ]
             } else {
-                Command::new("xclip").args(["-o", "-selection", "clipboard"]).output()
+                &[
+                    ("xclip", &["-o", "-selection", "clipboard"]),
+                    ("xsel", &["--clipboard", "--output"]),
+                    ("wl-paste", &["--no-newline"]),
+                ]
+            };
+            let mut tried = Vec::new();
+            for (cmd, args) in candidates {
+                match Command::new(cmd).args(*args).output() {
+                    Ok(out) => {
+                        if out.status.success() {
+                            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                            return if cfg.safety_mode.is_active() {
+                                Ok(crate::model::redact_secrets_in_text(&text).into_owned())
+                            } else {
+                                Ok(text)
+                            };
+                        }
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let stderr_low = stderr.to_ascii_lowercase();
+                        if stderr_low.contains("nothing is copied")
+                            || stderr_low.contains("target string not available")
+                            || stderr_low.contains("owner")
+                            || (stderr.trim().is_empty() && out.stdout.is_empty())
+                        {
+                            return Ok(String::new());
+                        }
+                        return Err(DesktopError::action_failed(format!(
+                            "Clipboard read via `{cmd}` failed: {}",
+                            stderr.trim()
+                        )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        tried.push(*cmd);
+                    }
+                    Err(e) => {
+                        return Err(DesktopError::action_failed(format!(
+                            "Clipboard read via `{cmd}` failed: {e}"
+                        )));
+                    }
+                }
             }
-            .map_err(|e| DesktopError::not_supported(format!("Clipboard read failed: {e}")))?;
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            if cfg.safety_mode.is_active() {
-                Ok(crate::model::redact_secrets_in_text(&text).into_owned())
-            } else {
-                Ok(text)
-            }
+            Err(DesktopError::not_supported(
+                crate::backend::common::linux_clipboard_missing_message(wayland, x11, &tried),
+            ))
         }
         "write" | "clear" => {
             use std::io::Write;
@@ -2459,24 +2595,65 @@ pub fn clipboard_op(
             } else {
                 params.text.as_deref().unwrap_or("")
             };
-            let mut child = if has_wayland() {
-                Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn()
+            let candidates: &[(&str, &[&str])] = if wayland {
+                &[
+                    ("wl-copy", &[]),
+                    ("xclip", &["-i", "-selection", "clipboard"]),
+                    ("xsel", &["--clipboard", "--input"]),
+                ]
             } else {
-                Command::new("xclip")
-                    .args(["-i", "-selection", "clipboard"])
+                &[
+                    ("xclip", &["-i", "-selection", "clipboard"]),
+                    ("xsel", &["--clipboard", "--input"]),
+                    ("wl-copy", &[]),
+                ]
+            };
+            let mut tried = Vec::new();
+            for (cmd, args) in candidates {
+                match Command::new(cmd)
+                    .args(*args)
                     .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .spawn()
+                {
+                    Ok(mut child) => {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            if let Err(e) = stdin.write_all(text.as_bytes()) {
+                                return Err(DesktopError::action_failed(format!(
+                                    "Clipboard write via `{cmd}` failed: {e}"
+                                )));
+                            }
+                        }
+                        let status = child.wait().map_err(|e| {
+                            DesktopError::action_failed(format!(
+                                "Clipboard write via `{cmd}` wait failed: {e}"
+                            ))
+                        })?;
+                        if !status.success() {
+                            return Err(DesktopError::action_failed(format!(
+                                "Clipboard write via `{cmd}` exited with status {status}"
+                            )));
+                        }
+                        return Ok(if params.action == "clear" {
+                            "Clipboard cleared.".into()
+                        } else {
+                            format!("Wrote {} char(s) to clipboard.", text.chars().count())
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        tried.push(*cmd);
+                    }
+                    Err(e) => {
+                        return Err(DesktopError::action_failed(format!(
+                            "Clipboard write via `{cmd}` failed: {e}"
+                        )));
+                    }
+                }
             }
-            .map_err(|e| DesktopError::not_supported(format!("Clipboard write failed: {e}")))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-            Ok(if params.action == "clear" {
-                "Clipboard cleared.".into()
-            } else {
-                format!("Wrote {} char(s) to clipboard.", text.chars().count())
-            })
+            Err(DesktopError::not_supported(
+                crate::backend::common::linux_clipboard_missing_message(wayland, x11, &tried),
+            ))
         }
         other => Err(DesktopError::invalid_args(format!(
             "Unsupported clipboard action `{other}`"

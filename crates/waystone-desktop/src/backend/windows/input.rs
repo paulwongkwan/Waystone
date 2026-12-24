@@ -5,9 +5,16 @@ pub(super) fn lookup_cached_element(
     element_index: Option<usize>,
     element_id: Option<&str>,
 ) -> Result<ElementRecord, DesktopError> {
+    let target_label = if !app.trim().is_empty() {
+        app.trim().to_string()
+    } else if !cached.app_name.is_empty() {
+        cached.app_name.clone()
+    } else {
+        format!("window [{}]", cached.window_id)
+    };
     if !cached.ax_valid {
         return Err(DesktopError::stale(format!(
-            "Element handles for `{app}` were invalidated; call `get_app_state` with include_ax=true."
+            "Element handles for `{target_label}` were invalidated; call `get_app_state` with include_ax=true."
         )));
     }
     let rec = if let Some(eid) = element_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -17,7 +24,7 @@ pub(super) fn lookup_cached_element(
             let max_idx = cached.elements.iter().map(|e| e.index).max().unwrap_or(0);
             if max_idx > 0 && idx > max_idx {
                 return Err(DesktopError::invalid_index(format!(
-                    "Element index {idx} is out of range (valid: 1..={max_idx}) for `{app}`; call `get_app_state` with include_ax=true."
+                    "Element index {idx} is out of range (valid: 1..={max_idx}) for `{target_label}`; call `get_app_state` with include_ax=true."
                 )));
             }
             cached
@@ -27,19 +34,19 @@ pub(super) fn lookup_cached_element(
                 .cloned()
                 .ok_or_else(|| {
                     DesktopError::stale(format!(
-                        "Element index {idx} not found in latest observation for `{app}`; call `get_app_state` with include_ax=true."
+                        "Element index {idx} not found in latest observation for `{target_label}`; call `get_app_state` with include_ax=true."
                     ))
                 })?
         } else {
             return Err(DesktopError::stale(format!(
-                "Element id `{eid}` not found in latest observation for `{app}`; call `get_app_state` with include_ax=true or `query_elements`."
+                "Element id `{eid}` not found in latest observation for `{target_label}`; call `get_app_state` with include_ax=true or `query_elements`."
             )));
         }
     } else if let Some(idx) = element_index {
         let max_idx = cached.elements.iter().map(|e| e.index).max().unwrap_or(0);
         if idx == 0 || (max_idx > 0 && idx > max_idx) {
             return Err(DesktopError::invalid_index(format!(
-                "Element index {idx} is out of range (valid: 1..={max_idx}) for `{app}`; call `get_app_state` with include_ax=true."
+                "Element index {idx} is out of range (valid: 1..={max_idx}) for `{target_label}`; call `get_app_state` with include_ax=true."
             )));
         }
         cached
@@ -49,7 +56,7 @@ pub(super) fn lookup_cached_element(
             .cloned()
             .ok_or_else(|| {
                 DesktopError::stale(format!(
-                    "Element index {idx} not found in latest observation for `{app}`; call `get_app_state` with include_ax=true."
+                    "Element index {idx} not found in latest observation for `{target_label}`; call `get_app_state` with include_ax=true."
                 ))
             })?
     } else {
@@ -75,9 +82,16 @@ pub(super) fn require_cached_element(
 ) -> Result<(CachedAppState, ElementRecord), DesktopError> {
     let win = resolve_target_window(app, window_id)?;
     let wid = hwnd_to_i64(win.hwnd);
+    let target_label = if !app.trim().is_empty() {
+        app.trim().to_string()
+    } else if !win.exe_stem.is_empty() {
+        win.exe_stem.clone()
+    } else {
+        format!("window [{wid}]")
+    };
     let cached = session.get_by_window_id(wid).ok_or_else(|| {
         DesktopError::observation_expired(format!(
-            "No active observation for `{app}` window [{wid}] (observations expire after 10 minutes); call `get_app_state` with include_ax=true or `query_elements` first."
+            "No active observation for `{target_label}` window [{wid}] (observations expire after 10 minutes); call `get_app_state` with include_ax=true or `query_elements` first."
         ))
     })?;
     if let (Some(expected_st), Some(live_st)) = (cached.process_start_time, win.process_start_time) {
@@ -88,7 +102,7 @@ pub(super) fn require_cached_element(
             )));
         }
     }
-    let rec = lookup_cached_element(&cached, app, element_index, element_id)?;
+    let rec = lookup_cached_element(&cached, &target_label, element_index, element_id)?;
     Ok((cached, rec))
 }
 
@@ -377,11 +391,31 @@ pub(super) fn screen_to_virtual_abs(sx: i32, sy: i32) -> (i32, i32) {
 
 pub(super) fn modifier_vk(m: Modifier) -> VIRTUAL_KEY {
     match m {
-        Modifier::Ctrl => VK_CONTROL,
-        Modifier::Alt => VK_MENU,
-        Modifier::Shift => VK_SHIFT,
+        Modifier::Ctrl => VK_LCONTROL,
+        Modifier::Alt => VK_LMENU,
+        Modifier::Shift => VK_LSHIFT,
         Modifier::Super => VK_LWIN,
     }
+}
+
+pub(super) fn modifier_family_matches(held: &[VIRTUAL_KEY], candidate: VIRTUAL_KEY) -> bool {
+    let family = |vk: VIRTUAL_KEY| -> Option<u8> {
+        if vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL {
+            Some(1)
+        } else if vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU {
+            Some(2)
+        } else if vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT {
+            Some(3)
+        } else if vk == VK_LWIN || vk == VK_RWIN {
+            Some(4)
+        } else {
+            None
+        }
+    };
+    let cand_fam = family(candidate);
+    held.iter().any(|&h| {
+        h == candidate || (cand_fam.is_some() && family(h) == cand_fam)
+    })
 }
 
 /// Checks physical modifier keys (explicitly excluding `VK_GAMEPAD_*` 0xC3..=0xDA)
@@ -404,7 +438,7 @@ pub(super) fn ensure_no_user_modifiers_held(agent_held: &[VIRTUAL_KEY]) -> Resul
     let deadline = Instant::now() + Duration::from_millis(150);
     loop {
         let held_user = CHECK_MODS.iter().any(|&vk| {
-            if agent_held.contains(&vk) {
+            if modifier_family_matches(agent_held, vk) {
                 return false;
             }
             unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
@@ -479,8 +513,14 @@ pub(super) fn resolve_uia_hit_element(uia: &IUIAutomation, sx: i32, sy: i32, roo
     None
 }
 
-pub(super) fn send_global_click(sx: i32, sy: i32, button: &str, count: u32) -> Result<(), DesktopError> {
-    ensure_no_user_modifiers_held(&[])?;
+pub(super) fn send_global_click(
+    sx: i32,
+    sy: i32,
+    button: &str,
+    count: u32,
+    agent_held: &[VIRTUAL_KEY],
+) -> Result<(), DesktopError> {
+    ensure_no_user_modifiers_held(agent_held)?;
     let (ax, ay) = screen_to_virtual_abs(sx, sy);
     let (down_flag, up_flag) = match button {
         "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -719,6 +759,43 @@ pub(super) fn resolve_fresh_coord_context(
     Ok((fresh_bounds, img_meta))
 }
 
+pub(super) fn compensate_dwm_frame_rect(
+    tx: i32,
+    ty: i32,
+    tw: i32,
+    th: i32,
+    outer: Rect,
+    visible: Rect,
+) -> (i32, i32, i32, i32) {
+    let inset_left = (visible.x - outer.x).round().clamp(0.0, 48.0) as i32;
+    let inset_top = (visible.y - outer.y).round().clamp(0.0, 48.0) as i32;
+    let inset_right = ((outer.x + outer.width) - (visible.x + visible.width))
+        .round()
+        .clamp(0.0, 48.0) as i32;
+    let inset_bottom = ((outer.y + outer.height) - (visible.y + visible.height))
+        .round()
+        .clamp(0.0, 48.0) as i32;
+    (
+        tx - inset_left,
+        ty - inset_top,
+        tw + inset_left + inset_right,
+        th + inset_top + inset_bottom,
+    )
+}
+
+fn get_outer_window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return None;
+    }
+    Some(Rect {
+        x: r.left as f64,
+        y: r.top as f64,
+        width: (r.right - r.left) as f64,
+        height: (r.bottom - r.top) as f64,
+    })
+}
+
 pub fn move_window(
     params: &crate::backend::MoveWindowParams,
     session: &SessionStore,
@@ -732,6 +809,7 @@ pub fn move_window(
     assert_window_responds(hwnd, &params.app)?;
 
     let cur = get_hwnd_rect(hwnd).unwrap_or(win.bounds);
+    let cur_outer = get_outer_window_rect(hwnd).unwrap_or(cur);
     let layout = list_displays()?;
     let (tx, ty) = if let Some(d_raw) = params.display.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let Some(did) = resolve_display_id(&layout.displays, d_raw) else {
@@ -774,12 +852,13 @@ pub fn move_window(
 
     let tw = params.width.unwrap_or_else(|| cur.width.round() as i32).max(120);
     let th = params.height.unwrap_or_else(|| cur.height.round() as i32).max(80);
+    let (adj_x, adj_y, adj_w, adj_h) = compensate_dwm_frame_rect(tx, ty, tw, th, cur_outer, cur);
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
     if params.width.is_none() && params.height.is_none() {
         flags |= SWP_NOSIZE;
     }
 
-    let ok = unsafe { SetWindowPos(hwnd, HWND::default(), tx, ty, tw, th, flags) };
+    let ok = unsafe { SetWindowPos(hwnd, HWND::default(), adj_x, adj_y, adj_w, adj_h, flags) };
     if ok.is_err() {
         return Err(DesktopError::action_failed(format!(
             "SetWindowPos failed for window [{wid}]"
@@ -787,18 +866,22 @@ pub fn move_window(
     }
     std::thread::sleep(Duration::from_millis(60));
 
-    // Across mixed-DPI monitors, WM_DPICHANGED may resize/reposition the window during the first move;
-    // issue a second SetWindowPos pass if origin or requested size drifted.
+    // Across mixed-DPI monitors, WM_DPICHANGED may resize/reposition the window or alter DWM
+    // invisible border insets (e.g. 11px @150% -> 7px @100%); recompute insets on the destination
+    // monitor and issue a second SetWindowPos pass if visible origin or requested size drifted.
     let mid = get_hwnd_rect(hwnd).unwrap_or(cur);
-    let pos_drift = (mid.x - tx as f64).abs() > 2.0 || (mid.y - ty as f64).abs() > 2.0;
-    let size_drift = (params.width.is_some() && (mid.width - tw as f64).abs() > 4.0)
-        || (params.height.is_some() && (mid.height - th as f64).abs() > 4.0);
+    let mid_outer = get_outer_window_rect(hwnd).unwrap_or(mid);
+    let pos_drift = (mid.x - tx as f64).abs() > 1.0 || (mid.y - ty as f64).abs() > 1.0;
+    let size_drift = (params.width.is_some() && (mid.width - tw as f64).abs() > 2.0)
+        || (params.height.is_some() && (mid.height - th as f64).abs() > 2.0);
     if pos_drift || size_drift {
+        let (adj_x2, adj_y2, adj_w2, adj_h2) =
+            compensate_dwm_frame_rect(tx, ty, tw, th, mid_outer, mid);
         let mut flags2 = SWP_NOZORDER | SWP_NOACTIVATE;
         if params.width.is_none() && params.height.is_none() {
             flags2 |= SWP_NOSIZE;
         }
-        let _ = unsafe { SetWindowPos(hwnd, HWND::default(), tx, ty, tw, th, flags2) };
+        let _ = unsafe { SetWindowPos(hwnd, HWND::default(), adj_x2, adj_y2, adj_w2, adj_h2, flags2) };
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -1026,6 +1109,7 @@ pub fn click(
                 cy.round() as i32,
                 &params.mouse_button,
                 params.click_count,
+                _mods.vks(),
             )?;
             post_action_pause(cfg, 30);
             return Ok(ActionReceipt {
@@ -1089,6 +1173,19 @@ pub fn click(
     let sxi = sx.round() as i32;
     let syi = sy.round() as i32;
 
+    if params.verify_patch == Some(true)
+        && params
+            .screenshot_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return Err(DesktopError::invalid_args(
+            "`verify_patch: true` requires `screenshot_id` from a prior `get_app_state(include_screenshot: true)` call.",
+        ));
+    }
+
     if params.verify_patch.unwrap_or(cfg.verify_visual_patch)
         && matches!(params.coord_space, CoordSpace::Screenshot | CoordSpace::Normalized)
     {
@@ -1135,7 +1232,7 @@ pub fn click(
         }
         verify_global_point(win_hwnd, bounds, sxi, syi)?;
         let _mods = HeldModifiersGuard::press(&params.modifiers)?;
-        send_global_click(sxi, syi, &params.mouse_button, params.click_count)?;
+        send_global_click(sxi, syi, &params.mouse_button, params.click_count, _mods.vks())?;
         post_action_pause(cfg, 30);
         return Ok(ActionReceipt {
             delivery: DeliveryStatus::DeliveredUnverified,
@@ -2397,82 +2494,51 @@ pub fn press_key(
                 "Target app could not be brought to the foreground for global key press after retries; call `focus_window` first and retry.",
             ));
         }
-        let mut mod_vks: Vec<VIRTUAL_KEY> = parsed
-            .modifiers
-            .iter()
-            .map(|m| match m {
-                Modifier::Ctrl => VK_CONTROL,
-                Modifier::Alt => VK_MENU,
-                Modifier::Shift => VK_SHIFT,
-                Modifier::Super => VK_LWIN,
-            })
-            .collect();
-        if vk_needs_shift && !mod_vks.contains(&VK_SHIFT) {
-            mod_vks.push(VK_SHIFT);
+        let mut chord_mods = parsed.modifiers.clone();
+        if vk_needs_shift && !chord_mods.contains(&Modifier::Shift) {
+            chord_mods.push(Modifier::Shift);
         }
-        let mut inputs = Vec::new();
-        for &mvk in &mod_vks {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: mvk,
-                        wScan: 0,
-                        dwFlags: KEYBD_EVENT_FLAGS(0),
-                        time: 0,
-                        dwExtraInfo: EVENT_TAG,
-                    },
-                },
-            });
-        }
+        let _mod_guard = HeldModifiersGuard::press(&chord_mods)?;
         let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
         let ext_flag = if crate::keys::is_windows_extended_vk(vk) {
             KEYEVENTF_EXTENDEDKEY
         } else {
             KEYBD_EVENT_FLAGS(0)
         };
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
-                    dwFlags: ext_flag,
-                    time: 0,
-                    dwExtraInfo: EVENT_TAG,
-                },
-            },
-        });
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
-                    dwFlags: KEYEVENTF_KEYUP | ext_flag,
-                    time: 0,
-                    dwExtraInfo: EVENT_TAG,
-                },
-            },
-        });
-        for &mvk in mod_vks.iter().rev() {
-            inputs.push(INPUT {
+        let inputs = [
+            INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: mvk,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: scan,
+                        dwFlags: ext_flag,
                         time: 0,
                         dwExtraInfo: EVENT_TAG,
                     },
                 },
-            });
-        }
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: scan,
+                        dwFlags: KEYEVENTF_KEYUP | ext_flag,
+                        time: 0,
+                        dwExtraInfo: EVENT_TAG,
+                    },
+                },
+            },
+        ];
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
+        if sent != inputs.len() as u32 {
             return Err(DesktopError::action_failed("SendInput press_key failed"));
         }
+        if !chord_mods.is_empty() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        drop(_mod_guard);
         return Ok(ActionReceipt {
             delivery: DeliveryStatus::DeliveredUnverified,
             via: "global".into(),
@@ -2697,7 +2763,9 @@ pub fn manage_window(
         }
     }
 
-    if let Some(after) = get_hwnd_rect(hwnd) {
+    if params.action == "close" {
+        session.remove_window(wid);
+    } else if let Some(after) = get_hwnd_rect(hwnd) {
         session.update_window_bounds(wid, after);
     }
 

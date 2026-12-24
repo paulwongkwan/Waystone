@@ -266,4 +266,113 @@ mod tests {
         let t2 = run_desktop_blocking(|| std::thread::current().id()).await.unwrap();
         assert_eq!(t1, t2);
     }
+
+    #[tokio::test]
+    async fn return_state_defaults_to_none_and_execute_tool_traces_outcomes() {
+        let default_cfg = DesktopConfig::from_env_map(&std::collections::BTreeMap::new());
+        assert_eq!(
+            default_cfg.default_return_state,
+            crate::model::ReturnStateMode::None
+        );
+        let mut ax_map = std::collections::BTreeMap::new();
+        ax_map.insert("WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE".into(), "ax".into());
+        let ax_cfg = DesktopConfig::from_env_map(&ax_map);
+        assert_eq!(
+            ax_cfg.default_return_state,
+            crate::model::ReturnStateMode::Ax
+        );
+
+        let defs = all_tool_definitions();
+        for tool in [
+            "click",
+            "hover",
+            "perform_secondary_action",
+            "scroll",
+            "drag",
+            "type_text",
+            "press_key",
+            "set_value",
+            "focus_window",
+            "move_window",
+            "manage_window",
+        ] {
+            let def = defs.iter().find(|d| d.name == tool).unwrap();
+            assert_eq!(
+                def.input_schema["properties"]["return_state"]["default"],
+                "none",
+                "{tool} should default return_state to none"
+            );
+        }
+
+        let marker = "TraceCheckApp999";
+        let _ = execute_tool(
+            "click",
+            json!({"app": marker, "x": 1, "y": 1}),
+            default_cfg.clone(),
+            Arc::new(SessionStore::new()),
+        )
+        .await;
+        let traces = trace::recent_traces(20);
+        assert!(traces
+            .iter()
+            .any(|t| t.tool == "click" && t.app == marker && !t.ok));
+
+        let _ = execute_tool(
+            "get_action_log",
+            json!({"limit": 10}),
+            default_cfg.clone(),
+            Arc::new(SessionStore::new()),
+        )
+        .await;
+        let after = trace::recent_traces(200);
+        assert!(
+            !after.iter().any(|t| t.tool == "get_action_log"),
+            "get_action_log must not pollute ACTION_TRACE"
+        );
+
+        // H5c: move_window allows x: 0 and negative coords (fails later on unknown app, not InvalidArgs)
+        let mv_zero = execute_tool(
+            "move_window",
+            json!({"app": "NonExistentAppMoveTest", "x": 0, "y": -82}),
+            default_cfg.clone(),
+            Arc::new(SessionStore::new()),
+        )
+        .await;
+        assert!(mv_zero.is_error);
+        let mv_code = mv_zero
+            .structured_content
+            .as_ref()
+            .and_then(|s| s["code"].as_str());
+        assert_ne!(mv_code, Some("INVALID_ARGS"));
+
+        // L7: batch_actions allows omitting `args` on steps
+        let no_args_batch = execute_tool(
+            "batch_actions",
+            json!({"steps": [{"tool": "focus_window"}]}),
+            default_cfg.clone(),
+            Arc::new(SessionStore::new()),
+        )
+        .await;
+        assert!(no_args_batch.is_error);
+        let no_args_msg = match &no_args_batch.content[0] {
+            crate::DesktopContent::Text(t) => t.as_str(),
+            _ => "",
+        };
+        assert!(!no_args_msg.contains("requires an `args` object"));
+
+        // L8: capture_screen rejects negative region x/y explicitly
+        let neg_reg = execute_tool(
+            "capture_screen",
+            json!({"region": {"x": -10, "y": 0, "width": 100, "height": 100}}),
+            default_cfg,
+            Arc::new(SessionStore::new()),
+        )
+        .await;
+        assert!(neg_reg.is_error);
+        let neg_txt = match &neg_reg.content[0] {
+            crate::DesktopContent::Text(t) => t.as_str(),
+            _ => "",
+        };
+        assert!(neg_txt.contains(">= 0"));
+    }
 }

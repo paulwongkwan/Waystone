@@ -1944,4 +1944,265 @@ for line in sys.stdin:
             .await
             .is_ok());
     }
+
+    #[tokio::test]
+    async fn gateway_indirection_hints_load_skill_and_action_log_audit_wiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.plugins
+            .entry("desktop-pilot".into())
+            .or_default()
+            .enabled = true;
+        cfg.plugins
+            .entry("desktop-pilot".into())
+            .or_default()
+            .enable_read_cache = true;
+        cfg.plugins.entry("stripe".into()).or_default().enabled = true;
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        gw.db().set_plugin_skills_availability("stripe", true).unwrap();
+
+        // 1. Direct qualified_name call directs back to call_tool
+        let direct = gw
+            .handle_meta_tool_call("cloudflare__docs", json!({}))
+            .await;
+        assert!(direct.is_error);
+        let direct_msg = direct.content[0].text.as_deref().unwrap();
+        assert!(direct_msg.contains("call_tool"));
+        assert!(direct_msg.contains("cloudflare__docs"));
+
+        // 2. search_tools includes call_via and preserves longer descriptions only for json schema
+        let long_desc = "B".repeat(400);
+        gw.db()
+            .replace_plugin_tools(
+                "desktop-pilot",
+                &[ToolRecord {
+                    qualified_name: "desktop-pilot__long_desc_tool".into(),
+                    plugin_id: "desktop-pilot".into(),
+                    tool_name: "long_desc_tool".into(),
+                    description: long_desc,
+                    input_schema: json!({"type": "object"}),
+                    annotations: None,
+                    updated_at: "2026-12-24T00:00:00Z".into(),
+                }],
+            )
+            .unwrap();
+        let ts_res = gw
+            .handle_meta_tool_call("search_tools", json!({"query": "long_desc_tool"}))
+            .await;
+        let ts_val: Value =
+            serde_json::from_str(ts_res.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(ts_val["call_via"].as_str().unwrap().contains("call_tool"));
+        assert!(ts_val["tools"][0]["description"].as_str().unwrap().chars().count() <= 163);
+
+        let json_res = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"query": "long_desc_tool", "schema_format": "json"}),
+            )
+            .await;
+        let json_val: Value =
+            serde_json::from_str(json_res.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(json_val["tools"][0]["description"].as_str().unwrap().chars().count() == 400);
+
+        // 3. load_skill explains waystone-gateway is not in catalog and lists available skills
+        let router_err = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__load_skill", "arguments": {"qualified_name": "waystone-gateway"}}),
+            )
+            .await;
+        assert!(router_err.is_error);
+        let router_msg = router_err.content[0].text.as_deref().unwrap();
+        assert!(router_msg.contains("client-side router guide"));
+        assert!(router_msg.contains("stripe/stripe-best-practices"));
+
+        let missing_err = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__load_skill", "arguments": {"qualified_name": "does/not-exist"}}),
+            )
+            .await;
+        assert!(missing_err.is_error);
+        assert!(missing_err.content[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("stripe/stripe-best-practices"));
+
+        // 4. desktop-pilot__get_action_log returns live gateway SQLite audit rows (never stale-cached)
+        gw.db()
+            .log_audit("call_tool", "cloudflare__docs", Some("cloudflare"), 12, false, "tool error")
+            .unwrap();
+        let log1 = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "desktop-pilot__get_action_log", "arguments": {"limit": 50}}),
+            )
+            .await;
+        assert!(!log1.is_error);
+        let v1: Value = serde_json::from_str(log1.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(v1["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["tool"] == "cloudflare__docs" && e["status"] == "tool error"));
+        assert!(v1.get("desktop_trace").and_then(|v| v.as_array()).is_some());
+
+        // Add another audit row and verify plugin filter + no stale read cache
+        gw.db()
+            .log_audit("call_tool", "google-drive__list", Some("google-drive"), 5, true, "ok")
+            .unwrap();
+        let log2 = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "desktop-pilot__get_action_log", "arguments": {"limit": 50}}),
+            )
+            .await;
+        let v2: Value = serde_json::from_str(log2.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(v2["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["tool"] == "google-drive__list"));
+
+        let filtered = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "desktop-pilot__get_action_log", "arguments": {"plugin": "cloudflare", "limit": 50}}),
+            )
+            .await;
+        let vf: Value =
+            serde_json::from_str(filtered.content[0].text.as_deref().unwrap()).unwrap();
+        let ferr = vf["entries"].as_array().unwrap();
+        assert!(!ferr.is_empty());
+        assert!(ferr.iter().all(|e| e["plugin_id"] == "cloudflare"));
+    }
+
+    #[tokio::test]
+    async fn code_mode_timeout_promise_check_vars_and_validation_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.plugins
+            .entry("desktop-pilot".into())
+            .or_default()
+            .enabled = true;
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        // H6: infinite loop is interrupted by timeout_ms
+        let inf = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"code": "while (true) {}", "timeout_ms": 200}),
+            )
+            .await;
+        assert!(inf.is_error);
+        assert!(inf.content[0].text.as_deref().unwrap().to_lowercase().contains("timed out"));
+
+        // M3: unawaited Promise nested in return value errors clearly (direct return auto-awaits in JS)
+        let unawaited = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"code": "return { v: getVar('missing_key') };"}),
+            )
+            .await;
+        assert!(unawaited.is_error);
+        assert!(unawaited.content[0].text.as_deref().unwrap().contains("Unawaited Promise"));
+
+        // M3: 900 KB awaited saveVar/getVar round-trip, null clears, missing -> null
+        let save_big = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({
+                    "code": "const big = 'x'.repeat(900000); await saveVar('big', big); const got = await getVar('big'); const missing = await getVar('nope'); await saveVar('big', null); const cleared = await getVar('big'); return { len: got.length, missing, cleared };"
+                }),
+            )
+            .await;
+        assert!(!save_big.is_error);
+        let sv: Value = serde_json::from_str(save_big.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(sv["len"], 900000);
+        assert!(sv["missing"].is_null());
+        assert!(sv["cleared"].is_null());
+
+        // L6: reserved keys rejected
+        let proto = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"code": "return await getVar('__proto__');"}),
+            )
+            .await;
+        assert!(proto.is_error);
+
+        // M4: search_tools schema exposes `page`
+        let meta = gateway_meta_tools();
+        assert!(meta[0].input_schema["properties"].get("page").is_some());
+        assert!(meta[1].input_schema["properties"].get("timeout_ms").is_some());
+
+        // L1: oversized query rejected cleanly
+        let big_q = "a".repeat(600);
+        let q_err = gw
+            .handle_meta_tool_call("search_tools", json!({"query": big_q}))
+            .await;
+        assert!(q_err.is_error);
+        assert!(q_err.content[0].text.as_deref().unwrap().contains("512"));
+
+        // L2: non-string / empty `code` rejected cleanly
+        for bad in [json!(0), json!(false), json!({}), json!([]), json!("")] {
+            let res = gw
+                .handle_meta_tool_call("call_tool", json!({"code": bad}))
+                .await;
+            assert!(res.is_error);
+            assert!(res.content[0].text.as_deref().unwrap().contains("non-empty string"));
+        }
+
+        // L3 & M10: admin schema validation + accurate tool names in errors
+        let ls_empty = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__load_skill", "arguments": {}}),
+            )
+            .await;
+        assert!(ls_empty.is_error);
+        assert!(ls_empty.content[0].text.as_deref().unwrap().contains("qualified_name"));
+
+        let add_empty = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__add_plugin", "arguments": {}}),
+            )
+            .await;
+        assert!(add_empty.is_error);
+        assert!(add_empty.content[0].text.as_deref().unwrap().contains("waystone__add_plugin"));
+
+        let rm_empty = gw
+            .handle_meta_tool_call(
+                "call_tool",
+                json!({"name": "waystone__remove_plugin", "arguments": {}}),
+            )
+            .await;
+        assert!(rm_empty.is_error);
+        assert!(rm_empty.content[0].text.as_deref().unwrap().contains("remove_plugin"));
+
+        // L4: display name "Desktop Pilot" hints canonical ID `desktop-pilot`
+        let disp_name = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"query": "click", "plugin": "Desktop Pilot"}),
+            )
+            .await;
+        assert!(disp_name.is_error);
+        assert!(disp_name.content[0].text.as_deref().unwrap().contains("desktop-pilot"));
+
+        let unk_plugin = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"query": "click", "plugin": "nonexistent-plugin-xyz"}),
+            )
+            .await;
+        assert!(unk_plugin.is_error);
+        assert!(unk_plugin.content[0].text.as_deref().unwrap().contains("Unknown plugin"));
+    }
 }

@@ -484,6 +484,15 @@ mod tests {
         assert!(est.rule_always_on <= 180, "rule tokens: {}", est.rule_always_on);
         assert!(est.skill_always_on <= 120);
         assert!(est.skill_on_demand > est.rule_always_on);
+
+        let skill_md = render_router_skill_md(&plugins);
+        assert!(skill_md.contains("qualified_name"));
+        assert!(skill_md.contains("not** direct top-level MCP tools"));
+        assert!(skill_md.contains("waystone-gateway"));
+        assert!(skill_md.contains("cloudflare__execute"));
+        assert!(skill_md.contains("readResult(\"res_N\")"));
+        assert!(skill_md.contains("resources/list"));
+        assert!(skill_md.contains("prompts/list"));
     }
 
     #[test]

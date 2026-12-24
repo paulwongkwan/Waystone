@@ -64,6 +64,18 @@ pub(super) fn opt_i64(args: &Value, key: &str) -> Result<Option<i64>, DesktopErr
         .ok_or_else(|| DesktopError::invalid_args(format!("`{key}` must be a positive integer")))
 }
 
+pub(super) fn opt_signed_i64(args: &Value, key: &str) -> Result<Option<i64>, DesktopError> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_i64()
+        .map(Some)
+        .ok_or_else(|| DesktopError::invalid_args(format!("`{key}` must be an integer")))
+}
+
 pub(super) fn opt_f64(args: &Value, key: &str) -> Result<Option<f64>, DesktopError> {
     let Some(v) = args.get(key) else {
         return Ok(None);

@@ -156,6 +156,68 @@ pub fn filter_query_elements(elements: &[ElementRecord], params: &QueryParams) -
     matches
 }
 
+/// Matches a Linux window against an `app` query (PID, executable name, `/proc/<pid>/comm`,
+/// `WM_CLASS` tokens, or window title). Returns a relevance rank where higher is stronger.
+pub fn match_linux_app_query(
+    query: &str,
+    title: &str,
+    class_name: &str,
+    exe: &str,
+    comm: &str,
+    pid: u32,
+) -> Option<u8> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    if pid != 0 && pid.to_string() == q {
+        return Some(4);
+    }
+    let exe_low = exe.trim().to_ascii_lowercase();
+    let comm_low = comm.trim().to_ascii_lowercase();
+    let exe_stem = std::path::Path::new(&exe_low)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let class_clean = class_name.replace('\0', " ");
+    let class_low = class_clean.to_ascii_lowercase();
+    let exact_class_tok = class_low.split_whitespace().any(|tok| tok == q);
+
+    if (!exe_low.is_empty() && exe_low == q)
+        || (!exe_stem.is_empty() && exe_stem == q)
+        || (!comm_low.is_empty() && comm_low == q)
+        || exact_class_tok
+    {
+        return Some(3);
+    }
+    if (!exe_low.is_empty() && exe_low.contains(&q))
+        || (!comm_low.is_empty() && comm_low.contains(&q))
+        || (!class_low.is_empty() && class_low.contains(&q))
+    {
+        return Some(2);
+    }
+    if title.to_ascii_lowercase().contains(&q) {
+        return Some(1);
+    }
+    None
+}
+
+/// Builds an actionable error message when no Linux clipboard CLI helper is installed.
+pub fn linux_clipboard_missing_message(wayland: bool, x11: bool, tried: &[&str]) -> String {
+    let tried_str = if tried.is_empty() {
+        "none".to_string()
+    } else {
+        tried.join(", ")
+    };
+    let install_hint = match (wayland, x11) {
+        (true, true) => "Install `wl-clipboard` (Wayland) or `xclip`/`xsel` (X11).",
+        (true, false) => "Install `wl-clipboard` (provides `wl-paste` and `wl-copy`).",
+        (false, true) => "Install `xclip` or `xsel` for X11 clipboard access.",
+        (false, false) => "Install `wl-clipboard` (Wayland) or `xclip`/`xsel` (X11).",
+    };
+    format!("No Linux clipboard helper found (tried: {tried_str}). {install_hint}")
+}
+
 /// Verifies a TOCTOU patch cell against the cached `SessionStore` 16x16 luma grid.
 pub fn verify_patch_against_session(
     session: &SessionStore,
@@ -296,5 +358,50 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].index, 2);
         assert_eq!(found[0].element_id, "id-2");
+    }
+
+    #[test]
+    fn match_linux_app_query_matches_exe_comm_class_pid_and_ranks() {
+        let title = "Upload Section - Dreamstime - Chromium";
+        let class_name = "chromium\0Chromium";
+        let exe = "chrome";
+        let comm = "chrome";
+        assert_eq!(
+            match_linux_app_query("4242", title, class_name, exe, comm, 4242),
+            Some(4)
+        );
+        assert_eq!(
+            match_linux_app_query("chrome", title, class_name, exe, comm, 4242),
+            Some(3)
+        );
+        assert_eq!(
+            match_linux_app_query("chromium", title, class_name, exe, comm, 4242),
+            Some(3)
+        );
+        assert_eq!(
+            match_linux_app_query("chrom", title, class_name, exe, comm, 4242),
+            Some(2)
+        );
+        assert_eq!(
+            match_linux_app_query("dreamstime", title, class_name, exe, comm, 4242),
+            Some(1)
+        );
+        assert_eq!(
+            match_linux_app_query("firefox", title, class_name, exe, comm, 4242),
+            None
+        );
+        assert_eq!(
+            match_linux_app_query("", title, class_name, exe, comm, 4242),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_clipboard_missing_message_names_helpers_and_install_hints() {
+        let x11_msg = linux_clipboard_missing_message(false, true, &["xclip", "xsel"]);
+        assert!(x11_msg.contains("xclip"));
+        assert!(x11_msg.contains("xsel"));
+        let wl_msg = linux_clipboard_missing_message(true, false, &["wl-paste"]);
+        assert!(wl_msg.contains("wl-clipboard"));
     }
 }

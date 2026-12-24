@@ -875,10 +875,25 @@ pub fn get_app_state(
         }
     }
     let ax_delta_summary = if params.include_ax {
-        prev_cached
-            .as_ref()
-            .filter(|c| c.ax_valid && !c.elements.is_empty())
-            .map(|c| compute_ax_delta_summary(&c.elements, &elements))
+        if let Some(req_h) = params.since_tree_hash {
+            if req_h == tree_hash {
+                Some("no structural changes".into())
+            } else if let Some(prev) = prev_cached
+                .as_ref()
+                .filter(|c| c.ax_valid && c.tree_hash == req_h)
+            {
+                Some(compute_ax_delta_summary(&prev.elements, &elements))
+            } else {
+                Some(format!(
+                    "tree changed from since_tree_hash={req_h:016x} (current={tree_hash:016x}; baseline not in cache)"
+                ))
+            }
+        } else {
+            prev_cached
+                .as_ref()
+                .filter(|c| c.ax_valid && !c.elements.is_empty())
+                .map(|c| compute_ax_delta_summary(&c.elements, &elements))
+        }
     } else {
         None
     };

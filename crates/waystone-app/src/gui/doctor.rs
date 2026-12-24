@@ -1,17 +1,16 @@
 use anyhow::Result;
-use slint::{ModelRc, VecModel};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use waystone_core::{AppConfig, Database, SecretVault};
 
 use crate::gui::ctx::GuiContext;
 use crate::gui::helpers::redact_secrets_for_export;
-use crate::gui::{DoctorCheckRow, WaystoneWindow};
+use crate::gui::WaystoneWindow;
 use crate::logging;
 
 #[derive(Debug, Clone)]
 pub struct DiagnosticCheck {
+    #[allow(dead_code)]
     pub id: String,
     pub name: String,
     pub status: &'static str,
@@ -264,39 +263,6 @@ pub fn run_cli_export_diagnostics(out_path: Option<PathBuf>) -> Result<()> {
 }
 
 pub fn wire_doctor_callbacks(w: &WaystoneWindow, ctx: GuiContext) {
-    let ctx_run = ctx.clone();
-    w.on_run_doctor_checks(move || {
-        let c = ctx_run.clone();
-        c.rt.spawn(async move {
-            let checks = tokio::task::spawn_blocking(|| run_diagnostics_checks(None))
-                .await
-                .unwrap_or_default();
-            let summary = format!(
-                "{} checks: {} ok, {} warn, {} fail",
-                checks.len(),
-                checks.iter().filter(|x| x.status == "ok").count(),
-                checks.iter().filter(|x| x.status == "warn").count(),
-                checks.iter().filter(|x| x.status == "fail").count(),
-            );
-            let ui_weak = c.ui_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = ui_weak.upgrade() {
-                    let rows: Vec<DoctorCheckRow> = checks
-                        .into_iter()
-                        .map(|x| DoctorCheckRow {
-                            id: x.id.into(),
-                            name: x.name.into(),
-                            status: x.status.into(),
-                            detail: x.detail.into(),
-                        })
-                        .collect();
-                    w.set_doctor_checks(ModelRc::from(Rc::new(VecModel::from(rows))));
-                    w.set_doctor_summary(summary.into());
-                }
-            });
-        });
-    });
-
     let ctx_exp = ctx;
     w.on_export_diagnostics_zip(move || {
         let c = ctx_exp.clone();

@@ -837,6 +837,10 @@ fn build_filter_where(filter: &SkillFilter) -> (String, Vec<SqlValue>) {
     let mut vals: Vec<SqlValue> = Vec::new();
 
     if let Some(q) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if q.chars().count() > 512 {
+            clauses.push("0=1".to_string());
+            return (clauses.join(" AND "), vals);
+        }
         for tok in q.split_whitespace() {
             let escaped = tok
                 .to_lowercase()

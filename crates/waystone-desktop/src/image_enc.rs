@@ -422,7 +422,7 @@ pub fn capture_slice_to_encoded_image(
 ) -> Result<(String, ImageMeta)> {
     let area = (src_w as u64) * (src_h as u64);
     if src_w < MIN_SCREENSHOT_DIM || src_h < MIN_SCREENSHOT_DIM || area < MIN_SCREENSHOT_AREA {
-        bail!("Window screenshot is too small or degenerate ({src_w}x{src_h})");
+        bail!("Screenshot or crop region is too small ({src_w}x{src_h}; minimum {MIN_SCREENSHOT_DIM}x{MIN_SCREENSHOT_DIM} and area >= {MIN_SCREENSHOT_AREA} px)");
     }
     let expected = (src_w as usize) * (src_h as usize) * 4;
     if pixels.len() < expected {

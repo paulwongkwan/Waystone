@@ -30,10 +30,15 @@ pub struct CodeExecLimits {
 
 impl Default for CodeExecLimits {
     fn default() -> Self {
+        let timeout_ms = std::env::var("WAYSTONE_CODE_MODE_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(100, 30_000))
+            .unwrap_or(15_000);
         Self {
             memory_limit_bytes: 32 * 1024 * 1024,
             max_stack_size_bytes: 512 * 1024,
-            timeout: Duration::from_secs(30),
+            timeout: Duration::from_millis(timeout_ms),
             max_tool_calls: 25,
             max_write_calls: 5,
             max_return_chars: LARGE_RESULT_THRESHOLD_CHARS,
@@ -488,15 +493,21 @@ impl McpGateway {
                                 let _ = reply.send(res);
                             }
                             HostOp::GetVar { key, reply } => {
-                                let val = self
-                                    .scratchpad()
-                                    .get_var_for_session(session_id, &key)
-                                    .unwrap_or(Value::Null);
-                                let _ = reply.send(Ok(val));
+                                let res = crate::scratchpad::validate_var_key(&key).map(|valid| {
+                                    self.scratchpad()
+                                        .get_var_for_session(session_id, &valid)
+                                        .unwrap_or(Value::Null)
+                                });
+                                let _ = reply.send(res);
                             }
                             HostOp::DeleteVar { key, reply } => {
-                                let removed = self.scratchpad().delete_var_for_session(session_id, &key);
-                                let _ = reply.send(Ok(Value::Bool(removed)));
+                                let res = crate::scratchpad::validate_var_key(&key).map(|valid| {
+                                    Value::Bool(
+                                        self.scratchpad()
+                                            .delete_var_for_session(session_id, &valid),
+                                    )
+                                });
+                                let _ = reply.send(res);
                             }
                             HostOp::ListVars { reply } => {
                                 let keys = self.scratchpad().list_vars_for_session(session_id);
@@ -528,8 +539,8 @@ impl McpGateway {
         match outcome {
             Err(_) => {
                 let msg = format!(
-                    "Code Mode execution timed out after {}s.",
-                    limits.timeout.as_secs()
+                    "Code Mode execution timed out after {}ms.",
+                    limits.timeout.as_millis()
                 );
                 let _ = self.db().log_audit("call_tool", "code_mode", None, ms, false, &msg);
                 McpCallToolResult::error(msg)
@@ -610,8 +621,9 @@ async fn run_js_isolate(
     rt.set_max_stack_size(limits.max_stack_size_bytes).await;
 
     let deadline = Instant::now() + limits.timeout;
+    let cancel_check = Arc::clone(&cancel_flag);
     rt.set_interrupt_handler(Some(Box::new(move || {
-        cancel_flag.load(Ordering::Relaxed) || Instant::now() >= deadline
+        cancel_check.load(Ordering::Relaxed) || Instant::now() >= deadline
     })))
     .await;
 
@@ -620,7 +632,7 @@ async fn run_js_isolate(
         .map_err(|e| format!("Failed to create QuickJS context: {e}"))?;
 
     let wrapped_user_code = format!(
-        "(async () => {{\n  const __out = await (async () => {{\n{code}\n  }})();\n  if (__out === undefined) return JSON.stringify({{ undef: true }});\n  try {{ return JSON.stringify({{ ok: __out }}); }}\n  catch (_) {{ return JSON.stringify({{ ok: String(__out) }}); }}\n}})()"
+        "(async () => {{\n  const __out = await (async () => {{\n{code}\n  }})();\n  if (__out === undefined) return JSON.stringify({{ undef: true }});\n  const __replacer = (_k, v) => {{\n    if (v && typeof v === 'object' && typeof v.then === 'function') {{\n      throw new Error('__WS_UNAWAITED_PROMISE__');\n    }}\n    return v;\n  }};\n  try {{ return JSON.stringify({{ ok: __out }}, __replacer); }}\n  catch (e) {{\n    if (e && e.message === '__WS_UNAWAITED_PROMISE__') {{\n      throw new Error('Unawaited Promise in return value — use `await` with async Code Mode helpers (call, search, loadSkill, readResult, saveVar, getVar, deleteVar, listVars).');\n    }}\n    return JSON.stringify({{ ok: String(__out) }});\n  }}\n}})()"
     );
 
     let max_console_chars = limits.max_console_chars;
@@ -921,8 +933,30 @@ async fn run_js_isolate(
         })
         .await;
 
+    let timed_out_msg = format!(
+        "Code Mode execution timed out after {}ms.",
+        limits.timeout.as_millis()
+    );
     match eval_res {
-        Ok(inner) => inner,
-        Err(job_err) => Err(format!("QuickJS job error: {job_err}")),
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => {
+            if e.to_ascii_lowercase().contains("interrupted")
+                && (cancel_flag.load(Ordering::Relaxed) || Instant::now() >= deadline)
+            {
+                Err(timed_out_msg)
+            } else {
+                Err(e)
+            }
+        }
+        Err(job_err) => {
+            let msg = format!("QuickJS job error: {job_err}");
+            if msg.to_ascii_lowercase().contains("interrupted")
+                && (cancel_flag.load(Ordering::Relaxed) || Instant::now() >= deadline)
+            {
+                Err(timed_out_msg)
+            } else {
+                Err(msg)
+            }
+        }
     }
 }

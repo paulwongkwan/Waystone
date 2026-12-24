@@ -377,9 +377,11 @@ pub(super) fn enum_visible_windows() -> Vec<RawWindow> {
             .find(|(m, _)| *m == hmon.0 as isize)
             .map(|(_, d)| (Some(d.id.clone()), Some(d.scale_factor)))
             .unwrap_or((None, None));
-        let win_dpi = GetDpiForWindow(hwnd);
-        if win_dpi > 0 {
-            scale_factor = Some((win_dpi as f64) / 96.0);
+        if scale_factor.is_none() {
+            let win_dpi = GetDpiForWindow(hwnd);
+            if win_dpi > 0 {
+                scale_factor = Some((win_dpi as f64) / 96.0);
+            }
         }
 
         ctx.items.push(RawWindow {
@@ -628,8 +630,21 @@ pub(super) fn inspect_single_hwnd(hwnd: HWND) -> Option<RawWindow> {
     let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
     let is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
     let is_focused = hwnd == unsafe { GetForegroundWindow() };
-    let win_dpi = unsafe { GetDpiForWindow(hwnd) };
-    let scale_factor = (win_dpi > 0).then(|| (win_dpi as f64) / 96.0);
+    let mut scale_factor = None;
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if !hmon.0.is_null() {
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+            && dpi_x > 0
+        {
+            scale_factor = Some((dpi_x as f64) / 96.0);
+        }
+    }
+    if scale_factor.is_none() {
+        let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+        scale_factor = (win_dpi > 0).then(|| (win_dpi as f64) / 96.0);
+    }
     Some(RawWindow {
         hwnd,
         uia_hwnd,

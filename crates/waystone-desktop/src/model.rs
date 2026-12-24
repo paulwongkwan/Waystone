@@ -217,9 +217,9 @@ impl TextLimit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReturnStateMode {
-    #[default]
     Ax,
     Full,
+    #[default]
     None,
 }
 
@@ -435,7 +435,7 @@ fn is_tok_char(b: u8) -> bool {
 /// Linear-time zero-alloc-fast-path scrubber for accidental API keys, bearer tokens, JWTs,
 /// and URL credentials that may appear in accessibility labels or field values.
 pub fn redact_secrets_in_text(input: &str) -> Cow<'_, str> {
-    if input.len() < 12 {
+    if input.len() < 10 {
         return Cow::Borrowed(input);
     }
     let bytes = input.as_bytes();
@@ -536,12 +536,20 @@ pub fn redact_secrets_in_text(input: &str) -> Cow<'_, str> {
         // 3. Prefixed API keys & JWTs
         if at_word_start {
             let mut matched_len = 0usize;
-            if rem.starts_with(b"sk-") || rem.starts_with(b"vck_") {
+            if rem.starts_with(b"sk-ws-") {
+                let mut end = i + 6;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-') {
+                    end += 1;
+                }
+                if end - i >= 10 {
+                    matched_len = end - i;
+                }
+            } else if rem.starts_with(b"sk-") || rem.starts_with(b"vck_") {
                 let mut end = i + 3;
                 while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-') {
                     end += 1;
                 }
-                let min_len = if rem.starts_with(b"vck_") { 20 } else { 15 };
+                let min_len = if rem.starts_with(b"vck_") { 20 } else { 12 };
                 if end - i >= min_len {
                     matched_len = end - i;
                 }
@@ -1023,6 +1031,10 @@ mod tests {
         assert_eq!(
             redact_secrets_in_text("Key: sk-proj-abc1234567890xyz"),
             "Key: [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets_in_text("token sk-ws-1234567890abcdef done"),
+            "token [REDACTED] done"
         );
         assert_eq!(
             redact_secrets_in_text("Auth Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456"),

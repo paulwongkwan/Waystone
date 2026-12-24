@@ -64,10 +64,16 @@ impl DesktopConfig {
                     .collect()
             })
             .unwrap_or_default();
+        let default_return_state = env_map
+            .get("WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE")
+            .cloned()
+            .or_else(|| std::env::var("WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE").ok())
+            .and_then(|raw| ReturnStateMode::parse(Some(&raw), ReturnStateMode::None).ok())
+            .unwrap_or(ReturnStateMode::None);
         Self {
             allow_global_input: allow_global,
             default_max_image_edge: max_edge,
-            default_return_state: ReturnStateMode::Ax,
+            default_return_state,
             safety_gate,
             safety_mode,
             verify_visual_patch,

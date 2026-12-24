@@ -273,7 +273,7 @@ impl McpGateway {
 
         let name = fallback_name.or(explicit_id).unwrap_or("");
         if name.is_empty() {
-            anyhow::bail!("`name` (or `json`) is required for `add_tool`");
+            anyhow::bail!("`name` (or `json`) is required for `waystone__add_plugin`");
         }
 
         let command = args
@@ -319,7 +319,7 @@ impl McpGateway {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Custom MCP server added via add_tool")
+            .unwrap_or("Custom MCP server added via waystone__add_plugin")
             .to_string();
         let category = args
             .get("category")
@@ -462,7 +462,7 @@ impl McpGateway {
             .map(str::trim)
             .unwrap_or("");
         if name.is_empty() {
-            anyhow::bail!("`name` is required for `remove_tool`");
+            anyhow::bail!("`name` is required for `waystone__remove_plugin`");
         }
         let delete_custom = args
             .get("delete_custom")
@@ -476,15 +476,25 @@ impl McpGateway {
             return Ok(());
         }
         if self.approval.has_ui_subscriber() {
+            let timeout_secs = std::env::var("WAYSTONE_APPROVAL_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|n| n.clamp(5, 300))
+                .unwrap_or(25);
             let decision = self
                 .approval
-                .request_approval(
+                .request_approval_with_timeout(
                     "waystone",
                     &format!("add_plugin:{label}"),
                     preview.chars().take(400).collect(),
+                    std::time::Duration::from_secs(timeout_secs),
                 )
                 .await
-                .map_err(|e| anyhow::anyhow!(e))?;
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e} Approve in the Waystone GUI modal or enable `allow_agent_custom_plugins` in Settings."
+                    )
+                })?;
             if matches!(
                 decision,
                 ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession

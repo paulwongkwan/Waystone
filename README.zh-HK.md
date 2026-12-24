@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.21-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.21)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.24-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
@@ -32,12 +32,12 @@ Waystone 為 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon）** �
 
 | 沒有閘道時的常見痛點 | 使用 Waystone MCP Gateway 後 |
 | :--- | :--- |
-| **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **雙工具 Code Mode（`search_tools` + `call_tool`）** — 用戶端只載入 2 個預設自動放行的精簡 Meta-Tools，透過 **BM25 + SQLite FTS5** 傳回精簡 TypeScript 簽章、>12 KB 暫存區，並內置 **QuickJS** 沙盒（`saveVar`/`getVar`、`Promise.all`）單輪串接與過濾大型回傳結果。 |
+| **Context Window 暴漲** — 每次對話把 150–400 個原始 MCP 工具定義塞進 Prompt，還沒提問已消耗 3 萬–8 萬 Tokens。 | **雙工具 Code Mode（`search_tools` + `call_tool`）** — 用戶端只載入 2 個預設自動放行的精簡 Meta-Tools，支援無狀態相容 Streamable HTTP（`DELETE /mcp` 終止工作階段並清除快取），透過 **BM25 + SQLite FTS5** 傳回精簡 TypeScript 簽章（支援 `page` 分頁）、不可預測的工作階段隔離 >12 KB 暫存區 ID，並內置 **QuickJS** 沙盒（預設 15 秒 `timeout_ms`、需 `await` 的 `saveVar`/`getVar`、`Promise.all`）。 |
 | **多用戶端重複設定** — 每換一個編輯器都要重新貼上 JSON/TOML 與 API 金鑰。 | **一次設定、全工具互通** — 在 Waystone 設定一次 28 個官方及內置 MCP 伺服器與自訂伺服器，一鍵連接多達 **21 款 AI 用戶端**（並自動建立 `.waystone.bak` 備份）。 |
 | **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
 | **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI**、**macOS 鑰匙圈 AES-256-GCM** 或 **Linux 密鑰服務 + AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
 | **缺乏執行把關與除錯視角** — AI 代理直接調用寫入／刪除工具卻無人工審查或紀錄。 | **安全審查閘道、測試場與即時日誌** — 支援 **唯讀模式（Safe Mode）**、個別工具停用、高風險工具 **互動式人工審批彈窗**、**工具測試場（Playground）** 及 `stderr` 即時日誌。 |
-| **傳統桌面自動化笨重易錯** — 另開 Python/Docker 電腦操作服務動輒佔用數百 MB 記憶體，且純靠截圖盲點在跨 DPI 螢幕容易失準。 | **內置 Desktop Pilot（原生 Computer Use）** — 19 項零額外記憶體 Rust 原生工具，結合系統無障礙樹（`interactive_only` 精簡過濾）、純 Rust 零依賴 JPEG 編碼、導引覆蓋層、多螢幕 `PerMonitorV2` 實體像素座標及回讀驗證。 |
+| **傳統桌面自動化笨重易錯** — 另開 Python/Docker 電腦操作服務動輒佔用數百 MB 記憶體，且純靠截圖盲點在跨 DPI 螢幕容易失準。 | **內置 Desktop Pilot（原生 Computer Use）** — 23 項零額外記憶體 Rust 原生工具，預設精簡回傳（`return_state: "none"`），結合系統無障礙樹（`interactive_only` 精簡過濾）、純 Rust 零依賴 JPEG 編碼、導引覆蓋層、DWM 邊框補償跨 DPI `move_window` 與回讀驗證。 |
 
 ---
 
@@ -85,7 +85,7 @@ flowchart LR
     end
 
     subgraph Servers["28 個官方及內置 MCP 伺服器 + 36 項外部官方技能"]
-        DP["內置電腦操作 (1)<br/>Desktop Pilot（19 項跨平台多螢幕桌面自動化及導引工具）"]
+        DP["內置電腦操作 (1)<br/>Desktop Pilot（23 項跨平台多螢幕桌面自動化及導引工具）"]
         ST["延遲啟動 npx / uvx Stdio (6)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB · gflow"]
         OA["遠端 HTTP 與 OAuth 2.1 (12)<br/>文件 · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
@@ -103,9 +103,9 @@ flowchart LR
 - 🖥️ **自適應原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
   - 同一套 Rust 程式碼編譯原生支援 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon `arm64`）** 及 **Linux（`x86_64` 與 `aarch64` ARM64）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
   - 全面適配精簡（`800×600`）、預設與寬螢幕視窗（檢查器抽屜自動貼合內容高度、卡片／標籤自動換行、「我的目錄」一鍵 `×` 移除）、**繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**及 **開機自動啟動**。
-- 🖱️ **內置 Desktop Pilot（原生 Computer Use 電腦操作，19 項工具，零額外記憶體）**：
-  - 直接在 Waystone 處理程序內原生執行，毋須額外啟動 Node.js／Python 子程序（`list_displays`、`capture_screen`、`list_apps`、`list_windows`、`get_app_state`、`query_elements`、`wait_for_state`、`annotate_screen`、`click`、`hover`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`、`set_value`、`focus_window`、`move_window`、`batch_actions`）。
-  - 完整支援 **Windows／macOS／Linux 全平台 19/19 工具**、**多螢幕與混合 DPI 縮放**（`PerMonitorV2`、`normalized` 0..=1000 座標空間、增量雜湊觀測）、點擊穿透螢幕導引覆蓋層（`annotate_screen`）、批次動作（`batch_actions`）、唯讀模式（Safe Mode）相容，以及全域實體輸入與可選確定性安全閘門（`WAYSTONE_DESKTOP_SAFETY_GATE`）即時開關。
+- 🖱️ **內置 Desktop Pilot（原生 Computer Use 電腦操作，23 項工具，零額外記憶體）**：
+  - 直接在 Waystone 處理程序內原生執行，毋須額外啟動 Node.js／Python 子程序（含 `clipboard`、`manage_window`、`get_action_log`、`reset_kill_switch` 等全部 23 項工具）。
+  - 預設精簡回傳（`return_state: "none"`），完整支援 **Windows／macOS／Linux 全平台 23/23 工具**、**多螢幕與混合 DPI 縮放**（`PerMonitorV2`、`normalized` 0..=1000 座標空間、DWM 邊框補償 `move_window`、增量雜湊觀測）、點擊穿透螢幕導引覆蓋層（`annotate_screen`）、批次動作（`batch_actions`）、唯讀模式（Safe Mode）相容，以及全域實體輸入與可選確定性安全閘門（`WAYSTONE_DESKTOP_SAFETY_GATE`）即時開關。
 - 🧩 **28 個精選官方及內置 MCP 伺服器目錄（免 Docker）**：
   - **1 個內置原生電腦操作外掛**（`Desktop Pilot`）、**6 個延遲啟動 `npx` / `uvx` / CLI stdio 伺服器**（包含 **Google Flow (`gflow`)**、Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，支援 `add_tool`／`remove_tool` 動態增刪與即時 MCP `list_changed` 通知。
 - 🛡️ **每工具安全審查、互動表單授權彈窗、測試場與即時日誌**：
@@ -125,17 +125,17 @@ flowchart LR
 
 ## 🖱️ Desktop Pilot — 內置原生電腦操作（Computer Use）
 
-**Desktop Pilot**（`desktop-pilot`，由 `waystone-desktop` 驅動）是 Waystone 內置的原生 Computer Use MCP 伺服器，直接在 Waystone 處理程序內執行，**零額外子程序、零額外記憶體負擔**；所有已連接的 AI 用戶端皆可透過 `search_tools` → `call_tool` 呼叫全部 **19 項工具**。
+**Desktop Pilot**（`desktop-pilot`，由 `waystone-desktop` 驅動）是 Waystone 內置的原生 Computer Use MCP 伺服器，直接在 Waystone 處理程序內執行，**零額外子程序、零額外記憶體負擔**；所有已連接的 AI 用戶端皆可透過 `search_tools` → `call_tool` 呼叫全部 **23 項工具**。
 
 ### 核心能力
 
 - **無障礙樹優先 + 自適應視覺截圖**：預設只讀取原生 UI 無障礙樹（`include_screenshot=false`，支援 `interactive_only` 精簡過濾及 `ax_delta_summary`／`only_if_changed` 增量檢查）以大幅節省 Token，僅在需要視覺確認時透過 **純 Rust 零依賴基線 JPEG 編碼器** 與 **零複製 GDI/`BitBlt` 擷取** 回傳按 `max_image_bytes` 自適應壓縮的截圖。
 - **Slim & Fast 執行引擎**：使用單一會在閒置 30 秒後自動退出的熱工作執行緒（**零閒置背景執行緒**），快取執行緒區域 UIA/COM 介面、透過新鮮工作階段雜湊略過冗餘的操作前整樹遍歷，並以 `O(1)` 快速路徑優先重新鎖定即時 UIA 元件。
-- **原生多螢幕與混合 DPI 縮放支援**：全面支援 `PerMonitorV2` DPI 感知，採用虛擬桌面實體像素座標（支援負座標延伸螢幕），提供 `list_displays`、單螢幕或全桌面 `capture_screen`，以及支援跨縮放邊界兩段式修正的 `move_window`。
-- **可靠目標鎖定與操作後驗證**：支援 `window_id` 直接鎖定視窗（即使視窗標題變更仍有效）、Chrome/Chromium 冷啟動無障礙樹自動預熱、ComboBox 下拉選單自動收合、`type_text` / `set_value` / 標題列 `drag` 回讀驗證，以及連續操作時自動更新視窗邊界快取。
+- **原生多螢幕與混合 DPI 縮放支援**：全面支援 `PerMonitorV2` DPI 感知，採用虛擬桌面實體像素座標（支援負座標延伸螢幕），提供 `list_displays`、單螢幕或全桌面 `capture_screen`，以及支援跨縮放邊界 DWM 邊框補償兩段式修正的 `move_window`。
+- **精簡預設與可靠驗證**：操作工具預設 `return_state: "none"`（精簡回執；需要時傳入 `ax` 或 `full`，亦可用 `WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE` 覆寫），支援 `window_id` 直接鎖定視窗（即使視窗標題變更仍有效）、Chrome/Chromium 冷啟動無障礙樹自動預熱、ComboBox 下拉選單自動收合、`type_text` / `set_value` / 標題列 `drag` 回讀驗證，以及連續操作時自動更新視窗邊界快取。
 - **安全與輸入控制**：完整相容 **唯讀模式（Safe Mode）**（放行觀測工具與 `annotate_screen` 導引覆蓋層，封鎖全部 11 項輸入與視窗操作工具），並可在 Desktop Pilot 檢查器抽屜即時切換 **允許全域實體輸入與快捷鍵**（預設開啟）及可選的 **確定性安全閘門（`WAYSTONE_DESKTOP_SAFETY_GATE=1`，預設關閉）**（攔截混淆的破壞性終端指令，並要求高風險捷徑／目標傳入 `confirm: true`）。
 
-### 全部 19 項工具一覽
+### 全部 23 項工具一覽
 
 | 工具名稱 | 分類 | 唯讀模式 | 說明 |
 | :--- | :--- | :---: | :--- |
@@ -158,6 +158,10 @@ flowchart LR
 | `focus_window` | 輸入與視窗控制 | 封鎖 | 若視窗已最小化則還原，並將目標視窗帶到前景取得焦點 |
 | `move_window` | 輸入與視窗控制 | 封鎖 | 以實體螢幕像素（或相對於 `display` 工作區域）精準移動並調整視窗大小，支援跨混合 DPI 螢幕 |
 | `batch_actions` | 輸入與視窗控制 | 封鎖 | 單次呼叫依序執行 `1..=32` 個 UI 動作，支援失敗即止與單次最終穩定快照 |
+| `clipboard` | 系統與診斷 | 允許 | 讀取、寫入或清空系統剪貼簿（SafetyMode 啟用時自動遮罩 `sk-ws-*` 等機密；永不記錄內容） |
+| `manage_window` | 輸入與視窗控制 | 封鎖 | 最小化、最大化、還原、關閉（須 `confirm: true`）、貼齊左／右或置中視窗 |
+| `get_action_log` | 系統與診斷 | 允許 | 回傳近期閘道 SQLite 稽核紀錄（對應總覽 → 最近閘道活動）與 Desktop Pilot 追蹤項目 |
+| `reset_kill_switch` | 系統與診斷 | 允許 | 使用者雙擊 Esc 中斷後重置 Desktop Pilot 安全鎖定 |
 
 ### 座標空間與典型代理工作流程
 
@@ -173,9 +177,9 @@ flowchart LR
 
 ### 平台支援說明
 
-- **Windows（`x64` 與 `ARM64`）**：支援全部 19 項工具，採用原生 UI Automation (UIA，含 UWP `CoreWindow` 與 `LegacyIAccessible`) + Win32 + `PerMonitorV2` 多螢幕與 GDI/BitBlt 截圖。
-- **macOS（Apple Silicon `arm64`）**：支援全部 19 項工具，採用 Accessibility（`AXUIElement`）+ `CGEvent`（獨立事件源與 PID／視窗路由）+ `CoreGraphics` 螢幕／視窗截圖 — 請於 **系統設定 → 私隱與安全性** 授權 Waystone **輔助使用** 與 **螢幕錄影** 權限。
-- **Linux（`x86_64` 與 `aarch64` ARM64，X11 與 Wayland）**：支援全部 19 項工具，採用純 Rust `zbus` AT-SPI2 + `x11rb` X11/XTest/XFixes + Wayland XDG Desktop Portals（`Screenshot`）。
+- **Windows（`x64` 與 `ARM64`）**：支援全部 23 項工具，採用原生 UI Automation (UIA，含 UWP `CoreWindow` 與 `LegacyIAccessible`) + Win32 + `PerMonitorV2` 多螢幕與 GDI/BitBlt 截圖。
+- **macOS（Apple Silicon `arm64`）**：支援全部 23 項工具，採用 Accessibility（`AXUIElement`）+ `CGEvent`（獨立事件源與 PID／視窗路由）+ `CoreGraphics` 螢幕／視窗截圖 — 請於 **系統設定 → 私隱與安全性** 授權 Waystone **輔助使用** 與 **螢幕錄影** 權限。
+- **Linux（`x86_64` 與 `aarch64` ARM64，X11 與 Wayland）**：支援全部 23 項工具，採用純 Rust `zbus` AT-SPI2 + `x11rb` X11/XTest/XFixes + Wayland XDG Desktop Portals（`Screenshot`）。
 
 ---
 
@@ -242,12 +246,12 @@ flowchart LR
 
 ### Windows 10 / 11（`x64` 與 `ARM64`）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.18) 下載 **`Waystone-0.1.0-beta.18-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.18-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.18-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24) 下載 **`Waystone-0.1.0-beta.24-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.24-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.24-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
 ### macOS（Apple Silicon `arm64`，macOS 13+）
 
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.18) 下載 **`Waystone-0.1.0-beta.18-macos-arm64.dmg`**。
+1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24) 下載 **`Waystone-0.1.0-beta.24-macos-arm64.dmg`**。
 2. 開啟 `.dmg` 並將 **`Waystone.app`** 拖曳至 **應用程式（Applications）** 資料夾。
 3. **首次啟動 Gatekeeper 說明 *（Ad-hoc 簽章版本）***：由於此開源版本採用 Ad-hoc 簽章（無付費 Apple Developer ID 憑證），首次開啟若遭 macOS 攔截，請於終端機執行一次：
    ```bash
@@ -257,16 +261,16 @@ flowchart LR
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
-1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.18) 下載 **`Waystone-0.1.0-beta.18-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24) 下載 **`Waystone-0.1.0-beta.24-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
    ```bash
-   chmod +x Waystone-0.1.0-beta.18-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.18-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.24-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.24-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.18-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.24-linux-amd64.deb
    ```
-3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.18-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.24-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
 ### 從原始碼建置（Windows、macOS 與 Linux）
 
@@ -279,20 +283,20 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.18" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.18" -Arch arm64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.24" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.24" -Arch arm64
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.18
+./scripts/build-macos-dmg.sh 0.1.0-beta.24
 ```
 
 ```bash
 # Linux (x86_64 或 aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.18
+bash scripts/build-linux.sh 0.1.0-beta.24
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*

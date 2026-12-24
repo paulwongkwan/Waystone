@@ -468,6 +468,31 @@ mod tests {
     }
 
     #[test]
+    fn modifier_family_and_dwm_frame_compensation_work() {
+        // H2: VK_LCONTROL matches VK_CONTROL/VK_LCONTROL/VK_RCONTROL family, not Shift/Alt
+        assert!(modifier_family_matches(&[VK_LCONTROL], VK_CONTROL));
+        assert!(modifier_family_matches(&[VK_LCONTROL], VK_RCONTROL));
+        assert!(!modifier_family_matches(&[VK_LCONTROL], VK_LSHIFT));
+        assert!(modifier_family_matches(&[VK_LSHIFT], VK_SHIFT));
+        assert!(modifier_family_matches(&[VK_LMENU], VK_MENU));
+
+        // H5a/b: 150% DPI window with 11px left/right/bottom DWM invisible shadow
+        let outer_150 = Rect { x: 289.0, y: 200.0, width: 822.0, height: 611.0 };
+        let vis_150 = Rect { x: 300.0, y: 200.0, width: 800.0, height: 600.0 };
+        assert_eq!(
+            compensate_dwm_frame_rect(300, 200, 800, 600, outer_150, vis_150),
+            (289, 200, 822, 611)
+        );
+        // 100% DPI window with 7px left/right/bottom shadow
+        let outer_100 = Rect { x: 3933.0, y: 18.0, width: 814.0, height: 607.0 };
+        let vis_100 = Rect { x: 3940.0, y: 18.0, width: 800.0, height: 600.0 };
+        assert_eq!(
+            compensate_dwm_frame_rect(3940, 18, 800, 600, outer_100, vis_100),
+            (3933, 18, 814, 607)
+        );
+    }
+
+    #[test]
     fn list_windows_distinguishes_unknown_display_from_empty_display() {
         let mut w = mk_win(200, "chrome", "MM Test", true);
         w.display_id = Some("display-2".into());

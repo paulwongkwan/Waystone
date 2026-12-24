@@ -54,7 +54,7 @@ pub(super) async fn finish_action(
     cfg: DesktopConfig,
     session: Arc<SessionStore>,
 ) -> DesktopToolResult {
-    let start_t = Instant::now();
+    let _ = app;
     if mode == ReturnStateMode::None {
         let is_verified = receipt.delivery == DeliveryStatus::DeliveredVerified;
         if session.record_action_outcome(receipt.window_id, action_sig.clone(), is_verified) {
@@ -62,14 +62,6 @@ pub(super) async fn finish_action(
                 " [Warning: repeated identical unverified action had no observed effect -- inspect state or try an alternative element/method.]",
             );
         }
-        trace::record_trace(
-            &receipt.via,
-            &app,
-            Some(receipt.window_id),
-            &receipt.message,
-            true,
-            start_t.elapsed().as_millis() as u64,
-        );
         return DesktopToolResult {
             content: vec![DesktopContent::Text(receipt.message.clone())],
             is_error: false,
@@ -111,14 +103,6 @@ pub(super) async fn finish_action(
                 " [Warning: repeated identical unverified action had no observed effect -- inspect state or try an alternative element/method.]",
             );
         }
-        trace::record_trace(
-            &receipt.via,
-            &app,
-            Some(receipt.window_id),
-            &receipt.message,
-            true,
-            start_t.elapsed().as_millis() as u64,
-        );
     };
 
     if receipt.settle_after_action {
@@ -235,7 +219,74 @@ pub(super) async fn finish_action(
     }
 }
 
+fn summarize_tool_result(res: &DesktopToolResult) -> String {
+    let raw = res
+        .content
+        .iter()
+        .find_map(|c| match c {
+            DesktopContent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    match normalized.char_indices().nth(160) {
+        Some((idx, _)) => format!("{}...", &normalized[..idx]),
+        None => normalized,
+    }
+}
+
 pub async fn execute_tool(
+    tool_name: &str,
+    args: Value,
+    cfg: DesktopConfig,
+    session: Arc<SessionStore>,
+) -> DesktopToolResult {
+    if tool_name == "get_action_log" {
+        return execute_tool_inner(tool_name, args, cfg, session).await;
+    }
+    let start_t = Instant::now();
+    let trace_app = opt_str(&args, "app").unwrap_or_default();
+    let arg_wid = opt_i64(&args, "window_id").ok().flatten();
+    let clip_action = (tool_name == "clipboard")
+        .then(|| opt_str(&args, "action").unwrap_or_default().to_ascii_lowercase());
+    let res = execute_tool_inner(tool_name, args, cfg, session).await;
+    let trace_wid = res
+        .structured_content
+        .as_ref()
+        .and_then(|sc| sc.get("window_id"))
+        .and_then(|v| v.as_i64())
+        .or(arg_wid);
+    let summary = if let Some(act) = clip_action {
+        if res.is_error {
+            format!("clipboard {act} failed")
+        } else if act == "read" {
+            let len = res
+                .content
+                .iter()
+                .find_map(|c| match c {
+                    DesktopContent::Text(t) => Some(t.chars().count()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            format!("clipboard read ({len} chars)")
+        } else {
+            format!("clipboard {act}")
+        }
+    } else {
+        summarize_tool_result(&res)
+    };
+    trace::record_trace(
+        tool_name,
+        &trace_app,
+        trace_wid,
+        summary,
+        !res.is_error,
+        start_t.elapsed().as_millis() as u64,
+    );
+    res
+}
+
+async fn execute_tool_inner(
     tool_name: &str,
     args: Value,
     cfg: DesktopConfig,
@@ -286,6 +337,11 @@ pub async fn execute_tool(
                         "`region` requires finite numeric `x`, `y`, `width`, and `height`",
                     ));
                 };
+                if x < 0.0 || y < 0.0 {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` x and y must be >= 0 (relative to the captured origin)",
+                    ));
+                }
                 if w < 24.0 || h < 24.0 {
                     return DesktopToolResult::from_error(&DesktopError::invalid_args(
                         "`region` width and height must be >= 24",
@@ -453,6 +509,11 @@ pub async fn execute_tool(
                         "`region` requires finite numeric x, y, width, height",
                     ));
                 };
+                if rx < 0.0 || ry < 0.0 {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`region` x and y must be >= 0 (relative to the captured origin)",
+                    ));
+                }
                 if rw < 24.0 || rh < 24.0 {
                     return DesktopToolResult::from_error(&DesktopError::invalid_args(
                         "`region` width and height must be >= 24",
@@ -681,7 +742,7 @@ pub async fn execute_tool(
                     if (!absent && matched) || (absent && !matched) {
                         return snapshot_to_result(snap, None);
                     }
-                } else {
+                } else if !wait_for_visual_change {
                     if last_hash == Some(snap.tree_hash) {
                         if steady_since.elapsed() >= Duration::from_millis(settle_ms) {
                             return snapshot_to_result(snap, None);
@@ -1266,11 +1327,11 @@ pub async fn execute_tool(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let x = match opt_i64(&args, "x") {
+            let x = match opt_signed_i64(&args, "x") {
                 Ok(v) => v.map(|n| n as i32),
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let y = match opt_i64(&args, "y") {
+            let y = match opt_signed_i64(&args, "y") {
                 Ok(v) => v.map(|n| n as i32),
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
@@ -1328,6 +1389,11 @@ pub async fn execute_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(4000)
                 .clamp(250, 30_000);
+            let default_app = opt_str(&args, "app");
+            let default_wid = match opt_i64(&args, "window_id") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let mut items = Vec::new();
             if action == AnnotateAction::Draw {
                 let raw_items = args
@@ -1383,8 +1449,8 @@ pub async fn execute_tool(
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     items.push(AnnotationItem {
-                        app: opt_str(it, "app"),
-                        window_id: wid,
+                        app: opt_str(it, "app").or_else(|| default_app.clone()),
+                        window_id: wid.or(default_wid),
                         element_index: el_idx,
                         element_id: opt_str(it, "element_id"),
                         shape: AnnotationShape::parse(opt_str(it, "shape").as_deref()),
@@ -1437,10 +1503,7 @@ pub async fn execute_tool(
             let params = ClipboardParams { action: action.clone(), text };
             let cfg2 = cfg.clone();
             match run_desktop_blocking(move || backend::clipboard_op(&params, &cfg2)).await {
-                Ok(Ok(out)) => {
-                    trace::record_trace("clipboard", "", None, format!("clipboard {action}"), true, 0);
-                    DesktopToolResult::ok_text(out)
-                }
+                Ok(Ok(out)) => DesktopToolResult::ok_text(out),
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1463,12 +1526,16 @@ pub async fn execute_tool(
                 )));
             }
             let confirm = args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
-            let return_state = match ReturnStateMode::parse(
-                opt_str(&args, "return_state").as_deref(),
-                cfg.default_return_state,
-            ) {
-                Ok(m) => m,
-                Err(e) => return DesktopToolResult::from_error(&e),
+            let return_state = if action == "close" {
+                ReturnStateMode::None
+            } else {
+                match ReturnStateMode::parse(
+                    opt_str(&args, "return_state").as_deref(),
+                    cfg.default_return_state,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return DesktopToolResult::from_error(&e),
+                }
             };
             let sig = format!("manage:{}:{}:{:?}", action, app, window_id);
             let params = ManageWindowParams {

@@ -9,6 +9,24 @@ Help agents discover what they can build with Cloudflare and choose the products
 
 Default to [Vite+](https://developers.cloudflare.com/workers/vite-plugin/vite-plus/index.md) with the [Cloudflare Vite plugin](https://developers.cloudflare.com/workers/vite-plugin/) for new Workers and supported Vite-based apps. Preserve existing toolchains during unrelated changes.
 
+## Using the Cloudflare MCP Server (`cloudflare__search` & `cloudflare__execute`)
+
+Do **not** confuse the two JavaScript "code mode" surfaces when calling Cloudflare through Waystone:
+
+- **Waystone Code Mode** (`call_tool({ "code": "..." })`): runs locally inside Waystone's sandbox with globals `call`, `search`, `loadSkill`, `readResult`, `saveVar`, `getVar`, `deleteVar`, `listVars`, `mcp`, `console`, and `performance`. Top-level `return` is supported.
+- **Cloudflare MCP tools** (`call_tool({ "name": "cloudflare__search" | "cloudflare__execute", "arguments": { "code": "async () => { ... }" } })`): run remotely on `https://mcp.cloudflare.com/mcp` inside a Cloudflare Worker sandbox. Do **not** pass bare top-level `return`, `api.*`, or Waystone globals (`call`, `search`, etc.) inside `arguments.code`.
+
+Exact syntax and in-scope globals:
+
+- **`cloudflare__search`** — `code` must be an `async () => { ... }` arrow function. Only the OpenAPI `spec` global (`spec.paths`) is in scope; `cloudflare` is undefined (no network calls):
+  ```json
+  {"name": "cloudflare__search", "arguments": {"code": "async () => Object.keys(spec.paths).filter(p => p.includes('/accounts')).slice(0, 10)"}}
+  ```
+- **`cloudflare__execute`** — `code` must be an `async () => { ... }` arrow function. Only `cloudflare.request({ method, path, query?, body? })` is in scope (authentication is injected server-side):
+  ```json
+  {"name": "cloudflare__execute", "arguments": {"code": "async () => (await cloudflare.request({ method: 'GET', path: '/accounts' })).result"}}
+  ```
+
 ## Choose the CLI
 
 Use the Cloudflare CLI (`cf`) unless the project already uses Wrangler or the user asks for Wrangler.

@@ -18,6 +18,7 @@ use crate::ts_schema::SchemaFormat;
 
 use super::*;
 use crate::gateway::schema_validate::validate_arguments_against_schema;
+use crate::gateway::search_tools::waystone_builtin_control_tools;
 use crate::gateway::skills_rpc::strip_frontmatter_body;
 impl McpGateway {
     pub async fn handle_rpc(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
@@ -397,6 +398,11 @@ impl McpGateway {
         match name {
             "search_tools" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                if query.chars().count() > 512 {
+                    return McpCallToolResult::error(
+                        "Invalid argument `query`: exceeds maximum length of 512 characters.",
+                    );
+                }
                 let kind = args
                     .get("kind")
                     .and_then(|v| v.as_str())
@@ -671,21 +677,32 @@ impl McpGateway {
                 }
             }
             "call_tool" => {
-                let code_opt = args
-                    .get("code")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
                 let tool_name = args
                     .get("name")
                     .or_else(|| args.get("tool"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if let Some(code) = code_opt {
+                if let Some(code_val) = args.get("code").filter(|v| !v.is_null()) {
                     if !tool_name.trim().is_empty() {
                         return McpCallToolResult::error(
                             "Provide either `name` (single-call mode) or `code` (Code Mode), not both.",
                         );
+                    }
+                    let Some(code) = code_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return McpCallToolResult::error("`code` must be a non-empty string.");
+                    };
+                    let mut limits = CodeExecLimits::default();
+                    if let Some(tval) = args.get("timeout_ms").filter(|v| !v.is_null()) {
+                        let Some(ms) = tval.as_u64().filter(|&n| (100..=30_000).contains(&n)) else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `timeout_ms`: expected integer between 100 and 30000.",
+                            );
+                        };
+                        limits.timeout = std::time::Duration::from_millis(ms);
                     }
                     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let cancel_key = req_id.map(|v| v.to_string());
@@ -696,12 +713,7 @@ impl McpGateway {
                             .insert(k.clone(), Arc::clone(&cancel_flag));
                     }
                     let out = self
-                        .execute_code_in_session(
-                            session_id,
-                            code,
-                            CodeExecLimits::default(),
-                            Some(cancel_flag),
-                        )
+                        .execute_code_in_session(session_id, code, limits, Some(cancel_flag))
                         .await;
                     if let Some(ref k) = cancel_key {
                         self.inflight_cancels.lock().await.remove(k);
@@ -748,10 +760,39 @@ impl McpGateway {
             }
             "add_tool" | "mcp-add" => self.execute_add_tool(args).await,
             "remove_tool" | "mcp-remove" => self.execute_remove_tool(args).await,
-            other => McpCallToolResult::error(format!(
-                "Unknown gateway tool `{other}`. Call `search_tools` to discover upstream MCP tools or `call_tool` to execute one."
-            )),
+            other => {
+                let msg = if other.contains("__") || other.contains(':') || other.starts_with("skill:") {
+                    format!(
+                        "Unknown top-level MCP tool `{other}`. Waystone only registers `search_tools` and `call_tool` directly — invoke discovered tools through `call_tool` with `{{\"name\": \"{other}\", \"arguments\": {{...}}}}` (or `await call(\"{other}\", {{...}})` in `call_tool` Code Mode)."
+                    )
+                } else {
+                    format!(
+                        "Unknown gateway tool `{other}`. Waystone only exposes `search_tools` and `call_tool` directly. Call `search_tools` to discover tools, then pass `qualified_name` to `call_tool` with `{{\"name\": \"<qualified_name>\", \"arguments\": {{...}}}}`."
+                    )
+                };
+                McpCallToolResult::error(msg)
+            }
         }
+    }
+
+    fn format_available_skills_hint(&self) -> String {
+        let items = self.list_active_skills_for_rpc().items;
+        if items.is_empty() {
+            return "No catalog skills are currently enabled. Call `search_tools` with `kind: \"skills\"` to check available skills.".into();
+        }
+        const MAX_LISTED: usize = 25;
+        let names: Vec<&str> = items
+            .iter()
+            .take(MAX_LISTED)
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        let mut list = names.join(", ");
+        if items.len() > MAX_LISTED {
+            list.push_str(&format!(", +{} more", items.len() - MAX_LISTED));
+        }
+        format!(
+            "Available catalog skills: {list}. Call `search_tools` with `kind: \"skills\"` to browse skills, then pass `qualified_name` to `call_tool(name: \"skill:<qualified_name>\")` or `waystone__load_skill`."
+        )
     }
 
     pub(crate) fn execute_load_skill(
@@ -761,7 +802,17 @@ impl McpGateway {
     ) -> McpCallToolResult {
         let start = Instant::now();
         let ms = || start.elapsed().as_millis() as i64;
-        match self.skills.resolve_qualified_name(raw_qname) {
+        let trimmed = raw_qname.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            let _ = self
+                .db
+                .log_audit("load_skill", raw_qname, None, ms(), false, "missing qualified_name");
+            return McpCallToolResult::error(format!(
+                "Missing `qualified_name`. {}",
+                self.format_available_skills_hint()
+            ));
+        }
+        match self.skills.resolve_qualified_name(trimmed) {
             Ok(SkillResolution::Found(resolved_qname)) => {
                 match self.skills.get_skill(&resolved_qname, true, true) {
                     Ok(Some(detail)) => {
@@ -799,8 +850,19 @@ impl McpGateway {
                     Ok(None) => {
                         let _ = self
                             .db
-                            .log_audit("load_skill", raw_qname, None, ms(), false, "not found");
-                        McpCallToolResult::error(format!("Skill `{raw_qname}` not found"))
+                            .log_audit("load_skill", trimmed, None, ms(), false, "not found");
+                        let msg = if trimmed.eq_ignore_ascii_case("waystone-gateway") {
+                            format!(
+                                "Skill `waystone-gateway` is not in the catalog — it is the client-side router guide injected into your agent's local skills directory, not an indexed Waystone skill. {}",
+                                self.format_available_skills_hint()
+                            )
+                        } else {
+                            format!(
+                                "Skill `{raw_qname}` not found. {}",
+                                self.format_available_skills_hint()
+                            )
+                        };
+                        McpCallToolResult::error(msg)
                     }
                     Err(e) => {
                         let _ = self.db.log_audit(
@@ -828,10 +890,19 @@ impl McpGateway {
             Ok(SkillResolution::NotFound) => {
                 let _ = self
                     .db
-                    .log_audit("load_skill", raw_qname, None, ms(), false, "not found");
-                McpCallToolResult::error(format!(
-                    "Skill `{raw_qname}` not found. Call `search_tools` first."
-                ))
+                    .log_audit("load_skill", trimmed, None, ms(), false, "not found");
+                let msg = if trimmed.eq_ignore_ascii_case("waystone-gateway") {
+                    format!(
+                        "Skill `waystone-gateway` is not in the catalog — it is the client-side router guide injected into your agent's local skills directory, not an indexed Waystone skill. {}",
+                        self.format_available_skills_hint()
+                    )
+                } else {
+                    format!(
+                        "Skill `{raw_qname}` not found. {}",
+                        self.format_available_skills_hint()
+                    )
+                };
+                McpCallToolResult::error(msg)
             }
             Err(e) => {
                 let _ = self.db.log_audit(
@@ -916,6 +987,16 @@ impl McpGateway {
         }
         match trimmed.to_ascii_lowercase().as_str() {
             "waystone__load_skill" | "waystone:load_skill" => {
+                if let Some(def) = waystone_builtin_control_tools()
+                    .into_iter()
+                    .find(|t| t.qualified_name == "waystone__load_skill")
+                {
+                    if let Err(err) = validate_arguments_against_schema(&def.input_schema, &arguments) {
+                        return McpCallToolResult::error(format!(
+                            "Invalid arguments for `waystone__load_skill`: {err}"
+                        ));
+                    }
+                }
                 let qname = arguments
                     .get("qualified_name")
                     .or_else(|| arguments.get("qualifiedName"))
@@ -932,12 +1013,32 @@ impl McpGateway {
             | "waystone:add_plugin"
             | "waystone__add_tool"
             | "waystone:add_tool" => {
+                if let Some(def) = waystone_builtin_control_tools()
+                    .into_iter()
+                    .find(|t| t.qualified_name == "waystone__add_plugin")
+                {
+                    if let Err(err) = validate_arguments_against_schema(&def.input_schema, &arguments) {
+                        return McpCallToolResult::error(format!(
+                            "Invalid arguments for `waystone__add_plugin`: {err}"
+                        ));
+                    }
+                }
                 return self.execute_add_tool(arguments).await;
             }
             "waystone__remove_plugin"
             | "waystone:remove_plugin"
             | "waystone__remove_tool"
             | "waystone:remove_tool" => {
+                if let Some(def) = waystone_builtin_control_tools()
+                    .into_iter()
+                    .find(|t| t.qualified_name == "waystone__remove_plugin")
+                {
+                    if let Err(err) = validate_arguments_against_schema(&def.input_schema, &arguments) {
+                        return McpCallToolResult::error(format!(
+                            "Invalid arguments for `waystone__remove_plugin`: {err}"
+                        ));
+                    }
+                }
                 return self.execute_remove_tool(arguments).await;
             }
             _ => {}
@@ -1215,7 +1316,9 @@ impl McpGateway {
             annotations,
             true,
         );
-        if user_cfg.enable_read_cache && is_read_only {
+        let cacheable =
+            user_cfg.enable_read_cache && is_read_only && manifest.id != waystone_desktop::PLUGIN_ID;
+        if cacheable {
             if let Some(cached) = self.read_cache_get(&manifest.id, tool_name, &arguments).await {
                 return Ok(cached);
             }
@@ -1229,7 +1332,7 @@ impl McpGateway {
             .invoke_plugin_tool_raw(manifest, user_cfg, tool_name, arguments.clone())
             .await?;
 
-        if user_cfg.enable_read_cache && is_read_only && !out.is_error {
+        if cacheable && !out.is_error {
             self.read_cache_put(&manifest.id, tool_name, &arguments, out.clone())
                 .await;
         }
@@ -1246,6 +1349,49 @@ impl McpGateway {
         match &manifest.runtime {
             PluginRuntime::Builtin => {
                 if manifest.id == waystone_desktop::PLUGIN_ID {
+                    if tool_name == "get_action_log" {
+                        let limit = arguments
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.clamp(1, 200) as usize)
+                            .unwrap_or(50);
+                        let plugin_filter = arguments
+                            .get("plugin")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let fetch_limit = if plugin_filter.is_some() { 200 } else { limit };
+                        let rows = self.db.recent_audit_logs(fetch_limit).unwrap_or_default();
+                        let entries: Vec<Value> = rows
+                            .into_iter()
+                            .filter(|r| match plugin_filter {
+                                Some(p) => r
+                                    .plugin_id
+                                    .as_deref()
+                                    .is_some_and(|pid| pid.eq_ignore_ascii_case(p)),
+                                None => true,
+                            })
+                            .take(limit)
+                            .map(|r| {
+                                json!({
+                                    "id": r.id,
+                                    "timestamp": r.ts,
+                                    "kind": r.kind,
+                                    "tool": r.target,
+                                    "plugin_id": r.plugin_id,
+                                    "duration_ms": r.duration_ms,
+                                    "ok": r.ok,
+                                    "status": r.message,
+                                })
+                            })
+                            .collect();
+                        let desktop_trace = waystone_desktop::tools::trace::recent_traces(limit);
+                        return Ok(McpCallToolResult::json_text(&json!({
+                            "count": entries.len(),
+                            "entries": entries,
+                            "desktop_trace": desktop_trace,
+                        })));
+                    }
                     let res = self
                         .desktop_pilot
                         .call_tool(tool_name, arguments, &user_cfg.env)

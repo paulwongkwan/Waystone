@@ -36,27 +36,29 @@ pub fn annotate_screen(
 
     for item in &params.items {
         let mut rect_opt = None;
-        let (bounds, img_meta, wid) = if let Some(ref app) = item.app {
+        let (bounds, img_meta, wid) = if item.app.is_some() || item.window_id.is_some() {
             if item.element_index.is_some() || item.element_id.is_some() {
                 let (cached, rec) = require_cached_element(
                     session,
-                    app,
+                    item.app.as_deref().unwrap_or(""),
                     item.window_id,
                     item.element_index,
                     item.element_id.as_deref(),
                 )?;
                 rect_opt = rec.bounds;
                 (cached.window_bounds, cached.image_meta.clone(), cached.window_id)
-            } else {
+            } else if let Some(ref app) = item.app {
                 let win = resolve_target_window(app, item.window_id)?;
                 let (b, im) = resolve_fresh_coord_context(&win, item.coord_space, session)?;
                 (b, im, hwnd_to_i64(win.hwnd))
-            }
-        } else if let Some(wid) = item.window_id {
-            if let Some(cached) = session.get_by_window_id(wid) {
-                (cached.window_bounds, cached.image_meta.clone(), wid)
+            } else if let Some(wid) = item.window_id {
+                if let Some(cached) = session.get_by_window_id(wid) {
+                    (cached.window_bounds, cached.image_meta.clone(), wid)
+                } else {
+                    (vscreen, None, wid)
+                }
             } else {
-                (vscreen, None, wid)
+                (vscreen, None, 0)
             }
         } else {
             (vscreen, None, 0)
@@ -69,10 +71,10 @@ pub fn annotate_screen(
             r
         } else {
             let x = item.x.ok_or_else(|| {
-                DesktopError::invalid_args("Annotation item requires (`x`, `y`) or (`app` + `element_index`/`element_id`)")
+                DesktopError::invalid_args("Annotation item requires (`x`, `y`) or (`app`/`window_id` + `element_index`/`element_id`)")
             })?;
             let y = item.y.ok_or_else(|| {
-                DesktopError::invalid_args("Annotation item requires (`x`, `y`) or (`app` + `element_index`/`element_id`)")
+                DesktopError::invalid_args("Annotation item requires (`x`, `y`) or (`app`/`window_id` + `element_index`/`element_id`)")
             })?;
             let (sx, sy) = resolve_point_to_screen(
                 x,

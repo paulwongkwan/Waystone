@@ -16,7 +16,6 @@ import {
     SkillRow,
     FacetTagRow,
     AuditRow,
-    DoctorCheckRow,
     ApprovalRow,
     ProfileRow,
 } from "models.slint";
@@ -40,7 +39,6 @@ import {
 import { PluginConfigDrawer } from "drawers/plugin_config.slint";
 import { PluginToolsDrawer } from "drawers/plugin_tools.slint";
 import { ApprovalModal } from "drawers/approval_modal.slint";
-import { DoctorDrawer } from "drawers/doctor_drawer.slint";
 
 export {
     AgentRow,
@@ -49,7 +47,6 @@ export {
     SkillRow,
     FacetTagRow,
     AuditRow,
-    DoctorCheckRow,
     ApprovalRow,
     ProfileRow,
 }
@@ -194,7 +191,7 @@ export component WaystoneWindow inherits Window {
     in-out property <bool> setting-auto-check-updates: true;
     in-out property <bool> setting-require-mutating-approval: false;
     in-out property <bool> setting-allow-private-remote-mcp: false;
-    in-out property <string> app-version: "0.1.0-beta.23";
+    in-out property <string> app-version: "0.1.0-beta.24";
     in-out property <bool> update-available: false;
     in-out property <bool> update-dismissed: false;
     in-out property <bool> update-busy: false;
@@ -346,11 +343,7 @@ export component WaystoneWindow inherits Window {
     callback check-for-updates();
     callback download-and-install-update();
 
-    // Doctor & Diagnostics
-    in-out property <bool> doctor-open: false;
-    in-out property <[DoctorCheckRow]> doctor-checks: [];
-    in-out property <string> doctor-summary: "";
-    callback run-doctor-checks();
+    // Diagnostics
     callback export-diagnostics-zip();
 
     // Interactive Tool Approval Modal
@@ -393,14 +386,8 @@ export component WaystoneWindow inherits Window {
                 if (event.text == "4") { root.active-tab = 1; return accept; }
                 if (event.text == "5") { root.active-tab = 3; return accept; }
                 if (event.text == "6") { root.active-tab = 5; return accept; }
-                if (event.text == "d" || event.text == "D") {
-                    root.doctor-open = true;
-                    root.run-doctor-checks();
-                    return accept;
-                }
             }
             if (event.text == Key.Escape) {
-                if (root.doctor-open) { root.doctor-open = false; return accept; }
                 if (root.show-plugin-config) { root.show-plugin-config = false; return accept; }
                 if (root.show-plugin-tools) { root.show-plugin-tools = false; return accept; }
                 if (root.confirm-visible) { root.confirm-visible = false; return accept; }
@@ -534,15 +521,6 @@ export component WaystoneWindow inherits Window {
                         root.active-tab = 5;
                         root.settings-opened();
                         root.refresh-app-logs();
-                    }
-                }
-                NavItem {
-                    label: Tr.zh-hk ? "系統診斷" : "Doctor";
-                    active: root.doctor-open;
-                    is-dark: root.is-dark;
-                    clicked => {
-                        root.doctor-open = true;
-                        root.run-doctor-checks();
                     }
                 }
                 Rectangle { vertical-stretch: 1; }
@@ -3000,12 +2978,9 @@ export component WaystoneWindow inherits Window {
                                             clicked => { root.export-config-backup(); }
                                         }
                                         Button {
-                                            text: Tr.zh-hk ? "系統診斷 / 匯出 ZIP" : "Doctor & Diagnostics ZIP";
+                                            text: Tr.zh-hk ? "匯出診斷 ZIP" : "Export Diagnostics ZIP";
                                             height: 30px;
-                                            clicked => {
-                                                root.doctor-open = true;
-                                                root.run-doctor-checks();
-                                            }
+                                            clicked => { root.export-diagnostics-zip(); }
                                         }
                                         Button {
                                             text: Tr.zh-hk ? "重新整理日誌" : "Refresh Logs";
@@ -3290,16 +3265,6 @@ export component WaystoneWindow inherits Window {
                     }
                 }
             }
-        }
-
-        DoctorDrawer {
-            open: root.doctor-open;
-            is-dark: root.is-dark;
-            checks: root.doctor-checks;
-            summary-text: root.doctor-summary;
-            close => { root.doctor-open = false; }
-            run-checks => { root.run-doctor-checks(); }
-            export-diagnostics => { root.export-diagnostics-zip(); }
         }
 
         ApprovalModal {

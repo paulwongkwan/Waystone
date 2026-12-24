@@ -4,7 +4,7 @@ pub mod models;
 pub mod search;
 pub mod secrets;
 
-pub const WAYSTONE_RELEASE_VERSION: &str = "0.1.0-beta.23";
+pub const WAYSTONE_RELEASE_VERSION: &str = "0.1.0-beta.24";
 
 pub use config::{
     custom_data_dir_override, default_appdata_dir, home_dir, is_zh_hk, rename_with_retry,

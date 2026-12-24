@@ -43,11 +43,47 @@ impl McpGateway {
                 }
             );
         }
+        if query.chars().count() > 512 {
+            anyhow::bail!("Invalid argument `query`: exceeds maximum length of 512 characters.");
+        }
+        let mut plugin_hint: Option<String> = None;
         let target_plugins: Vec<String> = match plugin_filter {
-            Some(p) => enabled
-                .into_iter()
-                .filter(|id| id.eq_ignore_ascii_case(p))
-                .collect(),
+            Some(p) => {
+                if p.eq_ignore_ascii_case("waystone") {
+                    Vec::new()
+                } else {
+                    let matched: Vec<String> = enabled
+                        .iter()
+                        .filter(|id| id.eq_ignore_ascii_case(p))
+                        .cloned()
+                        .collect();
+                    if matched.is_empty() {
+                        let enabled_list = if enabled.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            enabled.join(", ")
+                        };
+                        if let Some(m) = self.find_manifest_by_name_or_id(p) {
+                            if enabled.iter().any(|id| id == &m.id) {
+                                anyhow::bail!(
+                                    "Unknown plugin ID `{p}`. Did you mean canonical plugin ID `{}` (`{}`)? Enabled plugins: {enabled_list}",
+                                    m.id,
+                                    m.name
+                                );
+                            } else {
+                                plugin_hint = Some(format!(
+                                    "Plugin `{}` (`{}`) is currently disabled. Enabled plugins: {enabled_list}",
+                                    m.id,
+                                    m.name
+                                ));
+                            }
+                        } else {
+                            anyhow::bail!("Unknown plugin `{p}`. Enabled plugins: {enabled_list}");
+                        }
+                    }
+                    matched
+                }
+            }
             None => enabled,
         };
         let mut tools: Vec<ToolRecord> = self
@@ -115,13 +151,18 @@ impl McpGateway {
             .map(|t| (t.qualified_name.as_str(), t))
             .collect();
 
+        let desc_limit = if schema_format == SchemaFormat::Json {
+            2_000
+        } else {
+            160
+        };
         let results: Vec<Value> = hits
             .into_iter()
             .filter_map(|h| {
                 let rec = by_id.get(h.id.as_str())?;
                 let mut obj = json!({
                     "qualified_name": rec.qualified_name,
-                    "description": truncate_description(&rec.description, 160),
+                    "description": truncate_description(&rec.description, desc_limit),
                 });
                 match schema_format {
                     SchemaFormat::Ts => {
@@ -154,8 +195,16 @@ impl McpGateway {
             "count": results.len(),
             "tools": results
         });
+        if !results.is_empty() {
+            payload["call_via"] = json!(
+                "Invoke via call_tool({\"name\": \"<qualified_name>\", \"arguments\": {...}}) or call_tool({\"code\": \"...\"}); qualified_name is not a direct top-level MCP tool."
+            );
+        }
         if !unindexed.is_empty() {
             payload["unindexed_enabled_plugins"] = json!(unindexed);
+        }
+        if let Some(hint) = plugin_hint {
+            payload["hint"] = json!(hint);
         }
         Ok(payload)
     }
@@ -196,7 +245,7 @@ pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
             qualified_name: "waystone__load_skill".into(),
             plugin_id: "waystone".into(),
             tool_name: "load_skill".into(),
-            description: "Load the full `SKILL.md` playbook and optional bundled scripts/references for a skill (`qualified_name` or short name).".into(),
+            description: "Load the full `SKILL.md` playbook and optional bundled scripts/references for a catalog skill. Two-step discovery: call `search_tools` with `kind: \"skills\"` first to list loadable `qualified_name` values (the client-side `waystone-gateway` router guide is not in the catalog).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -217,7 +266,7 @@ pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
             qualified_name: "waystone__add_plugin".into(),
             plugin_id: "waystone".into(),
             tool_name: "add_plugin".into(),
-            description: "Attach an existing Waystone catalog plugin (`name`/`id`), add a custom stdio/HTTP MCP server (`command` or `url`), or import raw MCP `json` (`{\"mcpServers\": {...}}`).".into(),
+            description: "Attach an existing Waystone catalog plugin (`name`/`id`, runs immediately), add a custom stdio/HTTP MCP server (`command` or `url`, requires `allow_agent_custom_plugins` or interactive GUI approval with a 25s timeout), or import raw MCP `json` (`{\"mcpServers\": {...}}`).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -291,7 +340,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "search_tools".into(),
             description: Some(format!(
-                "Discover enabled MCP tools (compact TypeScript signatures), Agent Skills (`SKILL.md`), and on-demand `waystone__*` plugin/skill tools.{server_summary}"
+                "Discover enabled MCP tools (compact TypeScript signatures), Agent Skills (`SKILL.md`), and on-demand `waystone__*` plugin/skill tools. Returned `qualified_name` values are not direct top-level MCP tools — pass them to `call_tool(name, arguments)` or `await call(name, args)` in `call_tool` Code Mode.{server_summary}"
             )),
             input_schema: json!({
                 "type": "object",
@@ -300,6 +349,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                     "kind": { "type": "string", "enum": ["all", "tools", "skills"], "default": "all" },
                     "plugin": { "type": "string", "description": "Optional plugin ID filter (or \"waystone\")" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results (default 5 tools / 20 skills)" },
+                    "page": { "type": "integer", "minimum": 1, "description": "1-based page number for paginated skill results (kind: \"skills\")" },
                     "schema_format": { "type": "string", "enum": ["ts", "json", "none"], "default": "ts", "description": "Parameter format: compact TypeScript signature (default), full JSON Schema, or none" }
                 }
             }),
@@ -313,7 +363,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
         McpToolDef {
             name: "call_tool".into(),
             description: Some(
-                "Execute a discovered MCP tool (`name` + `arguments`), load a skill (`name: \"skill:<qualified_name>\"`), or run sandboxed JS Code Mode (`code`) with `await call(name, args)`, `search(q, opts)`, `loadSkill(name)`, `readResult(id)` (outputs >12KB), `saveVar(k, v)`/`getVar(k)`, and `console.log`. Prefer `code` mode for `list_*`/`search_*` or multi-step filtering."
+                "Execute a discovered MCP tool (`name` + `arguments`), load a skill (`name: \"skill:<qualified_name>\"`), or run sandboxed JS Code Mode (`code`) where ALL helpers are async and MUST be `await`ed: `await call(name, args)`, `await search(q, opts)`, `await loadSkill(name)`, `await readResult(id)` (outputs >12KB), `await saveVar(k, v)` (`null` clears), `await getVar(k)`, `await deleteVar(k)`, `await listVars()`, and sync `console.log`. Prefer `code` mode for `list_*`/`search_*` or multi-step filtering."
                     .into(),
             ),
             input_schema: json!({
@@ -322,6 +372,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                     "name": { "type": "string", "description": "Qualified tool name (`<plugin>__<tool>`) or `skill:<qualified_name>` (single-call mode)" },
                     "arguments": { "type": "object", "description": "Arguments matching the tool signature" },
                     "code": { "type": "string", "description": "Async JavaScript body for Code Mode (mutually exclusive with `name`). Return a value to send back to the model." },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Optional Code Mode execution timeout in ms (default 15000)" },
                     "raw": { "type": "boolean", "description": "Bypass >12KB scratchpad truncation in single-call mode (default false)" }
                 }
             }),

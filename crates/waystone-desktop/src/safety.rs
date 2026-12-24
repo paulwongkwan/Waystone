@@ -22,8 +22,9 @@ impl SafetyMode {
         }
         match legacy_gate {
             Some(true) => Self::Strict,
-            Some(false) => Self::Off,
-            None => Self::Standard,
+            // Legacy WAYSTONE_DESKTOP_SAFETY_GATE=0 disables strict confirmation prompts while
+            // keeping baseline secret redaction active (only explicit SAFETY_MODE=off disables it).
+            Some(false) | None => Self::Standard,
         }
     }
 
@@ -788,6 +789,8 @@ mod tests {
 
     #[test]
     fn safety_gate_catches_homoglyphs_obfuscated_shells_and_allows_backout() {
+        assert_eq!(SafetyMode::parse(None, Some(false)), SafetyMode::Standard);
+        assert_eq!(SafetyMode::parse(Some("off"), Some(false)), SafetyMode::Off);
         // Cyrillic/Turkish/fullwidth homoglyphs
         assert!(is_risky_label("Ѕеnd"));
         assert!(is_risky_label("SUBMİT"));
