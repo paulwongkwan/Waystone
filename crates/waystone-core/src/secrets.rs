@@ -512,10 +512,7 @@ fn should_use_sandbox_key_file(vault_path: &Path) -> bool {
     {
         return true;
     }
-    match crate::config::default_appdata_dir() {
-        Ok(dir) => dir.join("secrets.bin") != vault_path,
-        Err(_) => true,
-    }
+    crate::config::default_appdata_dir().join("secrets.bin") != vault_path
 }
 
 #[cfg(target_os = "macos")]
