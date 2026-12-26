@@ -672,7 +672,7 @@ impl OAuthManager {
                             .vault
                             .set_oauth_token_for(plugin_id, account, &new_bundle)
                         {
-                            tracing::warn!(
+                            tracing::error!(
                                 "OAuth token refresh for `{plugin_id}` succeeded but vault persist failed: {err}"
                             );
                         }
@@ -687,7 +687,7 @@ impl OAuthManager {
                 let status = resp.status();
                 let body = read_oauth_body_capped(resp).await.unwrap_or_default();
                 let snippet: String = body.chars().take(300).collect();
-                tracing::warn!(
+                tracing::error!(
                     "OAuth token refresh for `{plugin_id}` returned HTTP {status}: {snippet}"
                 );
                 if status.as_u16() == 400 || status.as_u16() == 401 {
@@ -699,7 +699,7 @@ impl OAuthManager {
                 Err(RefreshError::Transient(format!("HTTP {status}")))
             }
             Err(err) => {
-                tracing::warn!("OAuth token refresh network error for `{plugin_id}`: {err}");
+                tracing::error!("OAuth token refresh network error for `{plugin_id}`: {err}");
                 Err(RefreshError::Transient(err.to_string()))
             }
         }

@@ -712,9 +712,9 @@ impl McpGateway {
                     };
                     let mut limits = CodeExecLimits::default();
                     if let Some(tval) = args.get("timeout_ms").filter(|v| !v.is_null()) {
-                        let Some(ms) = tval.as_u64().filter(|&n| (100..=30_000).contains(&n)) else {
+                        let Some(ms) = tval.as_u64().filter(|&n| (100..=120_000).contains(&n)) else {
                             return McpCallToolResult::error(
-                                "Invalid argument `timeout_ms`: expected integer between 100 and 30000.",
+                                "Invalid argument `timeout_ms`: expected integer between 100 and 120000.",
                             );
                         };
                         limits.timeout = std::time::Duration::from_millis(ms);
@@ -1249,11 +1249,20 @@ impl McpGateway {
         self.metrics.record_call(ok_metric);
         match res {
             Ok(out) => {
+                let err_summary = if out.is_error {
+                    summarize_tool_error(&out)
+                } else {
+                    "ok".to_string()
+                };
                 self.append_plugin_log(
                     &plugin_id,
                     format!(
                         "tools/call `{tool_name}` {} ({ms}ms)",
-                        if out.is_error { "returned error" } else { "ok" }
+                        if out.is_error {
+                            format!("returned error: {err_summary}")
+                        } else {
+                            "ok".to_string()
+                        }
                     ),
                 );
                 let _ = self.db.log_audit(
@@ -1262,7 +1271,7 @@ impl McpGateway {
                     Some(&plugin_id),
                     ms,
                     !out.is_error,
-                    if out.is_error { "tool error" } else { "ok" },
+                    &err_summary,
                 );
                 out
             }
@@ -1309,11 +1318,20 @@ impl McpGateway {
         let ms = start.elapsed().as_millis() as i64;
         match res {
             Ok(out) => {
+                let err_summary = if out.is_error {
+                    summarize_tool_error(&out)
+                } else {
+                    "ok".to_string()
+                };
                 self.append_plugin_log(
                     plugin_id,
                     format!(
                         "playground `{tool_name}` {} ({ms}ms)",
-                        if out.is_error { "returned error" } else { "ok" }
+                        if out.is_error {
+                            format!("returned error: {err_summary}")
+                        } else {
+                            "ok".to_string()
+                        }
                     ),
                 );
                 let _ = self.db.log_audit(
@@ -1322,7 +1340,7 @@ impl McpGateway {
                     Some(plugin_id),
                     ms,
                     !out.is_error,
-                    if out.is_error { "tool error" } else { "ok" },
+                    &err_summary,
                 );
                 (out, ms)
             }
@@ -1662,6 +1680,61 @@ impl McpGateway {
                 )
             }
         }
+    }
+}
+
+/// Extracts a concise, single-line error description from an `McpCallToolResult`
+/// so `audit_logs` and `logs/error.log` record the actual error text instead of generic `"tool error"`.
+pub(crate) fn summarize_tool_error(out: &McpCallToolResult) -> String {
+    const MAX_CHARS: usize = 500;
+    for block in &out.content {
+        if let Some(raw) = block.text.as_deref() {
+            let collapsed: String = raw
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !collapsed.is_empty() {
+                let count = collapsed.chars().count();
+                if count <= MAX_CHARS {
+                    return collapsed;
+                }
+                let mut truncated: String = collapsed.chars().take(MAX_CHARS).collect();
+                truncated.push('…');
+                return truncated;
+            }
+        }
+    }
+    "tool error".to_string()
+}
+
+#[cfg(test)]
+mod error_summary_tests {
+    use super::*;
+    use crate::protocol::McpContent;
+
+    #[test]
+    fn summarize_tool_error_extracts_text_collapses_newlines_truncates_utf8_and_falls_back() {
+        let empty = McpCallToolResult {
+            content: vec![],
+            is_error: true,
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(summarize_tool_error(&empty), "tool error");
+
+        let real = McpCallToolResult::error("[AppNotFound]\nNo window matched `foo`\r\nTry again.");
+        assert_eq!(
+            summarize_tool_error(&real),
+            "[AppNotFound] No window matched `foo` Try again."
+        );
+
+        let long_utf8 = McpCallToolResult {
+            content: vec![McpContent::text("錯誤🚀".repeat(300))],
+            is_error: true,
+            extra: serde_json::Map::new(),
+        };
+        let s = summarize_tool_error(&long_utf8);
+        assert!(s.ends_with('…'));
+        assert!(s.chars().count() <= 501);
     }
 }
 

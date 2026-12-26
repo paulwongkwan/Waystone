@@ -64,7 +64,7 @@ Name: "{autodesktop}\Waystone"; Filename: "{app}\waystone.exe"; Tasks: desktopic
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Waystone"; ValueData: """{app}\waystone.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: startup
 
 [Run]
-Filename: "{app}\waystone.exe"; Description: "{cm:LaunchProgram,Waystone}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{win}\explorer.exe"; Parameters: """{app}\waystone.exe"""; Description: "{cm:LaunchProgram,Waystone}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 procedure StopRunningWaystone();

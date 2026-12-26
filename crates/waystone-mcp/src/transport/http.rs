@@ -796,28 +796,35 @@ impl HttpMcpClient {
         {
             Ok(v) => Ok(v),
             Err(err) => {
-                let should_reinit = session.is_some()
-                    && err.downcast_ref::<TransportError>().is_some_and(|te| {
-                        if te.is_session_expired() {
-                            return true;
-                        }
-                        match te {
-                            TransportError::HttpStatus { status: 404, body }
-                                if body.to_ascii_lowercase().contains("session") =>
-                            {
-                                true
-                            }
-                            TransportError::HttpStatus {
-                                status: 400 | 404, ..
-                            } if can_retry_after_send => true,
-                            _ => false,
-                        }
+                let explicit_session_error = err
+                    .downcast_ref::<TransportError>()
+                    .is_some_and(|te| match te {
+                        te if te.is_session_expired() => true,
+                        TransportError::HttpStatus {
+                            status: 400 | 404,
+                            body,
+                        } => body.to_ascii_lowercase().contains("session"),
+                        _ => false,
                     });
-                if !should_reinit {
+                let retryable_status = session.is_some()
+                    && can_retry_after_send
+                    && err.downcast_ref::<TransportError>().is_some_and(|te| {
+                        matches!(
+                            te,
+                            TransportError::HttpStatus {
+                                status: 400 | 404,
+                                ..
+                            }
+                        )
+                    });
+                if !explicit_session_error && !retryable_status {
                     return Err(err);
                 }
                 self.invalidate_session(url, auth).await;
                 let fresh = self.get_or_init_session(url, auth, allow_private).await;
+                if session.is_none() && fresh.is_none() {
+                    return Err(err);
+                }
                 self.rpc(
                     url,
                     auth,
@@ -1746,5 +1753,85 @@ mod tests {
             1,
             "mutating tools/call must not auto-retry on 503"
         );
+    }
+
+    #[tokio::test]
+    async fn reinitializes_session_on_http_400_invalid_session_even_for_non_retryable_calls() {
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let init_srv = Arc::clone(&init_count);
+
+        let app = Router::new().route(
+            "/mcp",
+            post(move |headers: axum::http::HeaderMap, Json(req): Json<Value>| {
+                let init_srv = Arc::clone(&init_srv);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let n = init_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                            (
+                                StatusCode::OK,
+                                [("mcp-session-id", format!("sess-{n}"))],
+                                Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                                })),
+                            )
+                                .into_response()
+                        }
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        "tools/call" => {
+                            let sid = headers
+                                .get("mcp-session-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if sid == "sess-1" {
+                                // Simulate Chrome MCP Server restarting and rejecting stale session with HTTP 400
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    r#"{"error":"Invalid MCP request or session."}"#,
+                                )
+                                    .into_response();
+                            }
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": format!("ok-with-{sid}") }],
+                                    "isError": false
+                                }
+                            }))
+                            .into_response()
+                        }
+                        _ => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpMcpClient::new();
+        let out = client
+            .call_tool_with_options(
+                &format!("http://{addr}/mcp"),
+                None,
+                "get_windows_and_tabs",
+                json!({}),
+                None,
+                ElicitationPolicy::Deny,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.content[0].text.as_deref(), Some("ok-with-sess-2"));
+        assert_eq!(init_count.load(Ordering::SeqCst), 2);
     }
 }

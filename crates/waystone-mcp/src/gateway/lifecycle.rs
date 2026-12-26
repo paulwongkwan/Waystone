@@ -251,7 +251,7 @@ impl McpGateway {
         } else {
             // Best-effort tool cache warm on enable; if missing runtime or OAuth, record error without failing toggle.
             if let Err(err) = self.refresh_plugin_tools(plugin_id).await {
-                tracing::warn!("Tool refresh on enable `{plugin_id}`: {err}");
+                tracing::error!("Tool refresh on enable `{plugin_id}`: {err}");
                 self.write_plugin_errors()
                     .insert(plugin_id.to_string(), err.to_string());
             } else {

@@ -100,6 +100,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Inno Setup 6.4+ enables RedirectionGuard (ProcessRedirectionTrustPolicy) on setup.exe,
+    // which Windows inherits onto post-install child processes and breaks NTFS junctions used by
+    // uv/uvx/pnpm/nvm (os error 448: ERROR_UNTRUSTED_MOUNT_POINT). Relaunch once via explorer.exe
+    // so Waystone and all spawned stdio MCP servers run without inherited RedirectionGuard.
+    #[cfg(windows)]
+    if mode == "gui"
+        && args.len() == 1
+        && std::env::var_os("WAYSTONE_DATA_DIR").is_none()
+        && relaunch_without_redirection_guard()
+    {
+        return Ok(());
+    }
+
     logging::set_error_log_enabled(config.error_log_enabled);
     let daily_logger = logging::init_logging(logging::logs_dir());
     if let Some(ref logger) = daily_logger {
@@ -344,6 +357,48 @@ fn main() -> Result<()> {
     );
     handles.shutdown();
     res
+}
+
+#[cfg(windows)]
+fn has_enforced_redirection_trust() -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessMitigationPolicy, ProcessRedirectionTrustPolicy,
+    };
+    unsafe {
+        // PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY is a single ULONG bitfield
+        // where bit 0 is EnforceRedirectionTrust.
+        let mut flags: u32 = 0;
+        let ok = GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            ProcessRedirectionTrustPolicy,
+            &mut flags as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>(),
+        );
+        ok.is_ok() && (flags & 1) != 0
+    }
+}
+
+#[cfg(windows)]
+fn relaunch_without_redirection_guard() -> bool {
+    if !has_enforced_redirection_trust() {
+        return false;
+    }
+    let marker = std::env::temp_dir().join("waystone-rg-respawn.lock");
+    if let Ok(meta) = std::fs::metadata(&marker) {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().is_ok_and(|d| d < Duration::from_secs(15)) {
+                return false;
+            }
+        }
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let _ = std::fs::write(&marker, b"1");
+    std::process::Command::new("explorer.exe")
+        .arg(&exe)
+        .spawn()
+        .is_ok()
 }
 
 fn attach_parent_console() {

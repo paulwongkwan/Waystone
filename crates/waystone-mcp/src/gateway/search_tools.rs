@@ -375,7 +375,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                     "name": { "type": "string", "description": "Qualified tool name (`<plugin>__<tool>`) or `skill:<qualified_name>` (single-call mode)" },
                     "arguments": { "type": "object", "description": "Arguments matching the tool signature" },
                     "code": { "type": "string", "description": "Async JavaScript body for Code Mode (mutually exclusive with `name`). Return a value to send back to the model." },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Optional Code Mode execution timeout in ms (default 15000)" },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000, "description": "Optional Code Mode execution timeout in ms (default 15000)" },
                     "raw": { "type": "boolean", "description": "Bypass >12KB scratchpad truncation in single-call mode (default false)" }
                 }
             }),

@@ -55,7 +55,7 @@ impl McpGateway {
                     || m.name.eq_ignore_ascii_case(&id)
             }) {
                 anyhow::bail!(
-                    "Plugin `{}` (id: `{}`) already exists in Waystone; refusing to add duplicate custom MCP. To attach the existing plugin, call `add_tool` with only `name`, or remove a custom plugin first with `remove_tool` (`delete_custom: true`).",
+                    "Plugin `{}` (id: `{}`) already exists in Waystone; refusing to add duplicate custom MCP. To attach the existing plugin, call `waystone__add_plugin` with only `name`, or remove a custom plugin first with `waystone__remove_plugin` (`delete_custom: true`).",
                     existing.name,
                     existing.id
                 );
@@ -104,7 +104,7 @@ impl McpGateway {
         let Some(manifest) = self.find_manifest_by_name_or_id(name_or_id) else {
             let available: Vec<String> = self.all_manifests().into_iter().map(|m| m.id).collect();
             anyhow::bail!(
-                "Plugin `{}` not found in Waystone. Available plugins: {}. To add a new custom MCP server, pass `command` (Stdio) or `url` (Streamable HTTP) to `add_tool`.",
+                "Plugin `{}` not found in Waystone. Available plugins: {}. To add a new custom MCP server, pass `command` (Stdio) or `url` (Streamable HTTP) to `waystone__add_plugin`.",
                 name_or_id.trim(),
                 available.join(", ")
             );
