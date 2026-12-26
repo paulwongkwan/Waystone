@@ -3,8 +3,12 @@ use waystone_core::AgentKind;
 use crate::gui::WaystoneWindow;
 
 pub fn set_banner(w: &WaystoneWindow, is_err: bool, msg: impl Into<String>) {
+    let text = msg.into();
+    if is_err {
+        crate::logging::append_error_log("gui", &text);
+    }
     w.set_banner_is_error(is_err);
-    w.set_status_banner(msg.into().into());
+    w.set_status_banner(text.into());
 }
 
 pub fn parse_agent_kind(id: &str) -> Option<AgentKind> {

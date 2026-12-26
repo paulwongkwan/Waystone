@@ -68,6 +68,8 @@ fn main() -> Result<()> {
     }
 
     if mode == "stdio" {
+        let cfg = AppConfig::load_or_default();
+        logging::set_error_log_enabled(cfg.error_log_enabled);
         return stdio_bridge::run_stdio_bridge(port_override);
     }
 
@@ -98,6 +100,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    logging::set_error_log_enabled(config.error_log_enabled);
     let daily_logger = logging::init_logging(logging::logs_dir());
     if let Some(ref logger) = daily_logger {
         tracing::info!(
@@ -466,6 +469,7 @@ fn install_panic_hook() {
             let name = thread.name().unwrap_or("unnamed");
             let line = format!("[{ts}] thread={name} {info}");
             logging::append_crash_log(&line);
+            logging::append_error_log("panic", &line);
         }
         default_hook(info);
     }));

@@ -154,6 +154,9 @@ pub struct AppConfig {
     pub log_retention_days: u32,
     #[serde(default = "default_audit_log_retention")]
     pub audit_log_retention: usize,
+    /// When enabled by the user in Settings, records all runtime/tool/GUI errors to `logs/error.log`.
+    #[serde(default)]
+    pub error_log_enabled: bool,
     #[serde(default)]
     pub profiles: BTreeMap<String, WorkspaceProfile>,
     #[serde(default)]
@@ -223,6 +226,7 @@ impl Default for AppConfig {
             update_channel: default_update_channel(),
             log_retention_days: default_log_retention_days(),
             audit_log_retention: default_audit_log_retention(),
+            error_log_enabled: false,
             profiles: BTreeMap::new(),
             active_profile: None,
             runtime_port_override: None,
@@ -775,5 +779,23 @@ install_router_skill = false
             std::io::ErrorKind::NotFound,
             "missing"
         )));
+    }
+
+    #[test]
+    fn error_log_enabled_defaults_false_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let default_cfg = AppConfig::default();
+        assert!(!default_cfg.error_log_enabled);
+        default_cfg.save_to_path(&path).unwrap();
+        assert!(!AppConfig::load_from_path(&path).unwrap().error_log_enabled);
+
+        let enabled_cfg = AppConfig {
+            error_log_enabled: true,
+            ..Default::default()
+        };
+        enabled_cfg.save_to_path(&path).unwrap();
+        assert!(AppConfig::load_from_path(&path).unwrap().error_log_enabled);
     }
 }

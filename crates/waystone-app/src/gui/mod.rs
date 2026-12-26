@@ -213,6 +213,7 @@ pub fn run_gui(
             w.set_setting_auto_check_updates(cfg.auto_check_updates);
             w.set_setting_require_mutating_approval(cfg.require_mutating_tool_approval);
             w.set_setting_allow_private_remote_mcp(cfg.allow_private_remote_mcp);
+            w.set_setting_error_log_enabled(cfg.error_log_enabled);
             w.set_setting_chrome_path(cfg.chrome_path.unwrap_or_default().into());
             w.set_setting_data_dir(custom_data_dir_override().unwrap_or_default().into());
         }
@@ -3696,8 +3697,7 @@ fn plugin_display_name(gw: &McpGateway, id: &str) -> String {
 }
 
 fn set_banner(w: &WaystoneWindow, is_err: bool, msg: impl Into<String>) {
-    w.set_banner_is_error(is_err);
-    w.set_status_banner(msg.into().into());
+    helpers::set_banner(w, is_err, msg);
 }
 
 fn parse_agent_kind(id: &str) -> Option<waystone_core::AgentKind> {

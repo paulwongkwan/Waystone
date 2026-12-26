@@ -369,9 +369,13 @@ export component WaystoneWindow inherits Window {
     callback delete-profile(string);
     callback export-config-backup();
     callback import-config-backup(string);
+    in-out property <bool> setting-error-log-enabled: false;
     in-out property <string> app-logs-text: "";
+    in-out property <string> error-logs-text: "";
     in-out property <string> crash-logs-text: "";
+    callback set-error-log-enabled(bool);
     callback refresh-app-logs();
+    callback clear-error-logs();
     callback clear-crash-logs();
     callback set-agent-config-path(string, string);
 
@@ -3008,6 +3012,13 @@ export component WaystoneWindow inherits Window {
                                         font-weight: 700;
                                         color: root.text-primary;
                                     }
+                                    CheckBox {
+                                        text: Tr.zh-hk
+                                            ? "啟用錯誤日誌（將所有錯誤記錄至 logs/error.log）"
+                                            : "Enable error log (write all errors to logs/error.log)";
+                                        checked <=> root.setting-error-log-enabled;
+                                        toggled => { root.set-error-log-enabled(self.checked); }
+                                    }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Button {
@@ -3024,6 +3035,11 @@ export component WaystoneWindow inherits Window {
                                             text: Tr.zh-hk ? "重新整理日誌" : "Refresh Logs";
                                             height: 30px;
                                             clicked => { root.refresh-app-logs(); }
+                                        }
+                                        Button {
+                                            text: Tr.zh-hk ? "清除錯誤日誌" : "Clear Error Log";
+                                            height: 30px;
+                                            clicked => { root.clear-error-logs(); }
                                         }
                                         Button {
                                             text: Tr.zh-hk ? "清除當機日誌" : "Clear Crash Log";
@@ -3051,6 +3067,13 @@ export component WaystoneWindow inherits Window {
                                         font-size: 11px;
                                         font-family: "Consolas";
                                         color: root.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.error-logs-text != "" : Text {
+                                        text: (Tr.zh-hk ? "錯誤日誌：\n" : "Error log:\n") + root.error-logs-text;
+                                        font-size: 11px;
+                                        font-family: "Consolas";
+                                        color: root.err-fg;
                                         wrap: word-wrap;
                                     }
                                     if root.crash-logs-text != "" : Text {

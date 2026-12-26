@@ -3,9 +3,12 @@ use chrono::{Local, NaiveDate};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Returns the daily log filename for `date`, e.g. `2026_12_10.log`.
 pub fn log_file_name(date: NaiveDate) -> String {
@@ -36,9 +39,166 @@ pub fn crash_log_path() -> PathBuf {
     logs_dir().join("crash.log")
 }
 
+/// Returns `<data_dir>/logs/error.log`.
+pub fn error_log_path() -> PathBuf {
+    logs_dir().join("error.log")
+}
+
 const MAX_DAILY_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_CRASH_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ERROR_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const ROTATION_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+static ERROR_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static ERROR_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns whether the opt-in dedicated error log (`logs/error.log`) is currently enabled.
+pub fn is_error_log_enabled() -> bool {
+    ERROR_LOG_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enables or disables the dedicated error log (`logs/error.log`) at runtime.
+pub fn set_error_log_enabled(enabled: bool) {
+    ERROR_LOG_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Appends a single redacted error entry to `<data_dir>/logs/error.log` **only** when
+/// `error_log_enabled` is toggled on in Settings.
+pub fn append_error_log(source: &str, message: &str) {
+    if !is_error_log_enabled() {
+        return;
+    }
+    append_error_log_at(&error_log_path(), true, source, message);
+}
+
+fn append_error_log_at(path: &Path, enabled: bool, source: &str, message: &str) {
+    if !enabled {
+        return;
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _guard = ERROR_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= MAX_ERROR_LOG_BYTES {
+            let rotated = path.with_extension("log.prev");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(path, &rotated);
+        }
+    }
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let sanitized = redact_inline_secrets(trimmed).replace('\r', "");
+    let src = if source.trim().is_empty() {
+        "waystone"
+    } else {
+        source.trim()
+    };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{ts}] [{src}] {sanitized}");
+        let _ = file.flush();
+    }
+}
+
+pub fn read_recent_error_logs(max_lines: usize) -> String {
+    read_tail_lines(&error_log_path(), max_lines)
+}
+
+pub fn clear_error_log() -> Result<()> {
+    clear_error_log_at(&error_log_path())
+}
+
+fn clear_error_log_at(path: &Path) -> Result<()> {
+    let _guard = ERROR_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    let prev = path.with_extension("log.prev");
+    if prev.exists() {
+        fs::remove_file(&prev)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ErrorFieldVisitor {
+    message: Option<String>,
+    fields: Vec<String>,
+}
+
+impl tracing::field::Visit for ErrorFieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else if !value.is_empty() {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.fields.push(format!("{}={value}", field.name()));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields.push(format!("{}={value}", field.name()));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.fields.push(format!("{}={value}", field.name()));
+    }
+}
+
+/// Tracing layer that mirrors all `ERROR`-level events across the workspace to
+/// `logs/error.log` when the user has enabled the Error Log toggle in Settings.
+struct ErrorLogLayer {
+    path_override: Option<PathBuf>,
+}
+
+impl ErrorLogLayer {
+    fn new() -> Self {
+        Self {
+            path_override: None,
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::ERROR || !is_error_log_enabled() {
+            return;
+        }
+        let mut visitor = ErrorFieldVisitor::default();
+        event.record(&mut visitor);
+        let mut line = visitor.message.unwrap_or_default();
+        if !visitor.fields.is_empty() {
+            if !line.is_empty() {
+                line.push_str(" | ");
+            }
+            line.push_str(&visitor.fields.join(" "));
+        }
+        let target = event.metadata().target();
+        if let Some(ref p) = self.path_override {
+            append_error_log_at(p, true, target, &line);
+        } else {
+            append_error_log(target, &line);
+        }
+    }
+}
 
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
@@ -491,18 +651,23 @@ pub fn init_logging(logs_dir: PathBuf) -> Option<DailyLogWriter> {
 
     match DailyLogWriter::new(logs_dir) {
         Ok(writer) => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
+            let fmt_layer = tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_target(true)
-                .with_writer(writer.clone())
+                .with_writer(writer.clone());
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt_layer)
+                .with(ErrorLogLayer::new())
                 .try_init();
             Some(writer)
         }
         Err(_) => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(io::stderr)
+            let fmt_layer = tracing_subscriber::fmt::layer().with_writer(io::stderr);
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(fmt_layer)
+                .with(ErrorLogLayer::new())
                 .try_init();
             None
         }
@@ -638,5 +803,57 @@ mod tests {
         clear_crash_log_at(&crash).unwrap();
         assert!(!crash.exists());
         assert!(!prev.exists());
+    }
+
+    #[test]
+    fn error_log_only_writes_when_enabled_redacts_secrets_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let err_path = dir.path().join("error.log");
+
+        // Disabled -> must not create or write the file
+        append_error_log_at(&err_path, false, "gui", "boom ghp_secret123456");
+        assert!(!err_path.exists());
+
+        // Enabled -> writes timestamped, redacted line
+        append_error_log_at(&err_path, true, "gui", "boom Bearer topsecret_tok");
+        let content = fs::read_to_string(&err_path).unwrap();
+        assert!(content.contains("[gui] boom Bearer [REDACTED]"));
+        assert!(!content.contains("topsecret_tok"));
+
+        // Clear removes both active and rotated .prev file
+        let prev = err_path.with_extension("log.prev");
+        fs::write(&prev, "older error\n").unwrap();
+        clear_error_log_at(&err_path).unwrap();
+        assert!(!err_path.exists());
+        assert!(!prev.exists());
+    }
+
+    #[test]
+    fn error_log_layer_respects_toggle_and_captures_only_error_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let err_path = dir.path().join("error.log");
+        let subscriber = tracing_subscriber::registry().with(ErrorLogLayer {
+            path_override: Some(err_path.clone()),
+        });
+
+        tracing::subscriber::with_default(subscriber, || {
+            set_error_log_enabled(false);
+            tracing::error!(plugin = "demo", "should not be written while disabled");
+            assert!(!err_path.exists());
+
+            set_error_log_enabled(true);
+            tracing::info!("info ignored");
+            tracing::warn!("warn ignored");
+            tracing::error!(plugin = "demo", "failed with ghp_secret987654");
+            set_error_log_enabled(false);
+        });
+
+        let content = fs::read_to_string(&err_path).unwrap();
+        assert!(!content.contains("info ignored"));
+        assert!(!content.contains("warn ignored"));
+        assert!(!content.contains("should not be written"));
+        assert!(!content.contains("ghp_secret987654"));
+        assert!(content.contains("failed with [REDACTED]"));
+        assert!(content.contains("plugin=demo"));
     }
 }

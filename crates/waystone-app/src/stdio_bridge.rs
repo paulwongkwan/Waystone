@@ -201,6 +201,7 @@ fn synthesize_jsonrpc_error_for_payload(
     code: i64,
     message: &str,
 ) -> Option<String> {
+    crate::logging::append_error_log("stdio_bridge", &format!("JSON-RPC {code}: {message}"));
     if let Some(items) = val.as_array() {
         let mut errs = Vec::new();
         for item in items {

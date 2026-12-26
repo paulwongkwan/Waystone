@@ -271,22 +271,24 @@ pub fn export_diagnostics_zip(
     let cfg_raw = std::fs::read_to_string(AppConfig::config_path()).unwrap_or_default();
     let cfg_redacted = redact_secrets_for_export(&cfg_raw);
     let app_logs = redact_secrets_for_export(&logging::read_recent_app_logs(400));
+    let error_logs = redact_secrets_for_export(&logging::read_recent_error_logs(400));
     let crash_logs = redact_secrets_for_export(&logging::read_recent_crash_logs(200));
 
     let cfg = AppConfig::load_or_default();
     let agents_json = serde_json::to_string_pretty(&waystone_agents::detect_all_agents(&cfg))
         .unwrap_or_else(|_| "[]".into());
 
-    write_stored_zip(
-        &target,
-        &[
-            ("doctor.txt", doctor_report.as_bytes()),
-            ("config-redacted.toml", cfg_redacted.as_bytes()),
-            ("agents.json", agents_json.as_bytes()),
-            ("app-recent.log", app_logs.as_bytes()),
-            ("crash-recent.log", crash_logs.as_bytes()),
-        ],
-    )?;
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("doctor.txt", doctor_report.as_bytes()),
+        ("config-redacted.toml", cfg_redacted.as_bytes()),
+        ("agents.json", agents_json.as_bytes()),
+        ("app-recent.log", app_logs.as_bytes()),
+        ("crash-recent.log", crash_logs.as_bytes()),
+    ];
+    if !error_logs.is_empty() {
+        entries.push(("error-recent.log", error_logs.as_bytes()));
+    }
+    write_stored_zip(&target, &entries)?;
     Ok(target)
 }
 

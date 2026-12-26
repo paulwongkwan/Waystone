@@ -1050,6 +1050,16 @@ impl Database {
         message: &str,
         retention_limit: usize,
     ) -> Result<()> {
+        if !ok {
+            tracing::error!(
+                target: "waystone_audit",
+                kind = %kind,
+                target_name = %target,
+                plugin_id = plugin_id.unwrap_or(""),
+                duration_ms,
+                "{message}"
+            );
+        }
         let ts = Utc::now().to_rfc3339();
         let should_prune = AUDIT_WRITE_COUNTER
             .fetch_add(1, Ordering::Relaxed)

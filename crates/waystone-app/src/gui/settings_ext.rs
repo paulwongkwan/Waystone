@@ -155,15 +155,58 @@ pub fn refresh_profiles_ui(w: &WaystoneWindow, ctx: &GuiContext) {
 pub fn wire_extended_callbacks(w: &WaystoneWindow, ctx: GuiContext) {
     refresh_profiles_ui(w, &ctx);
 
-    // Logs viewer
+    // Logs viewer & opt-in error log toggle
+    let ctx_err_toggle = ctx.clone();
+    w.on_set_error_log_enabled(move |enabled| {
+        if ctx_err_toggle.update_config_checked(|c| {
+            c.error_log_enabled = enabled;
+        }) {
+            logging::set_error_log_enabled(enabled);
+            let zh_hk = waystone_core::is_zh_hk(&ctx_err_toggle.gateway.config_snapshot().language);
+            if let Some(w) = ctx_err_toggle.ui_weak.upgrade() {
+                w.set_setting_error_log_enabled(enabled);
+                w.set_error_logs_text(logging::read_recent_error_logs(80).into());
+            }
+            let msg = if enabled {
+                if zh_hk {
+                    "已啟用錯誤日誌（寫入 logs/error.log）。"
+                } else {
+                    "Error log enabled (writing all errors to logs/error.log)."
+                }
+            } else if zh_hk {
+                "已停用錯誤日誌。"
+            } else {
+                "Error log disabled."
+            };
+            ctx_err_toggle.show_banner(false, msg);
+        } else if let Some(w) = ctx_err_toggle.ui_weak.upgrade() {
+            w.set_setting_error_log_enabled(
+                ctx_err_toggle.gateway.config_snapshot().error_log_enabled,
+            );
+        }
+    });
+
     let ctx_logs = ctx.clone();
     w.on_refresh_app_logs(move || {
         let app_logs = logging::read_recent_app_logs(80);
+        let error_logs = logging::read_recent_error_logs(80);
         let crash_logs = logging::read_recent_crash_logs(40);
         if let Some(w) = ctx_logs.ui_weak.upgrade() {
             w.set_app_logs_text(app_logs.into());
+            w.set_error_logs_text(error_logs.into());
             w.set_crash_logs_text(crash_logs.into());
         }
+    });
+
+    let ctx_clear_err = ctx.clone();
+    w.on_clear_error_logs(move || match logging::clear_error_log() {
+        Ok(()) => {
+            if let Some(w) = ctx_clear_err.ui_weak.upgrade() {
+                w.set_error_logs_text("".into());
+            }
+            ctx_clear_err.show_banner(false, "Error log cleared.");
+        }
+        Err(err) => ctx_clear_err.show_banner(true, format!("Failed to clear error log: {err}")),
     });
 
     let ctx_clear = ctx.clone();
