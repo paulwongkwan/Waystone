@@ -4640,13 +4640,12 @@ fn wayland_focus_window(win: &WindowInfo) -> Option<&'static str> {
                 return Some("niri");
             }
         }
-        LinuxCompositor::Kde => {
+        LinuxCompositor::Kde
             if !win.title.is_empty()
                 && run_cli_tool("kdotool", &["search", "--name", &win.title, "windowactivate"])
-                    .is_ok()
-            {
-                return Some("kdotool");
-            }
+                    .is_ok() =>
+        {
+            return Some("kdotool");
         }
         _ => {}
     }
@@ -5196,37 +5195,35 @@ pub fn move_window(
                     });
                 }
             }
-            LinuxCompositor::Kde => {
-                if !win.title.is_empty() {
-                    let xs = tx.to_string();
-                    let ys = ty.to_string();
-                    let moved = run_cli_tool(
-                        "kdotool",
-                        &["search", "--name", &win.title, "windowmove", &xs, &ys],
-                    )
-                    .is_ok();
-                    if moved {
-                        if let (Some(w), Some(h)) = (params.width, params.height) {
-                            let ws = w.max(60).to_string();
-                            let hs = h.max(60).to_string();
-                            let _ = run_cli_tool(
-                                "kdotool",
-                                &["search", "--name", &win.title, "windowsize", &ws, &hs],
-                            );
-                        }
-                        let updated =
-                            resolve_live_window(Some(win.window_id), &params.app).unwrap_or(win);
-                        session.update_window_bounds(updated.window_id, updated.bounds);
-                        return Ok(ActionReceipt {
-                            delivery: DeliveryStatus::DeliveredUnverified,
-                            via: "kdotool".into(),
-                            message: format!("Moved `{}` via KDE kdotool.", updated.title),
-                            window_id: updated.window_id,
-                            pre_action_tree_hash: None,
-                            allow_hash_verification: false,
-                            settle_after_action: false,
-                        });
+            LinuxCompositor::Kde if !win.title.is_empty() => {
+                let xs = tx.to_string();
+                let ys = ty.to_string();
+                let moved = run_cli_tool(
+                    "kdotool",
+                    &["search", "--name", &win.title, "windowmove", &xs, &ys],
+                )
+                .is_ok();
+                if moved {
+                    if let (Some(w), Some(h)) = (params.width, params.height) {
+                        let ws = w.max(60).to_string();
+                        let hs = h.max(60).to_string();
+                        let _ = run_cli_tool(
+                            "kdotool",
+                            &["search", "--name", &win.title, "windowsize", &ws, &hs],
+                        );
                     }
+                    let updated =
+                        resolve_live_window(Some(win.window_id), &params.app).unwrap_or(win);
+                    session.update_window_bounds(updated.window_id, updated.bounds);
+                    return Ok(ActionReceipt {
+                        delivery: DeliveryStatus::DeliveredUnverified,
+                        via: "kdotool".into(),
+                        message: format!("Moved `{}` via KDE kdotool.", updated.title),
+                        window_id: updated.window_id,
+                        pre_action_tree_hash: None,
+                        allow_hash_verification: false,
+                        settle_after_action: false,
+                    });
                 }
             }
             _ => {}
