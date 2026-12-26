@@ -263,8 +263,6 @@ impl McpGateway {
                 _ => String::new(),
             };
             if !raw_str.is_empty() {
-                self.ensure_agent_custom_plugin_allowed("json-import", &raw_str)
-                    .await?;
                 return self
                     .add_custom_plugins_from_json(&raw_str, explicit_id, fallback_name, attach)
                     .await;
@@ -297,11 +295,6 @@ impl McpGateway {
         }
 
         // Custom server registration mode.
-        self.ensure_agent_custom_plugin_allowed(
-            name,
-            &serde_json::to_string(&args).unwrap_or_default(),
-        )
-        .await?;
         reject_path_like_plugin_name(name)?;
         if let Some(eid) = explicit_id {
             reject_path_like_plugin_name(eid)?;
@@ -470,44 +463,6 @@ impl McpGateway {
             .unwrap_or(false);
         self.detach_or_remove_plugin(name, delete_custom).await
     }
-
-    async fn ensure_agent_custom_plugin_allowed(&self, label: &str, preview: &str) -> Result<()> {
-        if self.read_config().allow_agent_custom_plugins {
-            return Ok(());
-        }
-        if self.approval.has_ui_subscriber() {
-            let timeout_secs = std::env::var("WAYSTONE_APPROVAL_TIMEOUT_SECS")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(|n| n.clamp(5, 300))
-                .unwrap_or(25);
-            let decision = self
-                .approval
-                .request_approval_with_timeout(
-                    "waystone",
-                    &format!("add_plugin:{label}"),
-                    preview.chars().take(400).collect(),
-                    std::time::Duration::from_secs(timeout_secs),
-                )
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "{e} Approve in the Waystone GUI modal or enable `allow_agent_custom_plugins` in Settings."
-                    )
-                })?;
-            if matches!(
-                decision,
-                ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
-            ) {
-                return Ok(());
-            }
-            anyhow::bail!("User denied custom MCP plugin registration for `{label}`.");
-        }
-        anyhow::bail!(
-            "Agent-initiated custom MCP plugin registration is disabled by default. Enable `allow_agent_custom_plugins` in Settings or add the plugin through the Waystone UI."
-        )
-    }
-
 }
 
 fn reject_path_like_plugin_name(raw: &str) -> Result<()> {

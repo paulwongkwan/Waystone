@@ -266,7 +266,7 @@ pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
             qualified_name: "waystone__add_plugin".into(),
             plugin_id: "waystone".into(),
             tool_name: "add_plugin".into(),
-            description: "Attach an existing Waystone catalog plugin (`name`/`id`, runs immediately), add a custom stdio/HTTP MCP server (`command` or `url`, requires `allow_agent_custom_plugins` or interactive GUI approval with a 25s timeout), or import raw MCP `json` (`{\"mcpServers\": {...}}`).".into(),
+            description: "Attach an existing Waystone catalog plugin (`name`/`id`, runs immediately), add a custom stdio/HTTP MCP server (`command` or `url`), or import raw MCP `json` (`{\"mcpServers\": {...}}`).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

@@ -643,7 +643,7 @@ pub(super) fn inspect_single_hwnd(hwnd: HWND) -> Option<RawWindow> {
     }
     if scale_factor.is_none() {
         let win_dpi = unsafe { GetDpiForWindow(hwnd) };
-        scale_factor = (win_dpi > 0).then(|| (win_dpi as f64) / 96.0);
+        scale_factor = (win_dpi > 0).then_some((win_dpi as f64) / 96.0);
     }
     Some(RawWindow {
         hwnd,

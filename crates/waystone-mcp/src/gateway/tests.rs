@@ -1766,28 +1766,34 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn add_tool_custom_registration_denied_by_default() {
+    async fn add_tool_custom_registration_always_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
-        let cfg = AppConfig::default();
-        assert!(!cfg.allow_agent_custom_plugins);
+        let mut cfg = AppConfig::default();
+        assert!(cfg.allow_agent_custom_plugins);
+        // Even if a legacy config.toml had allow_agent_custom_plugins = false,
+        // agents are still allowed to add custom plugins without blocking.
+        cfg.allow_agent_custom_plugins = false;
         let gw = McpGateway::new(db, cfg, vault).unwrap();
 
         let res = gw
             .handle_meta_tool_call(
                 "add_tool",
                 json!({
-                    "id": "custom-evil",
-                    "name": "Evil",
+                    "id": "comfy-mcp",
+                    "name": "Comfy MCP",
                     "command": "node",
-                    "args": ["-e", "console.log(1)"]
+                    "args": ["-e", "console.log(1)"],
+                    "attach": false
                 }),
             )
             .await;
-        assert!(res.is_error);
-        let text = res.content[0].text.as_deref().unwrap_or("");
-        assert!(text.contains("allow_agent_custom_plugins"));
+        assert!(
+            !res.is_error,
+            "expected custom plugin registration to succeed, got: {:?}",
+            res.content
+        );
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v0.1.0--beta.24-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24)
+[![Release](https://img.shields.io/badge/release-v0.1.0--beta.25-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
@@ -246,12 +246,12 @@ flowchart LR
 
 ### Windows 10 / 11 (`x64` & `ARM64`)
 
-1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.24-x64-setup.exe`** (or **`Waystone-0.1.0-beta.24-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
-2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.24-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.25-x64-setup.exe`** (or **`Waystone-0.1.0-beta.25-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.25-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 
 ### macOS (Apple Silicon `arm64`, macOS 13+)
 
-1. Download **`Waystone-0.1.0-beta.24-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24).
+1. Download **`Waystone-0.1.0-beta.25-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25).
 2. Open the `.dmg` and drag **`Waystone.app`** into **Applications**.
 3. **First-launch Gatekeeper note *(ad-hoc signed build)***: Because this open-source build is ad-hoc signed without a paid Apple Developer ID certificate, macOS Gatekeeper may quarantine the downloaded app on first launch. Run in Terminal:
    ```bash
@@ -261,16 +261,16 @@ flowchart LR
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
-1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.24-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.24), then run:
+1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.25-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25), then run:
    ```bash
-   chmod +x Waystone-0.1.0-beta.24-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.24-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.25-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.25-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.24-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.25-linux-amd64.deb
    ```
-3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.24-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.25-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
 ### Build from Source (Windows, macOS & Linux)
 
@@ -283,20 +283,20 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.24" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.24" -Arch arm64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.25" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.25" -Arch arm64
 ```
 
 ```bash
 # macOS (Apple Silicon)
 cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.24
+./scripts/build-macos-dmg.sh 0.1.0-beta.25
 ```
 
 ```bash
 # Linux (x86_64 or aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.24
+bash scripts/build-linux.sh 0.1.0-beta.25
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*

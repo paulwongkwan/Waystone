@@ -137,7 +137,7 @@ pub struct AppConfig {
     pub skills_default_off_applied: bool,
     #[serde(default)]
     pub require_local_auth: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_agent_custom_plugins: bool,
     #[serde(default)]
     pub require_mutating_tool_approval: bool,
@@ -212,7 +212,7 @@ impl Default for AppConfig {
             onboarding_dismissed: false,
             skills_default_off_applied: false,
             require_local_auth: false,
-            allow_agent_custom_plugins: false,
+            allow_agent_custom_plugins: true,
             require_mutating_tool_approval: false,
             allow_private_remote_mcp: false,
             update_channel: default_update_channel(),
