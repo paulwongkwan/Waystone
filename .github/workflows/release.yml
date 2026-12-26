@@ -24,7 +24,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve tag & version
         id: meta
@@ -73,7 +73,7 @@ jobs:
           pwsh -File scripts/build-installer.ps1 -Version "${{ steps.meta.outputs.version }}"
           Move-Item -Force "dist/SHA256SUMS.txt" "dist/SHA256SUMS.windows.txt"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-artifacts
           path: |
@@ -85,7 +85,7 @@ jobs:
     name: Build Windows (ARM64)
     runs-on: windows-11-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve tag & version
         id: meta
@@ -134,7 +134,7 @@ jobs:
           pwsh -File scripts/build-installer.ps1 -Version "${{ steps.meta.outputs.version }}" -Arch arm64
           Move-Item -Force "dist/SHA256SUMS.txt" "dist/SHA256SUMS.windows-arm64.txt"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-arm64-artifacts
           path: |
@@ -146,7 +146,7 @@ jobs:
     name: Build macOS (Apple Silicon arm64)
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         id: meta
@@ -183,7 +183,7 @@ jobs:
       - name: Build macOS DMG
         run: bash scripts/build-macos-dmg.sh "${{ steps.meta.outputs.version }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-artifacts
           path: |
@@ -194,7 +194,7 @@ jobs:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         id: meta
@@ -235,7 +235,7 @@ jobs:
       - name: Build Linux AppImage, Deb & Tarball
         run: bash scripts/build-linux.sh "${{ steps.meta.outputs.version }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-artifacts
           path: |
@@ -248,7 +248,7 @@ jobs:
     name: Build Linux (ARM64 aarch64)
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         id: meta
@@ -289,7 +289,7 @@ jobs:
       - name: Build Linux ARM64 AppImage, Deb & Tarball
         run: bash scripts/build-linux.sh "${{ steps.meta.outputs.version }}" aarch64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-arm64-artifacts
           path: |
@@ -303,7 +303,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-windows, build-windows-arm64, build-macos, build-linux, build-linux-arm64]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
