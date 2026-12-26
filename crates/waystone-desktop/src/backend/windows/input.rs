@@ -376,16 +376,65 @@ pub(super) fn check_sensitive_hwnd(
     app_or_exe: &str,
     cfg: &DesktopConfig,
 ) -> Result<(), DesktopError> {
-    if !cfg.safety_mode.is_active() {
-        return Ok(());
-    }
     let title = get_window_text_str(hwnd);
-    if safety::is_sensitive_app_denylist(app_or_exe, &title, &cfg.sensitive_app_denylist) {
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(app_or_exe, &title, &cfg.sensitive_app_denylist)
+    {
         return Err(DesktopError::perm_denied(
             "[SafetyGate] Input blocked for sensitive credential/security application.",
         ));
     }
+    safety::check_app_scope(app_or_exe, &title, &cfg.allowed_apps)?;
     Ok(())
+}
+
+fn resolve_ocr_text_target(
+    app: &str,
+    window_id: Option<i64>,
+    ocr_text: &str,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<(RawWindow, String, Rect), DesktopError> {
+    let win = resolve_target_window(app, window_id)?;
+    let wid = hwnd_to_i64(win.hwnd);
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&win.exe_stem, &win.title, &cfg.sensitive_app_denylist)
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Input blocked for sensitive credential/security application.",
+        ));
+    }
+    safety::check_app_scope(&win.exe_stem, &win.title, &cfg.allowed_apps)?;
+    assert_window_responds(win.hwnd, app)?;
+
+    if let Some(cached) = session.get_by_window_id(wid) {
+        if let Some((lbl, rect)) = crate::ocr::find_text_target_bounds(&cached.elements, ocr_text) {
+            return Ok((win, lbl, rect));
+        }
+    }
+    if win.is_minimized {
+        return Err(DesktopError::state_unavailable(
+            "Target window is minimized; cannot run OCR text lookup.",
+        ));
+    }
+    let (mut bgra, cap_w, cap_h, cap_ox, cap_oy) =
+        capture_window_raw_bgra(win.hwnd, win.bounds, false, &[])
+            .map_err(DesktopError::state_unavailable)?;
+    crate::image_enc::bgra_to_rgba_in_place(&mut bgra);
+    let ocr_bounds = Rect {
+        x: win.bounds.x + cap_ox,
+        y: win.bounds.y + cap_oy,
+        width: cap_w as f64,
+        height: cap_h as f64,
+    };
+    let recs = crate::ocr::recognize_text_from_rgba(&bgra, cap_w, cap_h, ocr_bounds, wid, 1);
+    let (lbl, rect) = crate::ocr::find_text_target_bounds(&recs, ocr_text).ok_or_else(|| {
+        DesktopError::stale(format!(
+            "No visible OCR text matching `{ocr_text}` found in `{}`.",
+            win.title
+        ))
+    })?;
+    Ok((win, lbl, rect))
 }
 
 pub(super) fn compute_range_step(
@@ -960,11 +1009,87 @@ pub fn click(
     let _com = ComGuard::init()?;
 
     let has_elem = params.element_index.is_some() || params.element_id.is_some();
+    let has_ocr = params
+        .ocr_text
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     let has_coords = params.x.is_some() || params.y.is_some();
-    if has_elem && has_coords {
+    let target_modes = u8::from(has_elem) + u8::from(has_ocr) + u8::from(has_coords);
+    if target_modes > 1 {
         return Err(DesktopError::invalid_args(
-            "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+            "Provide only one target mode: element (`element_id`/`element_index`), `ocr_text`, or coordinates (`x`/`y`).",
         ));
+    }
+
+    if let Some(ocr_q) = params.ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (win, matched_lbl, rect) =
+            resolve_ocr_text_target(&params.app, params.window_id, ocr_q, cfg, session)?;
+        if cfg.safety_gate {
+            safety::check_target_element("OcrText", &matched_lbl, &win.title, params.confirm)?;
+        }
+        assert_input_allowed_for_pid(win.pid)?;
+        let (cx, cy) = rect.center();
+        let wid = hwnd_to_i64(win.hwnd);
+        let pre_hash = fast_pre_action_hash(session, wid, win.uia_hwnd, win.bounds);
+        let method = params.click_method.as_str();
+        if method == "accessibility" {
+            return Err(DesktopError::invalid_args(
+                "`click_method: \"accessibility\"` cannot be used with `ocr_text`.",
+            ));
+        }
+        if method == "global" || (method == "auto" && cfg.allow_global_input) {
+            if !cfg.allow_global_input {
+                return Err(DesktopError::perm_denied(
+                    "click_method `global` is disabled; enable Global Physical Input & Shortcuts.",
+                ));
+            }
+            if verify_global_point(win.hwnd, win.bounds, cx.round() as i32, cy.round() as i32).is_err() {
+                let _ = activate_window(win.hwnd);
+            }
+            verify_global_point(win.hwnd, win.bounds, cx.round() as i32, cy.round() as i32)?;
+            let _mods = HeldModifiersGuard::press(&params.modifiers)?;
+            send_global_click(
+                cx.round() as i32,
+                cy.round() as i32,
+                &params.mouse_button,
+                params.click_count,
+                _mods.vks(),
+            )?;
+            post_action_pause(cfg, 30);
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "ocr_global".into(),
+                message: format!(
+                    "Clicked OCR text \"{matched_lbl}\" at ({:.0}, {:.0}) via global pointer.",
+                    cx, cy
+                ),
+                window_id: wid,
+                pre_action_tree_hash: pre_hash,
+                allow_hash_verification: true,
+                settle_after_action: false,
+            });
+        }
+        post_client_click(
+            win.hwnd,
+            cx.round() as i32,
+            cy.round() as i32,
+            &params.mouse_button,
+            params.click_count,
+        )?;
+        post_action_pause(cfg, 30);
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: "ocr_app_post".into(),
+            message: format!(
+                "Clicked OCR text \"{matched_lbl}\" at ({:.0}, {:.0}) via app_post.",
+                cx, cy
+            ),
+            window_id: wid,
+            pre_action_tree_hash: pre_hash,
+            allow_hash_verification: true,
+            settle_after_action: false,
+        });
     }
 
     if has_elem {
@@ -1207,6 +1332,7 @@ pub fn click(
             "[SafetyGate] Input blocked for sensitive credential/security application.",
         ));
     }
+    safety::check_app_scope(&win.exe_stem, &win.title, &cfg.allowed_apps)?;
     let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(win_hwnd, &params.app)?;
@@ -1315,9 +1441,25 @@ pub fn hover(
     ensure_per_monitor_dpi_aware();
     let _com = ComGuard::init()?;
 
-    let (win_hwnd, uia_hwnd, wid, bounds, sx, sy) = if params.element_index.is_some()
-        || params.element_id.is_some()
+    let (win_hwnd, uia_hwnd, wid, bounds, sx, sy) = if let Some(ocr_q) = params
+        .ocr_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
+        let (win, _lbl, rect) =
+            resolve_ocr_text_target(&params.app, params.window_id, ocr_q, cfg, session)?;
+        assert_input_allowed_for_pid(win.pid)?;
+        let (cx, cy) = rect.center();
+        (
+            win.hwnd,
+            win.uia_hwnd,
+            hwnd_to_i64(win.hwnd),
+            win.bounds,
+            cx,
+            cy,
+        )
+    } else if params.element_index.is_some() || params.element_id.is_some() {
         let (cached, rec) = require_cached_element(
             session,
             &params.app,
@@ -1529,6 +1671,16 @@ pub fn perform_secondary_action(
         "focus" => {
             unsafe { el.SetFocus() }.map_err(|e| DesktopError::action_failed(format!("SetFocus failed: {e}")))?;
         }
+        "scroll_into_view" => {
+            let p = unsafe {
+                el.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+            }
+            .map_err(|_| {
+                DesktopError::not_supported("Element does not support `scroll_into_view` (ScrollItemPattern)")
+            })?;
+            unsafe { p.ScrollIntoView() }
+                .map_err(|e| DesktopError::uncertain(format!("ScrollIntoView failed: {e}")))?;
+        }
         "increment" | "decrement" => {
             let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) }
                 .map_err(|_| DesktopError::not_supported("Element does not support range increment/decrement"))?;
@@ -1541,7 +1693,7 @@ pub fn perform_secondary_action(
         }
         other => {
             return Err(DesktopError::invalid_args(format!(
-                "Unsupported action `{other}` (supported: invoke, default_action, toggle, select, expand, collapse, focus, increment, decrement)"
+                "Unsupported action `{other}` (supported: invoke, default_action, toggle, select, expand, collapse, focus, scroll_into_view, increment, decrement)"
             )));
         }
     }
@@ -1700,6 +1852,7 @@ pub fn scroll(
             "[SafetyGate] Input blocked for sensitive credential/security application.",
         ));
     }
+    safety::check_app_scope(&win.exe_stem, &win.title, &cfg.allowed_apps)?;
     let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     let (sx, sy) = resolve_point_to_screen(
@@ -1840,26 +1993,63 @@ pub fn drag(
             "[SafetyGate] Input blocked for sensitive credential/security application.",
         ));
     }
+    safety::check_app_scope(&win.exe_stem, &win.title, &cfg.allowed_apps)?;
     let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(hwnd, &params.app)?;
 
-    let (fx, fy) = resolve_point_to_screen(
-        params.from_x,
-        params.from_y,
-        params.coord_space,
-        params.screenshot_id.as_deref(),
-        bounds,
-        img_meta.as_deref(),
-    )?;
-    let (tx, ty) = resolve_point_to_screen(
-        params.to_x,
-        params.to_y,
-        params.coord_space,
-        params.screenshot_id.as_deref(),
-        bounds,
-        img_meta.as_deref(),
-    )?;
+    let (fx, fy) = if params.from_element_index.is_some() || params.from_element_id.is_some() {
+        let (_cached, rec) = require_cached_element(
+            session,
+            &params.app,
+            Some(wid),
+            params.from_element_index,
+            params.from_element_id.as_deref(),
+        )?;
+        let b = rec.bounds.ok_or_else(|| {
+            DesktopError::state_unavailable("Source drag element has no bounding rectangle")
+        })?;
+        b.center()
+    } else if let (Some(x), Some(y)) = (params.from_x, params.from_y) {
+        resolve_point_to_screen(
+            x,
+            y,
+            params.coord_space,
+            params.screenshot_id.as_deref(),
+            bounds,
+            img_meta.as_deref(),
+        )?
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide source drag target (`from_element_id`/`from_element_index` or `from_x`/`from_y`)",
+        ));
+    };
+    let (tx, ty) = if params.to_element_index.is_some() || params.to_element_id.is_some() {
+        let (_cached, rec) = require_cached_element(
+            session,
+            &params.app,
+            Some(wid),
+            params.to_element_index,
+            params.to_element_id.as_deref(),
+        )?;
+        let b = rec.bounds.ok_or_else(|| {
+            DesktopError::state_unavailable("Destination drag element has no bounding rectangle")
+        })?;
+        b.center()
+    } else if let (Some(x), Some(y)) = (params.to_x, params.to_y) {
+        resolve_point_to_screen(
+            x,
+            y,
+            params.coord_space,
+            params.screenshot_id.as_deref(),
+            bounds,
+            img_meta.as_deref(),
+        )?
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide destination drag target (`to_element_id`/`to_element_index` or `to_x`/`to_y`)",
+        ));
+    };
     let fxi = fx.round() as i32;
     let fyi = fy.round() as i32;
     let txi = tx.round() as i32;
@@ -2014,7 +2204,7 @@ pub fn drag(
             via: "global".into(),
             message: format!(
                 "Drag delivered via global pointer path from ({:.0},{:.0}) to ({:.0},{:.0}).",
-                params.from_x, params.from_y, params.to_x, params.to_y
+                fx, fy, tx, ty
             ),
             window_id: wid,
             pre_action_tree_hash: pre_hash,
@@ -2226,6 +2416,46 @@ pub(super) fn read_uia_value(el: &IUIAutomationElement) -> Option<String> {
     unsafe { vp.CurrentValue() }.ok().map(|b| b.to_string())
 }
 
+fn send_global_vk(vk: VIRTUAL_KEY, extended: bool) -> Result<(), DesktopError> {
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+    let ext_flag = if extended {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: ext_flag,
+                    time: 0,
+                    dwExtraInfo: EVENT_TAG,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: ext_flag | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: EVENT_TAG,
+                },
+            },
+        },
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err(DesktopError::action_failed("SendInput keyboard event failed"));
+    }
+    Ok(())
+}
+
 pub fn type_text(
     params: &TypeTextParams,
     cfg: &DesktopConfig,
@@ -2293,11 +2523,22 @@ pub fn type_text(
         }
         let is_term = safety::is_terminal_context(&el_role, &win_class, &win_exe);
         safety::check_type_text(&params.text, is_term, params.confirm)?;
+        if params.submit && !params.confirm && (cfg.safety_mode.is_strict() || is_term) {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Confirmation required (retry with `confirm: true`): `submit: true` presses Return after typing and may submit/execute.",
+            ));
+        }
     }
+    safety::check_app_scope(&win_exe, &win_title, &cfg.allowed_apps)?;
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(win_hwnd, &params.app)?;
 
+    let input_mode = params.input_mode.trim().to_ascii_lowercase();
+    let want_paste = input_mode == "paste";
     let use_global = params.key_method == "global"
+        || want_paste
+        || params.clear_first
+        || params.submit
         || (params.key_method == "auto" && cfg.allow_global_input);
 
     if !use_global {
@@ -2393,13 +2634,79 @@ pub fn type_text(
         }
     }
 
-    let mut monitor = if params.text.chars().count() > 40 {
-        ScopedInputMonitor::start_with_kill_latch(cfg.kill_latched.clone())
+    if params.clear_first {
+        let _ctrl = HeldModifiersGuard::press(&[Modifier::Ctrl])?;
+        send_global_vk(VIRTUAL_KEY(0x41), false)?; // Ctrl+A
+        drop(_ctrl);
+        std::thread::sleep(Duration::from_millis(20));
+        send_global_vk(VK_BACK, false)?;
+        std::thread::sleep(Duration::from_millis(25));
+        before_val = Some(String::new());
+    }
+
+    let via_label = if want_paste {
+        let saved_clip = clipboard_op(
+            &crate::backend::ClipboardParams {
+                action: "read".into(),
+                text: None,
+            },
+            &DesktopConfig {
+                safety_mode: crate::safety::SafetyMode::Off,
+                ..cfg.clone()
+            },
+        )
+        .ok();
+        clipboard_op(
+            &crate::backend::ClipboardParams {
+                action: "write".into(),
+                text: Some(params.text.clone()),
+            },
+            cfg,
+        )?;
+        let paste_res = (|| -> Result<(), DesktopError> {
+            let _ctrl = HeldModifiersGuard::press(&[Modifier::Ctrl])?;
+            send_global_vk(VIRTUAL_KEY(0x56), false)?; // Ctrl+V
+            Ok(())
+        })();
+        std::thread::sleep(Duration::from_millis(60));
+        if let Some(prev_txt) = saved_clip {
+            let _ = clipboard_op(
+                &crate::backend::ClipboardParams {
+                    action: "write".into(),
+                    text: Some(prev_txt),
+                },
+                cfg,
+            );
+        }
+        paste_res?;
+        "clipboard_paste"
     } else {
-        None
+        let mut monitor = if params.text.chars().count() > 40 {
+            ScopedInputMonitor::start_with_kill_latch(cfg.kill_latched.clone())
+        } else {
+            None
+        };
+        send_global_unicode_text(&params.text, monitor.as_mut())?;
+        drop(monitor);
+        "global_unicode"
     };
-    send_global_unicode_text(&params.text, monitor.as_mut())?;
-    drop(monitor);
+
+    if params.submit {
+        std::thread::sleep(Duration::from_millis(25));
+        send_global_vk(VK_RETURN, false)?;
+        return Ok(ActionReceipt {
+            delivery: DeliveryStatus::DeliveredUnverified,
+            via: format!("{via_label}+submit"),
+            message: format!(
+                "Typed {} char(s) via {via_label} and pressed Return.",
+                params.text.chars().count()
+            ),
+            window_id: hwnd_to_i64(win_hwnd),
+            pre_action_tree_hash: None,
+            allow_hash_verification: true,
+            settle_after_action: false,
+        });
+    }
 
     if let Some(ref el) = live_el {
         if !is_password {
@@ -2418,9 +2725,9 @@ pub fn type_text(
                         if matches_inserted_text(before_s, &cur, &params.text) {
                             return Ok(ActionReceipt {
                                 delivery: DeliveryStatus::DeliveredVerified,
-                                via: "global_unicode".into(),
+                                via: via_label.into(),
                                 message: format!(
-                                    "Typed and verified {} char(s) via global SendInput.",
+                                    "Typed and verified {} char(s) via {via_label}.",
                                     params.text.chars().count()
                                 ),
                                 window_id: hwnd_to_i64(win_hwnd),
@@ -2472,8 +2779,8 @@ pub fn type_text(
 
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
-        via: "global_unicode".into(),
-        message: format!("Typed {} char(s) via global SendInput.", params.text.chars().count()),
+        via: via_label.into(),
+        message: format!("Typed {} char(s) via {via_label}.", params.text.chars().count()),
         window_id: hwnd_to_i64(win_hwnd),
         pre_action_tree_hash: None,
         allow_hash_verification: false,

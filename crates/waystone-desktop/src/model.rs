@@ -32,6 +32,8 @@ pub struct AppInfo {
     pub window_count: usize,
     pub is_foreground: bool,
     pub is_taskbar: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_elevated: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub bounds: Option<Rect>,
 }
@@ -66,6 +68,8 @@ pub struct WindowInfo {
     pub is_minimized: bool,
     pub is_maximized: bool,
     pub is_popup: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_elevated: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub display_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -95,12 +99,56 @@ pub struct ElementRecord {
     pub is_password: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub toggle_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expand_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub is_selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub is_read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_offscreen: bool,
     pub native_hwnd: i64,
     pub window_hwnd: i64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub bounds: Option<Rect>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegionSpec {
+    pub rect: Rect,
+    pub coord_space: CoordSpace,
+    pub screenshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElementAtPointResult {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub window_id: Option<i64>,
+    pub pid: Option<u32>,
+    pub app_name: Option<String>,
+    pub is_occluded: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub occluding_window_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub occluding_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub element: Option<ElementRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FocusedElementResult {
+    pub app_name: Option<String>,
+    pub pid: Option<u32>,
+    pub window_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub element: Option<ElementRecord>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub caret_rect: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -169,6 +217,8 @@ pub struct AppSnapshot {
     pub cursor_pos: Option<(i32, i32)>,
     pub cursor_shape: Option<String>,
     pub caret_rect: Option<Rect>,
+    pub diff_only_rendered: bool,
+    pub delimit_untrusted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -674,7 +724,7 @@ pub fn compute_ax_delta_summary(prev: &[ElementRecord], curr: &[ElementRecord]) 
         match prev_map.get(id) {
             None => added += 1,
             Some(p) => {
-                if p.value != c.value || p.toggle_state != c.toggle_state || p.is_enabled != c.is_enabled {
+                if element_state_changed(p, c) {
                     changed += 1;
                 }
             }
@@ -685,6 +735,68 @@ pub fn compute_ax_delta_summary(prev: &[ElementRecord], curr: &[ElementRecord]) 
         "no structural changes".to_string()
     } else {
         format!("+{added} added, -{removed} removed, ~{changed} changed")
+    }
+}
+
+fn element_state_changed(p: &ElementRecord, c: &ElementRecord) -> bool {
+    p.name != c.name
+        || p.value != c.value
+        || p.toggle_state != c.toggle_state
+        || p.expand_state != c.expand_state
+        || p.is_selected != c.is_selected
+        || p.is_read_only != c.is_read_only
+        || p.is_enabled != c.is_enabled
+        || p.is_focused != c.is_focused
+}
+
+/// Computes an incremental accessibility tree diff (`+` added, `~` changed, `-` removed)
+/// suitable for `diff_only: true` mode so multi-turn workflows avoid re-emitting unchanged trees.
+pub fn compute_ax_diff_tree(
+    prev: &[ElementRecord],
+    curr: &[ElementRecord],
+    window_bounds: Rect,
+) -> String {
+    use std::collections::HashMap;
+    let mut prev_map: HashMap<&str, &ElementRecord> = HashMap::with_capacity(prev.len());
+    for e in prev {
+        if !e.element_id.is_empty() {
+            prev_map.insert(e.element_id.as_str(), e);
+        }
+    }
+    let mut curr_ids: HashMap<&str, ()> = HashMap::with_capacity(curr.len());
+    let mut out = Vec::new();
+    for c in curr {
+        if c.element_id.is_empty() {
+            continue;
+        }
+        curr_ids.insert(c.element_id.as_str(), ());
+        match prev_map.get(c.element_id.as_str()) {
+            None => {
+                out.push(format!("+ {}", format_element_line(0, c, window_bounds)));
+            }
+            Some(p) if element_state_changed(p, c) => {
+                out.push(format!("~ {}", format_element_line(0, c, window_bounds)));
+            }
+            Some(_) => {}
+        }
+    }
+    for p in prev {
+        if !p.element_id.is_empty() && !curr_ids.contains_key(p.element_id.as_str()) {
+            let label = if p.name.is_empty() {
+                String::new()
+            } else {
+                format!(" \"{}\"", p.name.replace(['\r', '\n'], " "))
+            };
+            out.push(format!(
+                "- [{}] {}{} ({})",
+                p.index, p.role, label, p.element_id
+            ));
+        }
+    }
+    if out.is_empty() {
+        "(no accessibility changes)".to_string()
+    } else {
+        out.join("\n")
     }
 }
 
@@ -829,6 +941,20 @@ pub fn format_element_line(depth: usize, rec: &ElementRecord, window_bounds: Rec
             line.push_str(&format!(" ({ts})"));
         }
     }
+    if let Some(ref es) = rec.expand_state {
+        if !es.is_empty() {
+            line.push_str(&format!(" ({es})"));
+        }
+    }
+    if rec.is_selected == Some(true) {
+        line.push_str(" (selected)");
+    }
+    if rec.is_read_only == Some(true) {
+        line.push_str(" (read-only)");
+    }
+    if rec.is_offscreen {
+        line.push_str(" (offscreen)");
+    }
     if !rec.is_enabled {
         line.push_str(" (disabled)");
     }
@@ -944,17 +1070,32 @@ pub fn format_snapshot_header(snap: &AppSnapshot) -> String {
             snap.visited_nodes
         ));
     }
+    if snap.window.is_elevated {
+        out.push_str(
+            "Warning: Target window runs elevated (Administrator/root); OS security boundaries (Windows UIPI / Linux root) may block simulated input unless Waystone runs with matching privileges.\n",
+        );
+    }
     if let Some(ref note) = snap.note {
         out.push_str(&format!("Note: {note}\n"));
     }
     if snap.ax_included {
-        out.push_str("\nAccessibility Tree:\n");
+        if snap.diff_only_rendered {
+            out.push_str("\nAccessibility Diff (diff_only=true):\n");
+        } else {
+            out.push_str("\nAccessibility Tree:\n");
+        }
         if snap.tree_text.is_empty() {
             out.push_str("(empty)\n");
         } else {
+            if snap.delimit_untrusted {
+                out.push_str("<<<UNTRUSTED_DESKTOP_UI_CONTENT>>>\n");
+            }
             out.push_str(&snap.tree_text);
             if !snap.tree_text.ends_with('\n') {
                 out.push('\n');
+            }
+            if snap.delimit_untrusted {
+                out.push_str("<<<END_UNTRUSTED_DESKTOP_UI_CONTENT>>>\n");
             }
         }
     }
@@ -1006,6 +1147,10 @@ mod tests {
             is_focused: false,
             is_password: false,
             toggle_state: None,
+            expand_state: None,
+            is_selected: None,
+            is_read_only: None,
+            is_offscreen: false,
             native_hwnd: 0,
             window_hwnd: 100,
             bounds: Some(Rect {

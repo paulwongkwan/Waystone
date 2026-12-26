@@ -1,13 +1,15 @@
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::io::BufReader;
-use std::process::Command;
+use std::io::{BufReader, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection as X11Connection;
+use x11rb::protocol::composite::{self, ConnectionExt as CompositeExt};
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::shape;
 use x11rb::protocol::xfixes::ConnectionExt as XfixesExt;
@@ -21,32 +23,83 @@ use zbus::blocking::Connection as DbusConnection;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as ZValue};
 
-use crate::atspi_core::{walk_atspi_app_ext, AtspiNodeInfo, AtspiSource, ObjRef};
+use crate::atspi_core::{
+    enumerate_atspi_windows, role_name_from_id, walk_atspi_app_ext, AtspiNodeInfo, AtspiSource,
+    ObjRef,
+};
 use crate::backend::{
     AnnotateAction, AnnotateParams, CaptureScreenParams, ClickParams, DesktopConfig, DragParams,
-    FocusWindowParams, GetStateParams, HoverParams, MoveWindowParams, PressKeyParams, QueryParams,
-    QueryResult, ScreenCapture, ScrollParams, SecondaryActionParams, SetValueParams,
-    TypeTextParams,
+    ElementAtPointParams, FocusWindowParams, FocusedElementParams, GetStateParams, HoverParams,
+    MoveWindowParams, PressKeyParams, QueryParams, QueryResult, ScreenCapture, ScrollParams,
+    SecondaryActionParams, SetValueParams, TypeTextParams,
 };
 use crate::image_enc::{
-    capture_rgba_to_encoded_image, capture_to_encoded_image, patch_cell_matches, ImageFormat,
+    capture_slice_to_encoded_image_with_som, patch_cell_matches, ImageFormat, SomOverlayContext,
     DEFAULT_MAX_IMAGE_BYTES, MIN_SCREENSHOT_DIM,
 };
-use crate::keys::{parse_key_spec, to_x11_keysym, to_x11_keysym_code, KeyCode, Modifier};
+use crate::keys::{
+    format_dotool_key_spec, format_ydotool_key_args, parse_key_spec, to_x11_keysym,
+    to_x11_keysym_code, KeyCode, Modifier,
+};
+use crate::linux_support::{
+    atspi_empty_tree_hint, clamp_x11_capture_rect, compute_x11_scale_factor,
+    crop_desktop_rgba_to_bounds, detect_compositor, detect_session_kind,
+    is_window_on_current_x11_desktop, merge_linux_windows, normalize_x11_cursor_name,
+    parse_hyprctl_clients, parse_hyprctl_cursorpos, parse_hyprctl_monitors,
+    parse_kscreen_doctor_text, parse_niri_outputs, parse_niri_windows, parse_proc_status_euid,
+    parse_sway_outputs, parse_sway_tree_windows, parse_wlr_randr_text, parse_wlrctl_toplevel_list,
+    parse_xft_dpi, portal_restore_token_path, LinuxCompositor, SessionKind,
+};
 use crate::model::{
-    compute_ax_delta_summary, format_element_line, hash_tree_text, ActionReceipt, AppInfo,
-    AppSnapshot, CoordSpace, DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout,
-    ElementRecord, ImageMeta, Rect, TextLimit, WindowInfo,
+    compute_ax_delta_summary, compute_ax_diff_tree, format_element_line, hash_tree_text,
+    ActionReceipt, AppInfo, AppSnapshot, CoordSpace, DeliveryStatus, DesktopError, DisplayInfo,
+    DisplayLayout, ElementAtPointResult, ElementRecord, FocusedElementResult, ImageMeta, Rect,
+    TextLimit, WindowInfo,
 };
 use crate::overlay_render::{parse_color_bgra, render_annotations, ResolvedAnnotation};
 use crate::safety;
 use crate::session::{
-    resolve_point_to_screen, CachedAppState, SessionStore, MAX_CACHED_APPS, SNAPSHOT_TTL,
+    resolve_point_to_screen, resolve_region_to_local_pixels, CachedAppState, SessionStore,
+    MAX_CACHED_APPS, SNAPSHOT_TTL,
 };
 
 type AtspiWindowObjs = HashMap<i64, (Instant, HashMap<String, ObjRef>)>;
 static ATSPI_OBJS: OnceLock<Mutex<AtspiWindowObjs>> = OnceLock::new();
+static ATSPI_WINDOW_FRAMES: OnceLock<Mutex<HashMap<i64, ObjRef>>> = OnceLock::new();
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static TLS_ATSPI: RefCell<Option<DbusAtspiSource>> = const { RefCell::new(None) };
+}
+
+fn store_atspi_window_frames(frames: HashMap<i64, ObjRef>) {
+    if frames.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = ATSPI_WINDOW_FRAMES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        for (wid, obj) in frames {
+            map.insert(wid, obj);
+        }
+        if map.len() > 256 {
+            let excess = map.len() - 256;
+            let keys: Vec<i64> = map.keys().take(excess).copied().collect();
+            for k in keys {
+                map.remove(&k);
+            }
+        }
+    }
+}
+
+fn lookup_atspi_window_frame(window_id: i64) -> Option<ObjRef> {
+    ATSPI_WINDOW_FRAMES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&window_id).cloned())
+}
 
 fn store_atspi_objs(window_id: i64, objs: HashMap<String, ObjRef>) {
     let now = Instant::now();
@@ -81,6 +134,16 @@ fn remove_atspi_window(window_id: i64) {
     }
 }
 
+fn is_process_root(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    parse_proc_status_euid(&status) == Some(0)
+}
+
 fn check_sensitive_linux(
     pid: u32,
     app_or_class: &str,
@@ -88,16 +151,24 @@ fn check_sensitive_linux(
     cfg: &DesktopConfig,
     is_capture: bool,
 ) -> Result<(), DesktopError> {
-    if !cfg.safety_mode.is_active() {
-        return Ok(());
-    }
     let exe = read_proc_exe(pid);
-    if safety::is_sensitive_app_denylist(&exe, title, &cfg.sensitive_app_denylist)
-        || safety::is_sensitive_app_denylist(app_or_class, title, &cfg.sensitive_app_denylist)
+    if cfg.safety_mode.is_active()
+        && (safety::is_sensitive_app_denylist(&exe, title, &cfg.sensitive_app_denylist)
+            || safety::is_sensitive_app_denylist(app_or_class, title, &cfg.sensitive_app_denylist))
     {
         let kind = if is_capture { "Capture" } else { "Input" };
         return Err(DesktopError::perm_denied(format!(
             "[SafetyGate] {kind} blocked for sensitive credential/security application."
+        )));
+    }
+    if !cfg.allowed_apps.is_empty()
+        && !safety::is_app_allowed(&exe, title, &cfg.allowed_apps)
+        && !safety::is_app_allowed(app_or_class, title, &cfg.allowed_apps)
+    {
+        return Err(DesktopError::perm_denied(format!(
+            "[SafetyGate] Access blocked: `{}` is not in WAYSTONE_DESKTOP_ALLOWED_APPS ({}).",
+            if !exe.is_empty() { &exe } else { app_or_class },
+            cfg.allowed_apps.join(", ")
         )));
     }
     Ok(())
@@ -119,14 +190,74 @@ fn run_cli_tool(cmd: &str, args: &[&str]) -> Result<(), DesktopError> {
     Ok(())
 }
 
+fn run_cli_tool_stdin(cmd: &str, args: &[&str], stdin_data: &str) -> Result<(), DesktopError> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DesktopError::not_supported(format!("`{cmd}` is not installed"))
+            } else {
+                DesktopError::action_failed(format!("Failed to spawn `{cmd}`: {e}"))
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_data.as_bytes()).map_err(|e| {
+            DesktopError::action_failed(format!("Failed writing stdin to `{cmd}`: {e}"))
+        })?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| DesktopError::action_failed(format!("Failed waiting for `{cmd}`: {e}")))?;
+    if !status.success() {
+        return Err(DesktopError::action_failed(format!(
+            "`{cmd}` exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn run_cli_output(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(cmd).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub fn check_window_alive(app: &str, window_id: i64) -> Result<(), DesktopError> {
     ensure_display_session()?;
     let _ = resolve_live_window(Some(window_id), app)?;
     Ok(())
 }
 
+fn current_session_kind() -> SessionKind {
+    let wl = std::env::var("WAYLAND_DISPLAY").ok();
+    let x11 = std::env::var("DISPLAY").ok();
+    let xdg = std::env::var("XDG_SESSION_TYPE").ok();
+    detect_session_kind(wl.as_deref(), x11.as_deref(), xdg.as_deref())
+}
+
+fn current_compositor() -> LinuxCompositor {
+    let session = current_session_kind();
+    let hypr = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    let sway = std::env::var("SWAYSOCK").ok();
+    let niri = std::env::var("NIRI_SOCKET").ok();
+    let desk = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    detect_compositor(
+        session,
+        hypr.as_deref(),
+        sway.as_deref(),
+        niri.as_deref(),
+        desk.as_deref(),
+    )
+}
+
 fn ensure_display_session() -> Result<(), DesktopError> {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if current_session_kind() == SessionKind::Headless {
         return Err(DesktopError::state_unavailable(
             "No graphical desktop session detected (DISPLAY and WAYLAND_DISPLAY are unset).",
         ));
@@ -135,11 +266,15 @@ fn ensure_display_session() -> Result<(), DesktopError> {
 }
 
 fn has_x11() -> bool {
-    std::env::var_os("DISPLAY").is_some()
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 fn has_wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
+    current_session_kind() == SessionKind::Wayland
+}
+
+fn is_wayland_session() -> bool {
+    current_session_kind() == SessionKind::Wayland
 }
 
 fn read_proc_start_time(pid: u32) -> Option<u64> {
@@ -206,13 +341,212 @@ fn get_prop_string(conn: &RustConnection, win: u32, atom: u32, ty: u32) -> Optio
     }
 }
 
+fn gnome_mutter_list_displays() -> Vec<DisplayInfo> {
+    type DbusProps = HashMap<String, OwnedValue>;
+    type MonitorMode = (String, i32, i32, f64, f64, Vec<f64>, DbusProps);
+    type MonitorSpec = (String, String, String, String);
+    type PhysicalMonitor = (MonitorSpec, Vec<MonitorMode>, DbusProps);
+    type LogicalMonitor = (i32, i32, f64, u32, bool, Vec<MonitorSpec>, DbusProps);
+    type DisplayCurrentState = (u32, Vec<PhysicalMonitor>, Vec<LogicalMonitor>, DbusProps);
+
+    let Ok(conn) = DbusConnection::session() else {
+        return Vec::new();
+    };
+    let Ok(reply) = conn.call_method(
+        Some("org.gnome.Mutter.DisplayConfig"),
+        "/org/gnome/Mutter/DisplayConfig",
+        Some("org.gnome.Mutter.DisplayConfig"),
+        "GetCurrentState",
+        &(),
+    ) else {
+        return Vec::new();
+    };
+    let Ok((_, phys_mons, log_mons, _)): Result<DisplayCurrentState, _> = reply.body().deserialize()
+    else {
+        return Vec::new();
+    };
+
+    let mut mode_by_conn: HashMap<String, (f64, f64)> = HashMap::new();
+    for ((connector, _, _, _), modes, _) in phys_mons {
+        let cur = modes
+            .iter()
+            .find(|(_, _, _, _, _, _, props)| {
+                props
+                    .get("is-current")
+                    .and_then(|v| bool::try_from(v.clone()).ok())
+                    .unwrap_or(false)
+            })
+            .or_else(|| modes.first());
+        if let Some((_, pw, ph, _, _, _, _)) = cur {
+            if *pw > 0 && *ph > 0 {
+                mode_by_conn.insert(connector, (*pw as f64, *ph as f64));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (x, y, scale, transform, is_primary, specs, _) in log_mons {
+        let connector = specs
+            .first()
+            .map(|s| s.0.clone())
+            .unwrap_or_else(|| format!("gnome-{}", out.len() + 1));
+        let Some((raw_w, raw_h)) = mode_by_conn.get(&connector).copied() else {
+            continue;
+        };
+        let rotated = matches!(transform, 1 | 3 | 5 | 7);
+        let (pw, ph) = if rotated {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
+        let s = if scale.is_finite() && scale > 0.1 {
+            scale
+        } else {
+            1.0
+        };
+        let bounds = Rect {
+            x: x as f64,
+            y: y as f64,
+            width: (pw / s).round().max(1.0),
+            height: (ph / s).round().max(1.0),
+        };
+        let dpi = (96.0 * s).round() as u32;
+        out.push(DisplayInfo {
+            id: format!("display-{}", out.len() + 1),
+            name: connector,
+            index: out.len() + 1,
+            is_primary,
+            bounds,
+            work_area: bounds,
+            dpi_x: dpi,
+            dpi_y: dpi,
+            scale_factor: s,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|d| d.is_primary) {
+        out[0].is_primary = true;
+    }
+    out
+}
+
+fn wayland_list_displays() -> Vec<DisplayInfo> {
+    let comp = current_compositor();
+    match comp {
+        LinuxCompositor::Hyprland => {
+            if let Some(s) = run_cli_output("hyprctl", &["monitors", "-j"]) {
+                let d = parse_hyprctl_monitors(&s);
+                if !d.is_empty() {
+                    return d;
+                }
+            }
+        }
+        LinuxCompositor::Sway => {
+            if let Some(s) = run_cli_output("swaymsg", &["-t", "get_outputs"]) {
+                let d = parse_sway_outputs(&s);
+                if !d.is_empty() {
+                    return d;
+                }
+            }
+        }
+        LinuxCompositor::Niri => {
+            if let Some(s) = run_cli_output("niri", &["msg", "-j", "outputs"]) {
+                let d = parse_niri_outputs(&s);
+                if !d.is_empty() {
+                    return d;
+                }
+            }
+        }
+        LinuxCompositor::Gnome => {
+            let d = gnome_mutter_list_displays();
+            if !d.is_empty() {
+                return d;
+            }
+        }
+        LinuxCompositor::Kde => {
+            if let Some(s) = run_cli_output("kscreen-doctor", &["-o"]) {
+                let d = parse_kscreen_doctor_text(&s);
+                if !d.is_empty() {
+                    return d;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(s) = run_cli_output("wlr-randr", &[]) {
+        let d = parse_wlr_randr_text(&s);
+        if !d.is_empty() {
+            return d;
+        }
+    }
+    if comp != LinuxCompositor::Gnome {
+        let d = gnome_mutter_list_displays();
+        if !d.is_empty() {
+            return d;
+        }
+    }
+    if comp != LinuxCompositor::Kde {
+        if let Some(s) = run_cli_output("kscreen-doctor", &["-o"]) {
+            let d = parse_kscreen_doctor_text(&s);
+            if !d.is_empty() {
+                return d;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 - x0 >= 32.0 && y1 - y0 >= 32.0 {
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    } else {
+        None
+    }
+}
+
 pub fn list_displays() -> Result<DisplayLayout, DesktopError> {
     ensure_display_session()?;
     let mut displays = Vec::new();
 
-    if has_x11() {
+    if is_wayland_session() {
+        displays = wayland_list_displays();
+    }
+
+    if displays.is_empty() && has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
+            let xft_dpi = get_prop_string(
+                &conn,
+                root,
+                AtomEnum::RESOURCE_MANAGER.into(),
+                AtomEnum::STRING.into(),
+            )
+            .and_then(|s| parse_xft_dpi(&s));
+            let gdk_scale = std::env::var("GDK_SCALE").ok();
+            let qt_scale = std::env::var("QT_SCALE_FACTOR").ok();
+            let scale_factor =
+                compute_x11_scale_factor(xft_dpi, gdk_scale.as_deref(), qt_scale.as_deref());
+            let dpi = (96.0 * scale_factor).round() as u32;
+            let net_workarea = intern_atom(&conn, "_NET_WORKAREA")
+                .ok()
+                .map(|a| get_prop_u32_vec(&conn, root, a, AtomEnum::CARDINAL.into()))
+                .filter(|v| v.len() >= 4)
+                .map(|v| Rect {
+                    x: v[0] as f64,
+                    y: v[1] as f64,
+                    width: v[2] as f64,
+                    height: v[3] as f64,
+                });
+
             let primary_out = conn
                 .randr_get_output_primary(root)
                 .ok()
@@ -238,16 +572,19 @@ pub fn list_displays() -> Result<DisplayLayout, DesktopError> {
                                                     width: crtc.width as f64,
                                                     height: crtc.height as f64,
                                                 };
+                                                let work_area = net_workarea
+                                                    .and_then(|wa| intersect_rect(rect, wa))
+                                                    .unwrap_or(rect);
                                                 displays.push(DisplayInfo {
                                                     id: format!("display-{}", displays.len() + 1),
                                                     name,
                                                     index: displays.len() + 1,
                                                     is_primary: out == primary_out,
                                                     bounds: rect,
-                                                    work_area: rect,
-                                                    dpi_x: 96,
-                                                    dpi_y: 96,
-                                                    scale_factor: 1.0,
+                                                    work_area,
+                                                    dpi_x: dpi,
+                                                    dpi_y: dpi,
+                                                    scale_factor,
                                                 });
                                             }
                                         }
@@ -266,16 +603,19 @@ pub fn list_displays() -> Result<DisplayLayout, DesktopError> {
                     width: scr.width_in_pixels as f64,
                     height: scr.height_in_pixels as f64,
                 };
+                let work_area = net_workarea
+                    .and_then(|wa| intersect_rect(rect, wa))
+                    .unwrap_or(rect);
                 displays.push(DisplayInfo {
                     id: "display-1".into(),
                     name: "X11-root".into(),
                     index: 1,
                     is_primary: true,
                     bounds: rect,
-                    work_area: rect,
-                    dpi_x: 96,
-                    dpi_y: 96,
-                    scale_factor: 1.0,
+                    work_area,
+                    dpi_x: dpi,
+                    dpi_y: dpi,
+                    scale_factor,
                 });
             }
         }
@@ -396,9 +736,9 @@ fn resolve_display_id<'a>(
         .ok_or_else(|| DesktopError::invalid_args(format!("Display `{query}` not found")))
 }
 
-fn assign_display(bounds: Rect, layout: &DisplayLayout) -> Option<String> {
+fn assign_display_info(bounds: Rect, layout: &DisplayLayout) -> (Option<String>, Option<f64>) {
     let (cx, cy) = bounds.center();
-    layout
+    let hit = layout
         .displays
         .iter()
         .find(|d| {
@@ -407,22 +747,52 @@ fn assign_display(bounds: Rect, layout: &DisplayLayout) -> Option<String> {
                 && cy >= d.bounds.y
                 && cy < d.bounds.y + d.bounds.height
         })
-        .or_else(|| layout.displays.first())
-        .map(|d| d.id.clone())
+        .or_else(|| layout.displays.first());
+    match hit {
+        Some(d) => (Some(d.id.clone()), Some(d.scale_factor)),
+        None => (None, Some(1.0)),
+    }
 }
 
-fn x11_list_windows() -> Result<Vec<WindowInfo>, DesktopError> {
+fn x11_list_windows(layout: &DisplayLayout) -> Result<Vec<WindowInfo>, DesktopError> {
     let (conn, screen_num) = x11_connect()?;
     let root = conn.setup().roots[screen_num].root;
-    let layout = list_displays()?;
 
+    let atom_stacking = intern_atom(&conn, "_NET_CLIENT_LIST_STACKING")?;
     let atom_client_list = intern_atom(&conn, "_NET_CLIENT_LIST")?;
     let atom_active = intern_atom(&conn, "_NET_ACTIVE_WINDOW")?;
     let atom_pid = intern_atom(&conn, "_NET_WM_PID")?;
     let atom_net_name = intern_atom(&conn, "_NET_WM_NAME")?;
     let atom_utf8 = intern_atom(&conn, "UTF8_STRING")?;
+    let atom_wm_state = intern_atom(&conn, "_NET_WM_STATE").ok();
+    let atom_hidden = intern_atom(&conn, "_NET_WM_STATE_HIDDEN").ok();
+    let atom_max_v = intern_atom(&conn, "_NET_WM_STATE_MAXIMIZED_VERT").ok();
+    let atom_max_h = intern_atom(&conn, "_NET_WM_STATE_MAXIMIZED_HORZ").ok();
+    let atom_fullscreen = intern_atom(&conn, "_NET_WM_STATE_FULLSCREEN").ok();
+    let atom_win_type = intern_atom(&conn, "_NET_WM_WINDOW_TYPE").ok();
+    let atom_current_desktop = intern_atom(&conn, "_NET_CURRENT_DESKTOP").ok();
+    let atom_wm_desktop = intern_atom(&conn, "_NET_WM_DESKTOP").ok();
+    let current_desktop = atom_current_desktop.and_then(|a| {
+        get_prop_u32_vec(&conn, root, a, AtomEnum::CARDINAL.into())
+            .first()
+            .copied()
+    });
+    let popup_type_atoms: Vec<u32> = [
+        "_NET_WM_WINDOW_TYPE_DIALOG",
+        "_NET_WM_WINDOW_TYPE_UTILITY",
+        "_NET_WM_WINDOW_TYPE_MENU",
+        "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+        "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+    ]
+    .iter()
+    .filter_map(|name| intern_atom(&conn, name).ok())
+    .collect();
 
-    let mut wins_ids = get_prop_u32_vec(&conn, root, atom_client_list, AtomEnum::WINDOW.into());
+    // Prefer _NET_CLIENT_LIST_STACKING (bottom-to-top Z-order) so `.rev()` gives exact topmost hit.
+    let mut wins_ids = get_prop_u32_vec(&conn, root, atom_stacking, AtomEnum::WINDOW.into());
+    if wins_ids.is_empty() {
+        wins_ids = get_prop_u32_vec(&conn, root, atom_client_list, AtomEnum::WINDOW.into());
+    }
     if wins_ids.is_empty() {
         if let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) {
             wins_ids = tree.children;
@@ -462,12 +832,37 @@ fn x11_list_windows() -> Result<Vec<WindowInfo>, DesktopError> {
                 .map(|raw| raw.replace('\0', " ").trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| read_proc_exe(pid));
+        let states = atom_wm_state
+            .map(|a| get_prop_u32_vec(&conn, wid, a, AtomEnum::ATOM.into()))
+            .unwrap_or_default();
+        let win_desktop = atom_wm_desktop.and_then(|a| {
+            get_prop_u32_vec(&conn, wid, a, AtomEnum::CARDINAL.into())
+                .first()
+                .copied()
+        });
+        let on_other_desktop = !is_window_on_current_x11_desktop(win_desktop, current_desktop);
+        let is_minimized = atom_hidden.is_some_and(|a| states.contains(&a)) || on_other_desktop;
+        let is_maximized = (atom_max_v.is_some_and(|a| states.contains(&a))
+            && atom_max_h.is_some_and(|a| states.contains(&a)))
+            || atom_fullscreen.is_some_and(|a| states.contains(&a));
+        let wtypes = atom_win_type
+            .map(|a| get_prop_u32_vec(&conn, wid, a, AtomEnum::ATOM.into()))
+            .unwrap_or_default();
+        let has_transient = !get_prop_u32_vec(
+            &conn,
+            wid,
+            AtomEnum::WM_TRANSIENT_FOR.into(),
+            AtomEnum::WINDOW.into(),
+        )
+        .is_empty();
+        let is_popup = has_transient || wtypes.iter().any(|t| popup_type_atoms.contains(t));
         let bounds = Rect {
             x: ax,
             y: ay,
             width: geom.width as f64,
             height: geom.height as f64,
         };
+        let (display_id, scale_factor) = assign_display_info(bounds, layout);
         out.push(WindowInfo {
             window_id: wid as i64,
             pid,
@@ -475,31 +870,113 @@ fn x11_list_windows() -> Result<Vec<WindowInfo>, DesktopError> {
             class_name,
             bounds,
             is_focused: wid == active_id,
-            is_minimized: false,
-            is_maximized: false,
-            is_popup: false,
-            display_id: assign_display(bounds, &layout),
-            scale_factor: Some(1.0),
+            is_minimized,
+            is_maximized,
+            is_popup,
+            is_elevated: is_process_root(pid),
+            display_id,
+            scale_factor,
         });
     }
     Ok(out)
 }
 
+fn wayland_list_windows(layout: &DisplayLayout) -> Vec<WindowInfo> {
+    let comp = current_compositor();
+    match comp {
+        LinuxCompositor::Hyprland => {
+            if let Some(s) = run_cli_output("hyprctl", &["clients", "-j"]) {
+                let w = parse_hyprctl_clients(&s, layout, &is_process_root);
+                if !w.is_empty() {
+                    return w;
+                }
+            }
+        }
+        LinuxCompositor::Sway => {
+            if let Some(s) = run_cli_output("swaymsg", &["-t", "get_tree"]) {
+                let w = parse_sway_tree_windows(&s, layout, &is_process_root);
+                if !w.is_empty() {
+                    return w;
+                }
+            }
+        }
+        LinuxCompositor::Niri => {
+            if let Some(s) = run_cli_output("niri", &["msg", "-j", "windows"]) {
+                let w = parse_niri_windows(&s, layout, &is_process_root);
+                if !w.is_empty() {
+                    return w;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Universal pure-Rust Wayland window discovery via AT-SPI2 (GNOME, KDE, COSMIC, labwc).
+    if let Ok((wins, frames)) = with_atspi_source(|src| {
+        Ok(enumerate_atspi_windows(
+            src,
+            layout,
+            &read_proc_exe,
+            &is_process_root,
+        ))
+    }) {
+        store_atspi_window_frames(frames);
+        if !wins.is_empty() {
+            return wins;
+        }
+    }
+    // wlroots foreign-toplevel fallback (labwc, Wayfire, River, Raspberry Pi OS Wayland).
+    if let Some(s) = run_cli_output("wlrctl", &["toplevel", "list"]) {
+        let w = parse_wlrctl_toplevel_list(&s, layout);
+        if !w.is_empty() {
+            return w;
+        }
+    }
+    Vec::new()
+}
+
 fn parse_wmctrl_windows() -> Result<Vec<WindowInfo>, DesktopError> {
+    let layout = list_displays()?;
+    if is_wayland_session() {
+        let wl_wins = wayland_list_windows(&layout);
+        if !wl_wins.is_empty() {
+            if has_x11() {
+                if let Ok(x_wins) = x11_list_windows(&layout) {
+                    return Ok(merge_linux_windows(wl_wins, x_wins));
+                }
+            }
+            return Ok(wl_wins);
+        }
+    }
     if has_x11() {
-        if let Ok(wins) = x11_list_windows() {
+        if let Ok(wins) = x11_list_windows(&layout) {
             if !wins.is_empty() {
                 return Ok(wins);
             }
         }
     }
-    let layout = list_displays()?;
+    // Last-resort pure-Rust AT-SPI2 enumeration (works even without wmctrl or X11 EWMH).
+    if !is_wayland_session() {
+        if let Ok((wins, frames)) = with_atspi_source(|src| {
+            Ok(enumerate_atspi_windows(
+                src,
+                &layout,
+                &read_proc_exe,
+                &is_process_root,
+            ))
+        }) {
+            store_atspi_window_frames(frames);
+            if !wins.is_empty() {
+                return Ok(wins);
+            }
+        }
+    }
     let out = Command::new("wmctrl")
         .args(["-l", "-p", "-G"])
         .output()
         .map_err(|_| {
             DesktopError::not_supported(
-                "No X11 connection or `wmctrl` available for window enumeration on Linux",
+                "No Wayland compositor IPC, AT-SPI2, X11 connection, or `wmctrl` available for window enumeration on Linux",
             )
         })?;
     if !out.status.success() {
@@ -526,6 +1003,7 @@ fn parse_wmctrl_windows() -> Result<Vec<WindowInfo>, DesktopError> {
             width,
             height,
         };
+        let (display_id, scale_factor) = assign_display_info(bounds, &layout);
         wins.push(WindowInfo {
             window_id: wid,
             pid,
@@ -536,14 +1014,22 @@ fn parse_wmctrl_windows() -> Result<Vec<WindowInfo>, DesktopError> {
             is_minimized: false,
             is_maximized: false,
             is_popup: false,
-            display_id: assign_display(bounds, &layout),
-            scale_factor: Some(1.0),
+            is_elevated: is_process_root(pid),
+            display_id,
+            scale_factor,
         });
     }
     Ok(wins)
 }
 
 fn active_window_id() -> Option<i64> {
+    if is_wayland_session() {
+        if let Ok(layout) = list_displays() {
+            if let Some(w) = wayland_list_windows(&layout).into_iter().find(|w| w.is_focused) {
+                return Some(w.window_id);
+            }
+        }
+    }
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
@@ -598,8 +1084,74 @@ fn resolve_live_window(window_id: Option<i64>, app: &str) -> Result<WindowInfo, 
     Ok(matched.remove(0).1)
 }
 
+struct CachedAtspiItem {
+    name: String,
+    description: String,
+    role: u32,
+    states: Vec<u32>,
+    interfaces: Vec<String>,
+}
+
+type RawAtspiCacheItem = (
+    (String, OwnedObjectPath), // obj
+    (String, OwnedObjectPath), // app
+    (String, OwnedObjectPath), // parent
+    i32,                       // index_in_parent
+    i32,                       // child_count
+    Vec<String>,               // interfaces
+    String,                    // name
+    u32,                       // role
+    String,                    // description
+    Vec<u32>,                  // states
+);
+
+type LegacyRawAtspiCacheItem = (
+    (String, OwnedObjectPath),      // obj
+    (String, OwnedObjectPath),      // app
+    (String, OwnedObjectPath),      // parent
+    Vec<(String, OwnedObjectPath)>, // children
+    Vec<String>,                    // interfaces
+    String,                         // name
+    u32,                            // role
+    String,                         // description
+    Vec<u32>,                       // states
+);
+
 struct DbusAtspiSource {
     conn: DbusConnection,
+    pid_cache: HashMap<String, Option<u32>>,
+    item_cache: HashMap<ObjRef, CachedAtspiItem>,
+    children_cache: HashMap<ObjRef, Vec<ObjRef>>,
+}
+
+/// Runs an AT-SPI2 operation using a thread-local cached D-Bus connection with automatic
+/// reconnect on transport error and fresh per-call tree caches.
+fn with_atspi_source<T, F>(mut f: F) -> Result<T, String>
+where
+    F: FnMut(&mut DbusAtspiSource) -> Result<T, String>,
+{
+    TLS_ATSPI.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(DbusAtspiSource::connect()?);
+        }
+        if let Some(src) = slot.as_mut() {
+            src.clear_caches();
+            match f(src) {
+                Ok(v) => return Ok(v),
+                Err(_) => {
+                    // Reconnect once in case the AT-SPI2 bus restarted or timed out.
+                    *slot = None;
+                }
+            }
+        }
+        let mut fresh = DbusAtspiSource::connect()?;
+        let res = f(&mut fresh);
+        if res.is_ok() {
+            *slot = Some(fresh);
+        }
+        res
+    })
 }
 
 impl DbusAtspiSource {
@@ -632,7 +1184,18 @@ impl DbusAtspiSource {
         } else {
             session
         };
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            pid_cache: HashMap::new(),
+            item_cache: HashMap::new(),
+            children_cache: HashMap::new(),
+        })
+    }
+
+    fn clear_caches(&mut self) {
+        self.pid_cache.clear();
+        self.item_cache.clear();
+        self.children_cache.clear();
     }
 
     fn call<B, R>(
@@ -690,18 +1253,167 @@ impl AtspiSource for DbusAtspiSource {
     }
 
     fn pid(&mut self, bus: &str) -> Option<u32> {
-        self.call::<_, u32>(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "GetConnectionUnixProcessID",
-            &(bus,),
-        )
-        .ok()
+        if let Some(&cached) = self.pid_cache.get(bus) {
+            return cached;
+        }
+        let pid = self
+            .call::<_, u32>(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                &(bus,),
+            )
+            .ok();
+        self.pid_cache.insert(bus.to_string(), pid);
+        pid
+    }
+
+    fn prefetch_app(&mut self, bus: &str) {
+        let Ok(reply) = self.conn.call_method(
+            Some(bus),
+            "/org/a11y/atspi/cache",
+            Some("org.a11y.atspi.Cache"),
+            "GetItems",
+            &(),
+        ) else {
+            return;
+        };
+        if let Ok(items) = reply.body().deserialize::<Vec<RawAtspiCacheItem>>() {
+            if items.is_empty() {
+                return;
+            }
+            let mut expected_counts: HashMap<ObjRef, i32> = HashMap::new();
+            let mut grouped: HashMap<ObjRef, Vec<(i32, ObjRef)>> = HashMap::new();
+            for (
+                (obj_bus, obj_path),
+                _app_ref,
+                (par_bus, par_path),
+                idx_in_parent,
+                child_count,
+                interfaces,
+                name,
+                role,
+                description,
+                states,
+            ) in items
+            {
+                let obj = ObjRef {
+                    bus: obj_bus,
+                    path: obj_path.to_string(),
+                };
+                expected_counts.insert(obj.clone(), child_count);
+                let par_p = par_path.to_string();
+                if !par_bus.is_empty() && !par_p.is_empty() && par_p != "/org/a11y/atspi/null" {
+                    let par = ObjRef {
+                        bus: par_bus,
+                        path: par_p,
+                    };
+                    grouped
+                        .entry(par)
+                        .or_default()
+                        .push((idx_in_parent, obj.clone()));
+                }
+                self.item_cache.insert(
+                    obj,
+                    CachedAtspiItem {
+                        name,
+                        description,
+                        role,
+                        states,
+                        interfaces,
+                    },
+                );
+            }
+            for (par, count) in expected_counts {
+                if count == 0 {
+                    self.children_cache.insert(par, Vec::new());
+                } else if count > 0 {
+                    if let Some(mut kids) = grouped.remove(&par) {
+                        if kids.len() == count as usize {
+                            kids.sort_by_key(|(idx, _)| *idx);
+                            self.children_cache
+                                .insert(par, kids.into_iter().map(|(_, o)| o).collect());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // Fallback for older AT-SPI2 LegacyCache signature `a((so)(so)(so)a(so)assusau)`.
+        if let Ok(items) = reply.body().deserialize::<Vec<LegacyRawAtspiCacheItem>>() {
+            for (
+                (obj_bus, obj_path),
+                _app_ref,
+                _parent_ref,
+                children,
+                interfaces,
+                name,
+                role,
+                description,
+                states,
+            ) in items
+            {
+                let obj = ObjRef {
+                    bus: obj_bus,
+                    path: obj_path.to_string(),
+                };
+                let kids: Vec<ObjRef> = children
+                    .into_iter()
+                    .map(|(b, p)| ObjRef {
+                        bus: b,
+                        path: p.to_string(),
+                    })
+                    .collect();
+                self.children_cache.insert(obj.clone(), kids);
+                self.item_cache.insert(
+                    obj,
+                    CachedAtspiItem {
+                        name,
+                        description,
+                        role,
+                        states,
+                        interfaces,
+                    },
+                );
+            }
+        }
     }
 
     fn info(&mut self, obj: &ObjRef) -> Result<AtspiNodeInfo, String> {
         let (b, p) = (obj.bus.as_str(), obj.path.as_str());
+        if let Some(cached) = self.item_cache.get(obj) {
+            let role = cached.role;
+            let role_name = role_name_from_id(role).to_string();
+            let name = cached.name.clone();
+            let description = cached.description.clone();
+            let states = cached.states.clone();
+            let interfaces = cached.interfaces.clone();
+            let is_showing =
+                crate::atspi_core::has_state(&states, crate::atspi_core::state::SHOWING);
+            let extents = if is_showing && interfaces.iter().any(|i| i.ends_with("Component")) {
+                self.call::<_, (i32, i32, i32, i32)>(
+                    b,
+                    p,
+                    "org.a11y.atspi.Component",
+                    "GetExtents",
+                    &(0u32,),
+                )
+                .ok()
+                .map(|(x, y, w, h)| [x, y, w, h])
+            } else {
+                None
+            };
+            return Ok(AtspiNodeInfo {
+                role,
+                role_name,
+                name,
+                description,
+                states,
+                interfaces,
+                extents,
+            });
+        }
         let name: String = self.prop(b, p, "org.a11y.atspi.Accessible", "Name").unwrap_or_default();
         let description: String = self
             .prop(b, p, "org.a11y.atspi.Accessible", "Description")
@@ -717,7 +1429,8 @@ impl AtspiSource for DbusAtspiSource {
             .call(b, p, "org.a11y.atspi.Accessible", "GetInterfaces", &())
             .unwrap_or_default();
 
-        let extents = if interfaces.iter().any(|i| i.ends_with("Component")) {
+        let is_showing = crate::atspi_core::has_state(&states, crate::atspi_core::state::SHOWING);
+        let extents = if is_showing && interfaces.iter().any(|i| i.ends_with("Component")) {
             self.call::<_, (i32, i32, i32, i32)>(b, p, "org.a11y.atspi.Component", "GetExtents", &(0u32,))
                 .ok()
                 .map(|(x, y, w, h)| [x, y, w, h])
@@ -737,6 +1450,9 @@ impl AtspiSource for DbusAtspiSource {
     }
 
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String> {
+        if let Some(kids) = self.children_cache.get(obj) {
+            return Ok(kids.clone());
+        }
         let kids: Vec<(String, OwnedObjectPath)> = self.call(
             &obj.bus,
             &obj.path,
@@ -855,6 +1571,38 @@ impl AtspiSource for DbusAtspiSource {
         ) {
             return Ok(());
         }
+        // Fallback for Chromium/Electron/Firefox/Qt6 inputs where SetTextContents returns false
+        // or is unimplemented, but DeleteText + InsertText works reliably.
+        let existing_len: i32 = self
+            .prop(&obj.bus, &obj.path, "org.a11y.atspi.Text", "CharacterCount")
+            .unwrap_or(0);
+        let deleted_ok = if existing_len > 0 {
+            self.call::<_, bool>(
+                &obj.bus,
+                &obj.path,
+                "org.a11y.atspi.EditableText",
+                "DeleteText",
+                &(0i32, existing_len),
+            )
+            .unwrap_or(false)
+        } else {
+            true
+        };
+        if value.is_empty() && existing_len > 0 && deleted_ok {
+            return Ok(());
+        }
+        if !value.is_empty() {
+            let char_len = value.chars().count().min(i32::MAX as usize) as i32;
+            if let Ok(true) = self.call::<_, bool>(
+                &obj.bus,
+                &obj.path,
+                "org.a11y.atspi.EditableText",
+                "InsertText",
+                &(0i32, value, char_len),
+            ) {
+                return Ok(());
+            }
+        }
         if let Ok(num) = value.trim().parse::<f64>() {
             if num.is_finite()
                 && self
@@ -871,6 +1619,207 @@ impl AtspiSource for DbusAtspiSource {
             }
         }
         Err("Element does not support AT-SPI EditableText or Value".into())
+    }
+
+    fn insert_text_at_caret(&mut self, obj: &ObjRef, text: &str) -> Result<(), String> {
+        let pos: i32 = self
+            .prop(&obj.bus, &obj.path, "org.a11y.atspi.Text", "CaretOffset")
+            .or_else(|_| self.prop(&obj.bus, &obj.path, "org.a11y.atspi.Text", "CharacterCount"))
+            .unwrap_or(0)
+            .max(0);
+        let char_len = text.chars().count().min(i32::MAX as usize) as i32;
+        let ok: bool = self.call(
+            &obj.bus,
+            &obj.path,
+            "org.a11y.atspi.EditableText",
+            "InsertText",
+            &(pos, text, char_len),
+        )?;
+        if ok {
+            Ok(())
+        } else {
+            Err("AT-SPI EditableText.InsertText returned false".into())
+        }
+    }
+
+    fn caret_rect(&mut self, obj: &ObjRef) -> Option<Rect> {
+        let offset: i32 = self
+            .prop(&obj.bus, &obj.path, "org.a11y.atspi.Text", "CaretOffset")
+            .ok()?;
+        if offset < 0 {
+            return None;
+        }
+        if let Ok((x, y, w, h)) = self.call::<_, (i32, i32, i32, i32)>(
+            &obj.bus,
+            &obj.path,
+            "org.a11y.atspi.Text",
+            "GetCharacterExtents",
+            &(offset, 0u32), // ATSPI_COORD_TYPE_SCREEN = 0
+        ) {
+            if h > 0 && (x != 0 || y != 0 || w > 0) {
+                return Some(Rect {
+                    x: x as f64,
+                    y: y as f64,
+                    width: w.max(2) as f64,
+                    height: h as f64,
+                });
+            }
+        }
+        // End-of-line caret: query previous character and place caret at its right edge.
+        if offset > 0 {
+            if let Ok((x, y, w, h)) = self.call::<_, (i32, i32, i32, i32)>(
+                &obj.bus,
+                &obj.path,
+                "org.a11y.atspi.Text",
+                "GetCharacterExtents",
+                &(offset - 1, 0u32),
+            ) {
+                if h > 0 && w > 0 {
+                    return Some(Rect {
+                        x: (x + w) as f64,
+                        y: y as f64,
+                        width: 2.0,
+                        height: h as f64,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn select_item(&mut self, obj: &ObjRef) -> Result<(), String> {
+        let v: OwnedValue = self.call(
+            &obj.bus,
+            &obj.path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &("org.a11y.atspi.Accessible", "Parent"),
+        )?;
+        let st = zbus::zvariant::Structure::try_from(v)
+            .map_err(|e| format!("AT-SPI Parent decode failed: {e}"))?;
+        let fields = st.fields();
+        if fields.len() < 2 {
+            return Err("AT-SPI Parent reference incomplete".into());
+        }
+        let par_bus = match &fields[0] {
+            ZValue::Str(s) => s.to_string(),
+            _ => return Err("AT-SPI Parent bus is not a string".into()),
+        };
+        let par_path = match &fields[1] {
+            ZValue::ObjectPath(p) => p.to_string(),
+            _ => return Err("AT-SPI Parent path is not an object path".into()),
+        };
+        if par_bus.is_empty() || par_path.is_empty() || par_path == "/org/a11y/atspi/null" {
+            return Err("AT-SPI Parent is null".into());
+        }
+        let idx: i32 = self.call(
+            &obj.bus,
+            &obj.path,
+            "org.a11y.atspi.Accessible",
+            "GetIndexInParent",
+            &(),
+        )?;
+        if idx < 0 {
+            return Err("AT-SPI GetIndexInParent returned negative index".into());
+        }
+        let ok: bool = self.call(
+            &par_bus,
+            &par_path,
+            "org.a11y.atspi.Selection",
+            "SelectChild",
+            &(idx,),
+        )?;
+        if ok {
+            Ok(())
+        } else {
+            Err("AT-SPI Selection.SelectChild returned false".into())
+        }
+    }
+
+    fn scroll_into_view(&mut self, obj: &ObjRef) -> Result<(), String> {
+        let ok: bool = self.call(
+            &obj.bus,
+            &obj.path,
+            "org.a11y.atspi.Component",
+            "ScrollTo",
+            &(0u32,), // ATSPI_SCROLL_ANYWHERE
+        )?;
+        if ok {
+            Ok(())
+        } else {
+            Err("AT-SPI Component.ScrollTo returned false".into())
+        }
+    }
+
+    fn step_value(&mut self, obj: &ObjRef, increment: bool) -> Result<(), String> {
+        let cur: f64 = self.prop(&obj.bus, &obj.path, "org.a11y.atspi.Value", "CurrentValue")?;
+        let step = self
+            .prop::<f64>(&obj.bus, &obj.path, "org.a11y.atspi.Value", "MinimumIncrement")
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let min_v = self
+            .prop::<f64>(&obj.bus, &obj.path, "org.a11y.atspi.Value", "MinimumValue")
+            .ok();
+        let max_v = self
+            .prop::<f64>(&obj.bus, &obj.path, "org.a11y.atspi.Value", "MaximumValue")
+            .ok();
+        let mut next = if increment { cur + step } else { cur - step };
+        if let Some(lo) = min_v.filter(|v| v.is_finite()) {
+            next = next.max(lo);
+        }
+        if let Some(hi) = max_v.filter(|v| v.is_finite()) {
+            next = next.min(hi);
+        }
+        self.call::<_, ()>(
+            &obj.bus,
+            &obj.path,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            &("org.a11y.atspi.Value", "CurrentValue", ZValue::from(next)),
+        )
+    }
+
+    fn selected_text(&mut self, obj: &ObjRef, max: i32) -> Option<String> {
+        let n: i32 = self
+            .call(&obj.bus, &obj.path, "org.a11y.atspi.Text", "GetNSelections", &())
+            .ok()?;
+        if n <= 0 {
+            return None;
+        }
+        let (start, end): (i32, i32) = self
+            .call(&obj.bus, &obj.path, "org.a11y.atspi.Text", "GetSelection", &(0i32,))
+            .ok()?;
+        if end <= start {
+            return None;
+        }
+        let clamped_end = end.min(start.saturating_add(max.max(1)));
+        self.call::<_, String>(
+            &obj.bus,
+            &obj.path,
+            "org.a11y.atspi.Text",
+            "GetText",
+            &(start, clamped_end),
+        )
+        .ok()
+    }
+
+    fn accessible_at_point(&mut self, obj: &ObjRef, x: i32, y: i32) -> Option<ObjRef> {
+        let (bus, path): (String, OwnedObjectPath) = self
+            .call(
+                &obj.bus,
+                &obj.path,
+                "org.a11y.atspi.Component",
+                "GetAccessibleAtPoint",
+                &(x, y, 0u32), // ATSPI_COORD_TYPE_SCREEN = 0
+            )
+            .ok()?;
+        let p = path.to_string();
+        if bus.is_empty() || p.is_empty() || p == "/org/a11y/atspi/null" {
+            None
+        } else {
+            Some(ObjRef { bus, path: p })
+        }
     }
 }
 
@@ -1002,6 +1951,261 @@ fn wayland_portal_screenshot_rgba() -> Result<(Vec<u8>, u32, u32), DesktopError>
     Ok((rgba, info.width, info.height))
 }
 
+fn decode_png_bytes_to_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), DesktopError> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| DesktopError::state_unavailable(format!("PNG header decode failed: {e}")))?;
+    let buf_size = reader.output_buffer_size().ok_or_else(|| {
+        DesktopError::state_unavailable("PNG dimensions overflow buffer size")
+    })?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| DesktopError::state_unavailable(format!("PNG frame decode failed: {e}")))?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(
+                (info.width as usize)
+                    .saturating_mul(info.height as usize)
+                    .saturating_mul(4),
+            );
+            for c in buf[..info.buffer_size()].as_chunks::<3>().0 {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            out
+        }
+        other => {
+            return Err(DesktopError::state_unavailable(format!(
+                "Unsupported PNG color type: {other:?}"
+            )));
+        }
+    };
+    Ok((rgba, info.width, info.height))
+}
+
+/// Fast Wayland capture for wlroots compositors (Sway, Hyprland, River, Wayfire) via `grim`
+/// writing directly to stdout with zero interactive dialogs or temp files.
+fn wayland_grim_screenshot_rgba(bounds: Option<Rect>) -> Result<(Vec<u8>, u32, u32), DesktopError> {
+    let mut cmd = Command::new("grim");
+    if let Some(b) = bounds {
+        if b.width >= MIN_SCREENSHOT_DIM as f64 && b.height >= MIN_SCREENSHOT_DIM as f64 {
+            let geom = format!(
+                "{},{} {}x{}",
+                b.x.round() as i32,
+                b.y.round() as i32,
+                b.width.round() as u32,
+                b.height.round() as u32
+            );
+            cmd.args(["-g", &geom]);
+        }
+    }
+    cmd.arg("-");
+    let out = cmd
+        .output()
+        .map_err(|e| DesktopError::not_supported(format!("`grim` unavailable: {e}")))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(DesktopError::state_unavailable("`grim` capture failed"));
+    }
+    decode_png_bytes_to_rgba(&out.stdout)
+}
+
+fn x11_capture_window_composite(xid: u32, w: u16, h: u16) -> Result<(Vec<u8>, u32, u32), DesktopError> {
+    let (conn, _) = x11_connect()?;
+    conn.composite_query_version(0, 4)
+        .map_err(|e| DesktopError::state_unavailable(format!("XComposite query failed: {e}")))?
+        .reply()
+        .map_err(|e| DesktopError::state_unavailable(format!("XComposite reply failed: {e}")))?;
+    let _ = conn.composite_redirect_window(xid, composite::Redirect::AUTOMATIC);
+    let pixmap = conn
+        .generate_id()
+        .map_err(|e| DesktopError::state_unavailable(format!("X11 generate_id failed: {e}")))?;
+    conn.composite_name_window_pixmap(xid, pixmap)
+        .map_err(|e| DesktopError::state_unavailable(format!("XComposite name_pixmap failed: {e}")))?;
+    let _ = conn.flush();
+    struct PixmapGuard<'a>(&'a RustConnection, u32);
+    impl Drop for PixmapGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.free_pixmap(self.1);
+            let _ = self.0.flush();
+        }
+    }
+    let _guard = PixmapGuard(&conn, pixmap);
+    let reply = conn
+        .get_image(X11ImageFormat::Z_PIXMAP, pixmap, 0, 0, w, h, u32::MAX)
+        .map_err(|e| DesktopError::state_unavailable(format!("XComposite get_image failed: {e}")))?
+        .reply()
+        .map_err(|e| DesktopError::state_unavailable(format!("XComposite reply failed: {e}")))?;
+    let expected = (w as usize) * (h as usize) * 4;
+    if reply.data.len() >= expected {
+        let mut bgra = reply.data[..expected].to_vec();
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        return Ok((bgra, w as u32, h as u32));
+    }
+    Err(DesktopError::state_unavailable(
+        "XComposite get_image returned unexpected pixel depth",
+    ))
+}
+
+fn x11_capture_bgra_clamped(
+    bounds: Rect,
+    drawable_override: Option<u32>,
+) -> Result<(Vec<u8>, u32, u32, f64, f64), DesktopError> {
+    if let Some(xid) = drawable_override {
+        let w = bounds.width.round().clamp(1.0, u16::MAX as f64) as u16;
+        let h = bounds.height.round().clamp(1.0, u16::MAX as f64) as u16;
+        // Prefer XComposite off-screen window pixmap so occluded X11 windows capture cleanly.
+        if let Ok((bgra, bw, bh)) = x11_capture_window_composite(xid, w, h) {
+            return Ok((bgra, bw, bh, 0.0, 0.0));
+        }
+        let (bgra, bw, bh) = x11_capture_bgra(0, 0, w, h, Some(xid))?;
+        return Ok((bgra, bw, bh, 0.0, 0.0));
+    }
+    let (conn, screen_num) = x11_connect()?;
+    let scr = &conn.setup().roots[screen_num];
+    let (cx, cy, cw, ch, ox, oy) = clamp_x11_capture_rect(
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        scr.width_in_pixels,
+        scr.height_in_pixels,
+    )
+    .ok_or_else(|| {
+        DesktopError::state_unavailable("Target window is completely outside the X11 root screen")
+    })?;
+    let (bgra, bw, bh) = x11_capture_bgra(cx, cy, cw, ch, None)?;
+    Ok((bgra, bw, bh, ox, oy))
+}
+
+fn run_temp_png_capture(cmd: &str, args: &[&str], tmp: &std::path::Path) -> Result<(Vec<u8>, u32, u32), DesktopError> {
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = RemoveOnDrop(tmp.to_path_buf());
+    let status = Command::new(cmd)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| DesktopError::not_supported(format!("`{cmd}` unavailable: {e}")))?;
+    if !status.success() {
+        return Err(DesktopError::state_unavailable(format!(
+            "`{cmd}` capture failed with {status}"
+        )));
+    }
+    let bytes = std::fs::read(tmp)
+        .map_err(|e| DesktopError::state_unavailable(format!("Failed reading `{cmd}` PNG: {e}")))?;
+    decode_png_bytes_to_rgba(&bytes)
+}
+
+fn unique_temp_png_path(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "waystone_dp_{tag}_{}_{nanos}.png",
+        std::process::id()
+    ))
+}
+
+/// Captures a target `bounds` region on Wayland using the fastest silent backend available:
+/// `grim` (wlroots/Sway/Hyprland) -> `spectacle -b -n` (KDE) -> `gnome-screenshot` (GNOME)
+/// -> XDG Desktop Portal `Screenshot`, accurately cropping full-desktop images to `bounds`.
+fn wayland_capture_rgba_cropped(bounds: Rect) -> Result<(Vec<u8>, u32, u32), DesktopError> {
+    if let Ok(res) = wayland_grim_screenshot_rgba(Some(bounds)) {
+        return Ok(res);
+    }
+    let desktop_bounds = list_displays()
+        .map(|l| l.virtual_bounds)
+        .unwrap_or(bounds);
+    let comp = current_compositor();
+
+    let crop_full = |(rgba, rw, rh): (Vec<u8>, u32, u32)| -> (Vec<u8>, u32, u32) {
+        crop_desktop_rgba_to_bounds(&rgba, rw, rh, desktop_bounds, bounds).unwrap_or((rgba, rw, rh))
+    };
+
+    if comp == LinuxCompositor::Kde {
+        let tmp = unique_temp_png_path("spectacle");
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        if let Ok(full) = run_temp_png_capture("spectacle", &["-b", "-n", "-f", "-o", &tmp_s], &tmp)
+        {
+            return Ok(crop_full(full));
+        }
+    }
+    if comp == LinuxCompositor::Gnome {
+        let tmp = unique_temp_png_path("gnome");
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        if let Ok(full) = run_temp_png_capture("gnome-screenshot", &["-f", &tmp_s], &tmp) {
+            return Ok(crop_full(full));
+        }
+    }
+    let full = wayland_portal_screenshot_rgba()?;
+    Ok(crop_full(full))
+}
+
+fn shift_mask_rects(mask_rects: &[Rect], ox: f64, oy: f64) -> Vec<Rect> {
+    if ox.abs() < 0.5 && oy.abs() < 0.5 {
+        return mask_rects.to_vec();
+    }
+    mask_rects
+        .iter()
+        .map(|r| Rect {
+            x: r.x - ox,
+            y: r.y - oy,
+            width: r.width,
+            height: r.height,
+        })
+        .collect()
+}
+
+fn capture_region_raw_rgba(
+    bounds: Rect,
+    window_xid: Option<u32>,
+    private_window_only: bool,
+    mask_rects: &[Rect],
+) -> Result<(Vec<u8>, u32, u32), DesktopError> {
+    if is_wayland_session() {
+        if let Ok((mut rgba, rw, rh)) = wayland_capture_rgba_cropped(bounds) {
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut rgba, rw, rh, mask_rects);
+            }
+            return Ok((rgba, rw, rh));
+        }
+    }
+    if has_x11() {
+        if private_window_only {
+            if let Some(xid) = window_xid {
+                if let Ok((mut bgra, bw, bh, _, _)) = x11_capture_bgra_clamped(bounds, Some(xid)) {
+                    if !mask_rects.is_empty() {
+                        crate::image_enc::mask_password_rects(&mut bgra, bw, bh, mask_rects);
+                    }
+                    crate::image_enc::bgra_to_rgba_in_place(&mut bgra);
+                    return Ok((bgra, bw, bh));
+                }
+            }
+        }
+        if let Ok((mut bgra, bw, bh, ox, oy)) = x11_capture_bgra_clamped(bounds, None) {
+            if !mask_rects.is_empty() {
+                let shifted = shift_mask_rects(mask_rects, ox, oy);
+                crate::image_enc::mask_password_rects(&mut bgra, bw, bh, &shifted);
+            }
+            crate::image_enc::bgra_to_rgba_in_place(&mut bgra);
+            return Ok((bgra, bw, bh));
+        }
+    }
+    Err(DesktopError::not_supported(
+        "Raw pixel capture requires `grim`/`spectacle`/`gnome-screenshot`/XDG Portal on Wayland, or X11.",
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_region_encoded(
     bounds: Rect,
@@ -1013,7 +2217,20 @@ fn capture_region_encoded(
     max_bytes: usize,
     region: Option<Rect>,
     mask_rects: &[Rect],
+    som: Option<&SomOverlayContext<'_>>,
 ) -> Result<(String, ImageMeta), DesktopError> {
+    if is_wayland_session() && private_app.is_none() {
+        if let Ok((mut rgba, rw, rh)) = wayland_capture_rgba_cropped(bounds) {
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut rgba, rw, rh, mask_rects);
+            }
+            return capture_slice_to_encoded_image_with_som(
+                &rgba, rw, rh, max_edge, format, max_bytes, region, false, som,
+            )
+            .map_err(|e| DesktopError::invalid_args(e.to_string()));
+        }
+    }
+
     if has_x11() {
         if let Some(app_q) = private_app {
             let wins = list_windows(app_q, None)?;
@@ -1050,55 +2267,54 @@ fn capture_region_encoded(
             if !mask_rects.is_empty() {
                 crate::image_enc::mask_password_rects(&mut canvas, cw, ch, mask_rects);
             }
-            return capture_to_encoded_image(canvas, cw, ch, max_edge, format, max_bytes, region)
-                .map_err(|e| DesktopError::invalid_args(e.to_string()));
+            return capture_slice_to_encoded_image_with_som(
+                &canvas, cw, ch, max_edge, format, max_bytes, region, true, som,
+            )
+            .map_err(|e| DesktopError::invalid_args(e.to_string()));
         }
 
         if private_window_only {
             if let Some(xid) = window_xid {
-                let w = bounds.width.round().max(1.0) as u16;
-                let h = bounds.height.round().max(1.0) as u16;
-                if let Ok((mut bgra, bw, bh)) = x11_capture_bgra(0, 0, w, h, Some(xid)) {
+                if let Ok((mut bgra, bw, bh, _, _)) = x11_capture_bgra_clamped(bounds, Some(xid)) {
                     if !mask_rects.is_empty() {
                         crate::image_enc::mask_password_rects(&mut bgra, bw, bh, mask_rects);
                     }
-                    return capture_to_encoded_image(
-                        bgra, bw, bh, max_edge, format, max_bytes, region,
+                    return capture_slice_to_encoded_image_with_som(
+                        &bgra, bw, bh, max_edge, format, max_bytes, region, true, som,
                     )
                     .map_err(|e| DesktopError::invalid_args(e.to_string()));
                 }
             }
         }
 
-        let x = bounds.x.round() as i16;
-        let y = bounds.y.round() as i16;
-        let w = bounds.width.round().max(1.0) as u16;
-        let h = bounds.height.round().max(1.0) as u16;
-        if let Ok((mut bgra, bw, bh)) = x11_capture_bgra(x, y, w, h, None) {
+        if let Ok((mut bgra, bw, bh, ox, oy)) = x11_capture_bgra_clamped(bounds, None) {
             if !mask_rects.is_empty() {
-                crate::image_enc::mask_password_rects(&mut bgra, bw, bh, mask_rects);
+                let shifted = shift_mask_rects(mask_rects, ox, oy);
+                crate::image_enc::mask_password_rects(&mut bgra, bw, bh, &shifted);
             }
-            return capture_to_encoded_image(bgra, bw, bh, max_edge, format, max_bytes, region)
-                .map_err(|e| DesktopError::invalid_args(e.to_string()));
-        }
-    }
-
-    if has_wayland() {
-        let (mut rgba, rw, rh) = wayland_portal_screenshot_rgba()?;
-        if !mask_rects.is_empty() {
-            crate::image_enc::mask_password_rects(&mut rgba, rw, rh, mask_rects);
-        }
-        return capture_rgba_to_encoded_image(rgba, rw, rh, max_edge, format, max_bytes, region)
+            let shifted_som = som.map(|s| SomOverlayContext {
+                elements: s.elements,
+                window_bounds: s.window_bounds,
+                extra_offset_x: s.extra_offset_x + ox,
+                extra_offset_y: s.extra_offset_y + oy,
+            });
+            return capture_slice_to_encoded_image_with_som(
+                &bgra,
+                bw,
+                bh,
+                max_edge,
+                format,
+                max_bytes,
+                region,
+                true,
+                shifted_som.as_ref(),
+            )
             .map_err(|e| DesktopError::invalid_args(e.to_string()));
+        }
     }
 
-    let tmp = std::env::temp_dir().join(format!(
-        "waystone_dp_{}.png",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let tmp = unique_temp_png_path("cli");
+    let tmp_s = tmp.to_string_lossy().into_owned();
     let geom = format!(
         "{}x{}+{}+{}",
         bounds.width.round().max(MIN_SCREENSHOT_DIM as f64) as u32,
@@ -1106,61 +2322,27 @@ fn capture_region_encoded(
         bounds.x.round() as i32,
         bounds.y.round() as i32
     );
-    let ok = Command::new("maim")
-        .args(["-g", &geom, tmp.to_string_lossy().as_ref()])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        return Err(DesktopError::not_supported(
-            "Screen capture requires X11, Wayland Screenshot portal, or `maim`.",
-        ));
-    }
-    struct RemoveOnDrop(std::path::PathBuf);
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _tmp_guard = RemoveOnDrop(tmp.clone());
-    let file = std::fs::File::open(&tmp)
-        .map_err(|e| DesktopError::state_unavailable(format!("Open temp PNG failed: {e}")))?;
-    let decoder = png::Decoder::new(BufReader::new(file));
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| DesktopError::state_unavailable(format!("PNG decode failed: {e}")))?;
-    let buf_size = reader
-        .output_buffer_size()
-        .ok_or_else(|| DesktopError::state_unavailable("PNG dimensions overflow buffer size"))?;
-    let mut buf = vec![0u8; buf_size];
-    let info = reader
-        .next_frame(&mut buf)
-        .map_err(|e| DesktopError::state_unavailable(format!("PNG frame failed: {e}")))?;
-    let mut rgba = match info.color_type {
-        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width as usize).saturating_mul(info.height as usize).saturating_mul(4));
-            for c in buf[..info.buffer_size()].as_chunks::<3>().0 {
-                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-            out
-        }
-        other => {
-            return Err(DesktopError::state_unavailable(format!(
-                "Unsupported maim PNG color type: {other:?}"
-            )));
-        }
-    };
+    let captured = run_temp_png_capture("maim", &["-g", &geom, &tmp_s], &tmp).or_else(|_| {
+        let tmp2 = unique_temp_png_path("scrot");
+        let tmp2_s = tmp2.to_string_lossy().into_owned();
+        let desktop_bounds = list_displays()
+            .map(|l| l.virtual_bounds)
+            .unwrap_or(bounds);
+        run_temp_png_capture("scrot", &["-o", &tmp2_s], &tmp2).map(|(rgba, rw, rh)| {
+            crop_desktop_rgba_to_bounds(&rgba, rw, rh, desktop_bounds, bounds)
+                .unwrap_or((rgba, rw, rh))
+        })
+    });
+    let (mut rgba, rw, rh) = captured.map_err(|_| {
+        DesktopError::not_supported(
+            "Screen capture requires `grim`/`spectacle`/`gnome-screenshot`/XDG Portal on Wayland, or X11/`maim`/`scrot`.",
+        )
+    })?;
     if !mask_rects.is_empty() {
-        crate::image_enc::mask_password_rects(&mut rgba, info.width, info.height, mask_rects);
+        crate::image_enc::mask_password_rects(&mut rgba, rw, rh, mask_rects);
     }
-    capture_rgba_to_encoded_image(
-        rgba,
-        info.width,
-        info.height,
-        max_edge,
-        format,
-        max_bytes,
-        region,
+    capture_slice_to_encoded_image_with_som(
+        &rgba, rw, rh, max_edge, format, max_bytes, region, false, som,
     )
     .map_err(|e| DesktopError::invalid_args(e.to_string()))
 }
@@ -1176,11 +2358,15 @@ pub fn list_apps() -> Result<Vec<AppInfo>, DesktopError> {
             window_count: 0,
             is_foreground: false,
             is_taskbar: false,
+            is_elevated: w.is_elevated,
             bounds: Some(w.bounds),
         });
         entry.window_count += 1;
         if w.is_focused {
             entry.is_foreground = true;
+        }
+        if w.is_elevated {
+            entry.is_elevated = true;
         }
     }
     Ok(apps.into_values().collect())
@@ -1240,40 +2426,63 @@ pub fn get_app_state(
     let mut truncated_by_nodes = false;
     let mut truncated_by_depth = false;
     let mut visited_nodes = 0usize;
+    let mut focused_summary = None;
+    let mut selected_text = None;
+    let mut caret_rect = None;
     let mut notes = Vec::new();
 
     if params.include_ax {
-        match DbusAtspiSource::connect() {
-            Ok(mut src) => {
-                match walk_atspi_app_ext(
-                    &mut src,
-                    win.pid,
-                    start_time,
-                    &read_proc_start_time,
-                    win.window_id,
-                    win.bounds,
-                    params.max_tree_depth,
-                    params.max_tree_nodes,
-                    params.text_limit,
-                    params.interactive_only,
-                ) {
-                    Ok(walked) => {
-                        store_atspi_objs(win.window_id, walked.obj_by_element_id);
-                        elements = walked.elements;
-                        lines = walked.lines;
-                        visited_nodes = walked.visited;
-                        truncated_by_nodes = walked.truncated_by_nodes;
-                        truncated_by_depth = walked.truncated_by_depth;
-                        ax_included = true;
-                    }
-                    Err(e) => notes.push(format!("AT-SPI2 tree unavailable: {e}")),
+        match with_atspi_source(|src| {
+            walk_atspi_app_ext(
+                src,
+                win.pid,
+                start_time,
+                &read_proc_start_time,
+                win.window_id,
+                win.bounds,
+                params.max_tree_depth,
+                params.max_tree_nodes,
+                params.text_limit,
+                params.interactive_only,
+            )
+        }) {
+            Ok(walked) => {
+                store_atspi_objs(win.window_id, walked.obj_by_element_id);
+                elements = walked.elements;
+                lines = walked.lines;
+                visited_nodes = walked.visited;
+                truncated_by_nodes = walked.truncated_by_nodes;
+                truncated_by_depth = walked.truncated_by_depth;
+                focused_summary = walked.focused_summary;
+                selected_text = walked.selected_text;
+                caret_rect = walked.caret_rect;
+                ax_included = true;
+                if elements.is_empty() {
+                    let exe = read_proc_exe(win.pid);
+                    notes.push(atspi_empty_tree_hint(&exe, &win.class_name, &win.title));
                 }
             }
-            Err(e) => notes.push(format!("AT-SPI2 bus unavailable: {e}")),
+            Err(e) => notes.push(format!("AT-SPI2 tree unavailable: {e}")),
         }
     }
 
     let prev_cached = session.get_by_window_id(win.window_id);
+    let effective_region: Option<Rect> = if let Some(ref spec) = params.region_spec {
+        let cached_meta = spec
+            .screenshot_id
+            .as_deref()
+            .and_then(|sid| session.get_screenshot(sid))
+            .and_then(|c| c.image_meta)
+            .or_else(|| prev_cached.as_ref().and_then(|p| p.image_meta.clone()));
+        Some(resolve_region_to_local_pixels(
+            spec,
+            win.bounds,
+            cached_meta.as_deref(),
+        )?)
+    } else {
+        params.region
+    };
+
     let password_masks: Vec<Rect> = if cfg.safety_mode.is_active() {
         let src_els: &[ElementRecord] = if !elements.is_empty() {
             &elements
@@ -1297,41 +2506,124 @@ pub fn get_app_state(
         Vec::new()
     };
 
+    let want_diff_crop = params.diff_crop
+        && params.include_screenshot
+        && effective_region.is_none()
+        && params.since_image_hash.is_some();
     let mut ocr_added = false;
-    if params.include_ocr && has_x11() {
-        let x = win.bounds.x.round() as i16;
-        let y = win.bounds.y.round() as i16;
-        let w = win.bounds.width.round().max(1.0) as u16;
-        let h = win.bounds.height.round().max(1.0) as u16;
-        let cap = if params.private_window_only {
-            x11_capture_bgra(0, 0, w, h, Some(win.window_id as u32))
-        } else {
-            x11_capture_bgra(x, y, w, h, None)
-        };
-        if let Ok((mut bgra, bw, bh)) = cap {
-            if !password_masks.is_empty() {
-                crate::image_enc::mask_password_rects(&mut bgra, bw, bh, &password_masks);
+    let mut image_meta: Option<ImageMeta> = None;
+    let mut screenshot_base64: Option<String> = None;
+
+    if params.include_ocr || want_diff_crop {
+        if let Ok((rgba, rw, rh)) = capture_region_raw_rgba(
+            win.bounds,
+            Some(win.window_id as u32),
+            params.private_window_only,
+            &password_masks,
+        ) {
+            if params.include_ocr {
+                let ocr_recs = crate::ocr::recognize_text_from_rgba(
+                    &rgba,
+                    rw,
+                    rh,
+                    win.bounds,
+                    win.window_id,
+                    elements.len() + 1,
+                );
+                if !ocr_recs.is_empty() {
+                    ocr_added = true;
+                    for rec in ocr_recs {
+                        lines.push(format_element_line(1, &rec, win.bounds));
+                        elements.push(rec);
+                    }
+                }
             }
-            crate::image_enc::bgra_to_rgba_in_place(&mut bgra);
-            let ocr_recs = crate::ocr::recognize_text_from_rgba(
-                &bgra,
-                bw,
-                bh,
-                win.bounds,
-                win.window_id,
-                elements.len() + 1,
-            );
-            if !ocr_recs.is_empty() {
-                ocr_added = true;
-                for rec in ocr_recs {
-                    lines.push(format_element_line(1, &rec, win.bounds));
-                    elements.push(rec);
+            if params.include_screenshot {
+                let som_els: &[ElementRecord] = if !elements.is_empty() {
+                    &elements
+                } else if let Some(ref prev) = prev_cached {
+                    &prev.elements
+                } else {
+                    &[]
+                };
+                let som_ctx = params.som_overlay.then_some(SomOverlayContext {
+                    elements: som_els,
+                    window_bounds: win.bounds,
+                    extra_offset_x: 0.0,
+                    extra_offset_y: 0.0,
+                });
+                match capture_slice_to_encoded_image_with_som(
+                    &rgba,
+                    rw,
+                    rh,
+                    params.max_image_edge,
+                    params.image_format,
+                    params.max_image_bytes,
+                    effective_region,
+                    false,
+                    som_ctx.as_ref(),
+                ) {
+                    Ok((mut b64, mut meta)) => {
+                        if want_diff_crop {
+                            if let Some(prev_im) =
+                                prev_cached.as_ref().and_then(|p| p.image_meta.as_ref())
+                            {
+                                let (regions, ratio) = crate::image_enc::compute_changed_regions(
+                                    &prev_im.patch_grid,
+                                    &meta.patch_grid,
+                                    meta.width,
+                                    meta.height,
+                                    24,
+                                );
+                                if !regions.is_empty() && ratio < 0.75 {
+                                    if let Some(crop_r) = crate::image_enc::compute_diff_crop_rect(
+                                        &regions, &meta, rw, rh,
+                                    ) {
+                                        if let Ok((crop_b64, mut crop_meta)) =
+                                            capture_slice_to_encoded_image_with_som(
+                                                &rgba,
+                                                rw,
+                                                rh,
+                                                params.max_image_edge,
+                                                params.image_format,
+                                                params.max_image_bytes,
+                                                Some(crop_r),
+                                                false,
+                                                som_ctx.as_ref(),
+                                            )
+                                        {
+                                            crop_meta.changed_regions = regions;
+                                            crop_meta.changed_ratio = Some(ratio);
+                                            b64 = crop_b64;
+                                            meta = crop_meta;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        image_meta = Some(meta);
+                        screenshot_base64 = Some(b64);
+                    }
+                    Err(e) => notes.push(e.to_string()),
                 }
             }
         }
     }
 
-    let (image_meta, screenshot_base64) = if params.include_screenshot {
+    if params.include_screenshot && image_meta.is_none() {
+        let som_els: &[ElementRecord] = if !elements.is_empty() {
+            &elements
+        } else if let Some(ref prev) = prev_cached {
+            &prev.elements
+        } else {
+            &[]
+        };
+        let som_ctx = params.som_overlay.then_some(SomOverlayContext {
+            elements: som_els,
+            window_bounds: win.bounds,
+            extra_offset_x: 0.0,
+            extra_offset_y: 0.0,
+        });
         match capture_region_encoded(
             win.bounds,
             Some(win.window_id as u32),
@@ -1340,24 +2632,65 @@ pub fn get_app_state(
             params.max_image_edge,
             params.image_format,
             params.max_image_bytes,
-            params.region,
+            effective_region,
             &password_masks,
+            som_ctx.as_ref(),
         ) {
-            Ok((b64, meta)) => (Some(meta), Some(b64)),
-            Err(e) => {
-                notes.push(e.message);
-                (None, None)
+            Ok((b64, meta)) => {
+                image_meta = Some(meta);
+                screenshot_base64 = Some(b64);
             }
+            Err(e) => notes.push(e.message),
         }
-    } else {
-        let prev_meta = prev_cached
+    } else if !params.include_screenshot {
+        image_meta = prev_cached
             .as_ref()
             .and_then(|c| c.image_meta.as_deref().cloned());
-        (prev_meta, None)
-    };
+    }
 
-    let tree_text = lines.join("\n");
-    let tree_hash = hash_tree_text(&tree_text);
+    if let (Some(ref mut im), Some(ref prev)) = (&mut image_meta, &prev_cached) {
+        if params.since_image_hash.is_some() && im.changed_regions.is_empty() {
+            if let Some(ref prev_im) = prev.image_meta {
+                let (regions, ratio) = crate::image_enc::compute_changed_regions(
+                    &prev_im.patch_grid,
+                    &im.patch_grid,
+                    im.width,
+                    im.height,
+                    24,
+                );
+                if !regions.is_empty() {
+                    im.changed_regions = regions;
+                    im.changed_ratio = Some(ratio);
+                }
+            }
+        }
+    }
+
+    let full_tree_text = lines.join("\n");
+    let tree_hash = hash_tree_text(&full_tree_text);
+    let mut diff_only_rendered = false;
+    let tree_text = if params.diff_only && params.include_ax {
+        let baseline = prev_cached.as_ref().filter(|c| {
+            c.ax_valid
+                && !c.elements.is_empty()
+                && params
+                    .since_tree_hash
+                    .map(|req_h| c.tree_hash == req_h)
+                    .unwrap_or(true)
+        });
+        if let Some(prev) = baseline {
+            diff_only_rendered = true;
+            compute_ax_diff_tree(&prev.elements, &elements, win.bounds)
+        } else {
+            notes.push(
+                "diff_only requested without a matching cached baseline; returned full accessibility tree."
+                    .into(),
+            );
+            full_tree_text
+        }
+    } else {
+        full_tree_text
+    };
     let ax_delta_summary = if params.include_ax {
         if let Some(req_h) = params.since_tree_hash {
             if req_h == tree_hash {
@@ -1440,13 +2773,15 @@ pub fn get_app_state(
         &[exe_alias, comm_alias, win.class_name.clone()],
     );
 
+    let (cursor_pos, cursor_shape) = query_linux_cursor_info();
+
     if unchanged {
         return Ok(AppSnapshot {
             app_name: win.title.clone(),
             pid: win.pid,
             window: win,
-            focused_summary: None,
-            selected_text: None,
+            focused_summary,
+            selected_text,
             tree_text: String::new(),
             elements: Vec::new(),
             image_meta: None,
@@ -1461,9 +2796,11 @@ pub fn get_app_state(
             visited_nodes: 0,
             note: Some("State unchanged since provided hash.".into()),
             captured_at: Instant::now(),
-            cursor_pos: None,
-            cursor_shape: None,
-            caret_rect: None,
+            cursor_pos,
+            cursor_shape,
+            caret_rect,
+            diff_only_rendered: false,
+            delimit_untrusted: cfg.delimit_untrusted_content,
         });
     }
 
@@ -1471,8 +2808,8 @@ pub fn get_app_state(
         app_name: win.title.clone(),
         pid: win.pid,
         window: win,
-        focused_summary: None,
-        selected_text: None,
+        focused_summary,
+        selected_text,
         tree_text,
         elements,
         image_meta,
@@ -1491,10 +2828,50 @@ pub fn get_app_state(
             Some(notes.join(" "))
         },
         captured_at: Instant::now(),
-        cursor_pos: None,
-        cursor_shape: None,
-        caret_rect: None,
+        cursor_pos,
+        cursor_shape,
+        caret_rect,
+        diff_only_rendered,
+        delimit_untrusted: cfg.delimit_untrusted_content,
     })
+}
+
+fn query_linux_cursor_info() -> (Option<(i32, i32)>, Option<String>) {
+    if is_wayland_session() && current_compositor() == LinuxCompositor::Hyprland {
+        let pos =
+            run_cli_output("hyprctl", &["cursorpos", "-j"]).and_then(|s| parse_hyprctl_cursorpos(&s));
+        return (pos, None);
+    }
+    if has_x11() {
+        if let Ok((conn, screen_num)) = x11_connect() {
+            if conn
+                .xfixes_query_version(5, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some()
+            {
+                if let Some(reply) = conn
+                    .xfixes_get_cursor_image_and_name()
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                {
+                    let name = String::from_utf8_lossy(&reply.name);
+                    return (
+                        Some((reply.x as i32, reply.y as i32)),
+                        normalize_x11_cursor_name(&name),
+                    );
+                }
+            }
+            let root = conn.setup().roots[screen_num].root;
+            let pos = conn
+                .query_pointer(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| (r.root_x as i32, r.root_y as i32));
+            return (pos, None);
+        }
+    }
+    (None, None)
 }
 
 pub fn query_elements(
@@ -1515,6 +2892,7 @@ pub fn query_elements(
             image_format: ImageFormat::Jpeg,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             region: None,
+            region_spec: None,
             since_tree_hash: None,
             since_image_hash: None,
             only_if_changed: false,
@@ -1522,6 +2900,8 @@ pub fn query_elements(
             interactive_only: false,
             include_ocr: false,
             diff_crop: false,
+            som_overlay: false,
+            diff_only: false,
         },
         cfg,
         session,
@@ -1584,7 +2964,7 @@ fn modifier_keysyms(mods: &[Modifier]) -> Vec<u32> {
         .collect()
 }
 
-fn x11_keysym_to_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
+fn x11_keysym_to_keycode_with_shift(conn: &RustConnection, keysym: u32) -> Option<(u8, bool)> {
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
     let count = ((max_kc as u16).saturating_sub(min_kc as u16) + 1).min(u8::MAX as u16) as u8;
@@ -1593,12 +2973,64 @@ fn x11_keysym_to_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
     if per == 0 {
         return None;
     }
+    let mut shifted_fallback: Option<u8> = None;
     for (idx, chunk) in map.keysyms.chunks_exact(per).enumerate() {
-        if chunk.contains(&keysym) {
-            return u8::try_from(min_kc as usize + idx).ok();
+        let Some(kc) = u8::try_from(min_kc as usize + idx).ok() else {
+            continue;
+        };
+        if chunk.first() == Some(&keysym) {
+            return Some((kc, false));
+        }
+        if per >= 2 && chunk[1] == keysym && shifted_fallback.is_none() {
+            shifted_fallback = Some(kc);
+        } else if per >= 3 && chunk[2] == keysym {
+            return Some((kc, false));
+        } else if per >= 4 && chunk[3] == keysym && shifted_fallback.is_none() {
+            shifted_fallback = Some(kc);
         }
     }
-    None
+    shifted_fallback.map(|kc| (kc, true))
+}
+
+fn x11_keysym_to_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
+    x11_keysym_to_keycode_with_shift(conn, keysym).map(|(kc, _)| kc)
+}
+
+fn x11_xtest_type_ascii(text: &str) -> Result<(), DesktopError> {
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_graphic() || matches!(c, ' ' | '\t' | '\n' | '\r'))
+    {
+        return Err(DesktopError::not_supported(
+            "Pure-Rust X11 XTest typing supports ASCII characters; install `xdotool`, `wtype`, or `dotool` for Unicode text.",
+        ));
+    }
+    let (conn, _) = x11_connect()?;
+    for ch in text.chars() {
+        let key = match ch {
+            '\n' | '\r' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            ' ' => KeyCode::Space,
+            c => KeyCode::Char(c),
+        };
+        let keysym = to_x11_keysym_code(key).ok_or_else(|| {
+            DesktopError::not_supported(format!("No X11 keysym for character `{ch}`"))
+        })?;
+        let (kc, needs_shift) = x11_keysym_to_keycode_with_shift(&conn, keysym).ok_or_else(|| {
+            DesktopError::not_supported(format!("No X11 keycode for character `{ch}`"))
+        })?;
+        let mods = if needs_shift {
+            vec![Modifier::Shift]
+        } else {
+            Vec::new()
+        };
+        let guard = X11ModifiersGuard::press(&conn, &mods)?;
+        x11_fake_key(&conn, kc, true)?;
+        x11_fake_key(&conn, kc, false)?;
+        drop(guard);
+    }
+    let _ = conn.flush();
+    Ok(())
 }
 
 struct X11ModifiersGuard<'a> {
@@ -1653,6 +3085,458 @@ fn x11_fake_pointer(
     Ok(())
 }
 
+fn resolve_linux_ocr_target(
+    app: &str,
+    window_id: Option<i64>,
+    ocr_text: &str,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<(WindowInfo, String, Rect), DesktopError> {
+    let win = resolve_live_window(window_id, app)?;
+    check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, false)?;
+    if let Some(cached) = session.get_by_window_id(win.window_id) {
+        if let Some((lbl, rect)) = crate::ocr::find_text_target_bounds(&cached.elements, ocr_text) {
+            return Ok((win, lbl, rect));
+        }
+    }
+    let (rgba, rw, rh) = capture_region_raw_rgba(win.bounds, Some(win.window_id as u32), false, &[])?;
+    let recs = crate::ocr::recognize_text_from_rgba(&rgba, rw, rh, win.bounds, win.window_id, 1);
+    let (lbl, rect) = crate::ocr::find_text_target_bounds(&recs, ocr_text).ok_or_else(|| {
+        DesktopError::stale(format!(
+            "No visible OCR text matching `{ocr_text}` found in `{}` (install `tesseract` for Linux OCR).",
+            win.title
+        ))
+    })?;
+    Ok((win, lbl, rect))
+}
+
+fn wayland_ydotool_mousemove(sx: f64, sy: f64) -> Result<(), DesktopError> {
+    let x_s = format!("{}", sx.round() as i32);
+    let y_s = format!("{}", sy.round() as i32);
+    run_cli_tool("ydotool", &["mousemove", "--absolute", "-x", &x_s, "-y", &y_s])
+}
+
+fn wayland_ydotool_click_code(button: &str) -> &'static str {
+    match button {
+        "right" => "0xC1",
+        "middle" => "0xC2",
+        _ => "0xC0",
+    }
+}
+
+fn wayland_ydotool_key(parsed: &crate::keys::ParsedKey) -> Result<(), DesktopError> {
+    let args = format_ydotool_key_args(parsed)
+        .ok_or_else(|| DesktopError::not_supported("No Linux evdev keycode mapping for key"))?;
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("key");
+    full.extend(args.iter().map(String::as_str));
+    run_cli_tool("ydotool", &full)
+}
+
+fn screen_point_to_dotool_ratio(sx: f64, sy: f64) -> (f64, f64) {
+    let vb = list_displays()
+        .map(|l| l.virtual_bounds)
+        .unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        });
+    let nx = ((sx - vb.x) / vb.width.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((sy - vb.y) / vb.height.max(1.0)).clamp(0.0, 1.0);
+    (nx, ny)
+}
+
+fn dotool_mod_name(m: Modifier) -> &'static str {
+    match m {
+        Modifier::Ctrl => "ctrl",
+        Modifier::Shift => "shift",
+        Modifier::Alt => "alt",
+        Modifier::Super => "super",
+    }
+}
+
+fn wayland_dotool_click(
+    sx: f64,
+    sy: f64,
+    button: &str,
+    count: u32,
+    modifiers: &[Modifier],
+) -> Result<(), DesktopError> {
+    let (nx, ny) = screen_point_to_dotool_ratio(sx, sy);
+    let mut script = format!("mouseto {nx:.6} {ny:.6}\n");
+    for &m in modifiers {
+        script.push_str(&format!("keydown {}\n", dotool_mod_name(m)));
+    }
+    let btn = match button {
+        "right" => "right",
+        "middle" => "middle",
+        _ => "left",
+    };
+    for _ in 0..count.max(1) {
+        script.push_str(&format!("click {btn}\n"));
+    }
+    for &m in modifiers.iter().rev() {
+        script.push_str(&format!("keyup {}\n", dotool_mod_name(m)));
+    }
+    run_cli_tool_stdin("dotool", &[], &script)
+}
+
+fn wayland_dotool_hover(sx: f64, sy: f64) -> Result<(), DesktopError> {
+    let (nx, ny) = screen_point_to_dotool_ratio(sx, sy);
+    run_cli_tool_stdin("dotool", &[], &format!("mouseto {nx:.6} {ny:.6}\n"))
+}
+
+fn wayland_dotool_scroll(
+    sx: f64,
+    sy: f64,
+    direction: &str,
+    count: u32,
+) -> Result<(), DesktopError> {
+    let (nx, ny) = screen_point_to_dotool_ratio(sx, sy);
+    let steps = (count as i32).max(1);
+    let cmd = match direction.trim().to_ascii_lowercase().as_str() {
+        "up" => format!("wheel {steps}"),
+        "down" => format!("wheel -{steps}"),
+        "left" => format!("hwheel -{steps}"),
+        "right" => format!("hwheel {steps}"),
+        _ => format!("wheel -{steps}"),
+    };
+    run_cli_tool_stdin("dotool", &[], &format!("mouseto {nx:.6} {ny:.6}\n{cmd}\n"))
+}
+
+fn wayland_dotool_drag(
+    fx: f64,
+    fy: f64,
+    tx: f64,
+    ty: f64,
+    button: &str,
+    steps: u32,
+) -> Result<(), DesktopError> {
+    let btn = match button {
+        "right" => "right",
+        "middle" => "middle",
+        _ => "left",
+    };
+    let (fnx, fny) = screen_point_to_dotool_ratio(fx, fy);
+    let mut script = format!("mouseto {fnx:.6} {fny:.6}\nbuttondown {btn}\n");
+    let st = steps.clamp(1, 30);
+    for s in 1..=st {
+        let t = s as f64 / st as f64;
+        let (nx, ny) = screen_point_to_dotool_ratio(fx + (tx - fx) * t, fy + (ty - fy) * t);
+        script.push_str(&format!("mouseto {nx:.6} {ny:.6}\n"));
+    }
+    script.push_str(&format!("buttonup {btn}\n"));
+    run_cli_tool_stdin("dotool", &[], &script)
+}
+
+fn wayland_dotool_type(text: &str) -> Result<(), DesktopError> {
+    let mut script = String::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            script.push_str("key enter\n");
+        }
+        if !line.is_empty() {
+            script.push_str("type ");
+            script.push_str(line.trim_end_matches('\r'));
+            script.push('\n');
+        }
+    }
+    run_cli_tool_stdin("dotool", &[], &script)
+}
+
+fn wayland_dotool_key(parsed: &crate::keys::ParsedKey) -> Result<(), DesktopError> {
+    let spec = format_dotool_key_spec(parsed)
+        .ok_or_else(|| DesktopError::not_supported("No dotool mapping for key"))?;
+    run_cli_tool_stdin("dotool", &[], &format!("key {spec}\n"))
+}
+
+struct PortalRemoteDesktopSession {
+    conn: DbusConnection,
+    session_handle: OwnedObjectPath,
+}
+
+static PORTAL_RD_SESSION: OnceLock<Mutex<Option<PortalRemoteDesktopSession>>> = OnceLock::new();
+static PORTAL_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn portal_request_and_wait(
+    conn: &DbusConnection,
+    method: &str,
+    build_call: impl FnOnce(&str) -> Result<OwnedObjectPath, String>,
+) -> Result<HashMap<String, OwnedValue>, String> {
+    let seq = PORTAL_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let handle_token = format!("waystone_{}_{seq}", std::process::id());
+    let sender = conn
+        .unique_name()
+        .map(|n| n.as_str().trim_start_matches(':').replace('.', "_"))
+        .unwrap_or_default();
+    let expected_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{handle_token}");
+    // Subscribe BEFORE sending the request to prevent the XDG Portal Response race condition.
+    let pre_proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(conn)
+        .destination("org.freedesktop.portal.Desktop")
+        .map_err(|e| format!("Portal {method} dest: {e}"))?
+        .path(expected_path.as_str())
+        .map_err(|e| format!("Portal {method} path: {e}"))?
+        .interface("org.freedesktop.portal.Request")
+        .map_err(|e| format!("Portal {method} iface: {e}"))?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .map_err(|e| format!("Portal {method} proxy: {e}"))?;
+    let mut sigs = pre_proxy
+        .receive_signal("Response")
+        .map_err(|e| format!("Portal {method} Response signal: {e}"))?;
+
+    let _actual_path = build_call(&handle_token)?;
+    let msg = sigs
+        .next()
+        .ok_or_else(|| format!("Portal {method} yielded no Response signal"))?;
+    let (code, results): (u32, HashMap<String, OwnedValue>) = msg
+        .body()
+        .deserialize()
+        .map_err(|e| format!("Portal {method} Response decode: {e}"))?;
+    if code != 0 {
+        return Err(format!("Portal {method} denied or cancelled (code={code})"));
+    }
+    Ok(results)
+}
+
+fn load_portal_restore_token() -> Option<String> {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let path = portal_restore_token_path(xdg.as_deref(), home.as_deref())?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_portal_restore_token(token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let Some(path) = portal_restore_token_path(xdg.as_deref(), home.as_deref()) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&path, trimmed).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn open_portal_remote_desktop_session() -> Result<PortalRemoteDesktopSession, String> {
+    let conn = DbusConnection::session().map_err(|e| format!("DBus session failed: {e}"))?;
+    let seq = PORTAL_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let session_tok = format!("waystone_rd_{}_{seq}", std::process::id());
+    let create_res = portal_request_and_wait(&conn, "CreateSession", |handle_tok| {
+        let mut opts: HashMap<&str, ZValue<'_>> = HashMap::new();
+        opts.insert("handle_token", ZValue::from(handle_tok));
+        opts.insert("session_handle_token", ZValue::from(session_tok.as_str()));
+        conn.call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.RemoteDesktop"),
+            "CreateSession",
+            &(opts,),
+        )
+        .map_err(|e| format!("RemoteDesktop.CreateSession failed: {e}"))?
+        .body()
+        .deserialize()
+        .map_err(|e| format!("CreateSession path decode: {e}"))
+    })?;
+    let session_str = create_res
+        .get("session_handle")
+        .and_then(|v| String::try_from(v.clone()).ok())
+        .ok_or_else(|| "RemoteDesktop.CreateSession missing session_handle".to_string())?;
+    let session_handle = OwnedObjectPath::try_from(session_str)
+        .map_err(|e| format!("Invalid session_handle path: {e}"))?;
+
+    let saved_token = load_portal_restore_token();
+    portal_request_and_wait(&conn, "SelectDevices", |handle_tok| {
+        let mut opts: HashMap<&str, ZValue<'_>> = HashMap::new();
+        opts.insert("handle_token", ZValue::from(handle_tok));
+        opts.insert("types", ZValue::from(3u32)); // 1=Keyboard | 2=Pointer
+        opts.insert("persist_mode", ZValue::from(2u32)); // Persistent across restarts
+        if let Some(ref tok) = saved_token {
+            opts.insert("restore_token", ZValue::from(tok.as_str()));
+        }
+        conn.call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.RemoteDesktop"),
+            "SelectDevices",
+            &(&session_handle, opts),
+        )
+        .map_err(|e| format!("RemoteDesktop.SelectDevices failed: {e}"))?
+        .body()
+        .deserialize()
+        .map_err(|e| format!("SelectDevices path decode: {e}"))
+    })?;
+
+    let start_res = portal_request_and_wait(&conn, "Start", |handle_tok| {
+        let mut opts: HashMap<&str, ZValue<'_>> = HashMap::new();
+        opts.insert("handle_token", ZValue::from(handle_tok));
+        conn.call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.RemoteDesktop"),
+            "Start",
+            &(&session_handle, "", opts),
+        )
+        .map_err(|e| format!("RemoteDesktop.Start failed: {e}"))?
+        .body()
+        .deserialize()
+        .map_err(|e| format!("Start path decode: {e}"))
+    })?;
+    if let Some(new_tok) = start_res
+        .get("restore_token")
+        .and_then(|v| String::try_from(v.clone()).ok())
+    {
+        save_portal_restore_token(&new_tok);
+    }
+    Ok(PortalRemoteDesktopSession {
+        conn,
+        session_handle,
+    })
+}
+
+fn with_portal_remote_desktop<T>(
+    mut f: impl FnMut(&PortalRemoteDesktopSession) -> Result<T, String>,
+) -> Result<T, DesktopError> {
+    let mut guard = PORTAL_RD_SESSION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| DesktopError::action_failed("Portal RemoteDesktop mutex poisoned"))?;
+    if guard.is_none() {
+        *guard = Some(
+            open_portal_remote_desktop_session().map_err(DesktopError::not_supported)?,
+        );
+    }
+    if let Some(ref sess) = *guard {
+        if let Ok(v) = f(sess) {
+            return Ok(v);
+        }
+        *guard = None;
+    }
+    let fresh = open_portal_remote_desktop_session().map_err(DesktopError::not_supported)?;
+    let res = f(&fresh).map_err(DesktopError::action_failed)?;
+    *guard = Some(fresh);
+    Ok(res)
+}
+
+fn portal_notify_keysym(
+    sess: &PortalRemoteDesktopSession,
+    keysym: u32,
+    pressed: bool,
+) -> Result<(), String> {
+    let empty_opts: HashMap<&str, ZValue<'_>> = HashMap::new();
+    let state: u32 = u32::from(pressed);
+    sess.conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.RemoteDesktop"),
+            "NotifyKeyboardKeysym",
+            &(&sess.session_handle, empty_opts, keysym as i32, state),
+        )
+        .map_err(|e| format!("NotifyKeyboardKeysym failed: {e}"))?;
+    Ok(())
+}
+
+fn wayland_portal_press_key(parsed: &crate::keys::ParsedKey) -> Result<(), DesktopError> {
+    let main_ks = to_x11_keysym_code(parsed.key)
+        .ok_or_else(|| DesktopError::not_supported("No keysym for Portal RemoteDesktop"))?;
+    let mod_kss = modifier_keysyms(&parsed.modifiers);
+    with_portal_remote_desktop(|sess| {
+        for &mks in &mod_kss {
+            portal_notify_keysym(sess, mks, true)?;
+        }
+        let res = portal_notify_keysym(sess, main_ks, true)
+            .and_then(|_| portal_notify_keysym(sess, main_ks, false));
+        for &mks in mod_kss.iter().rev() {
+            let _ = portal_notify_keysym(sess, mks, false);
+        }
+        res
+    })
+}
+
+fn wayland_portal_type_text(text: &str) -> Result<(), DesktopError> {
+    let mut keysyms = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let key = match ch {
+            '\n' | '\r' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            ' ' => KeyCode::Space,
+            c => KeyCode::Char(c),
+        };
+        let ks = to_x11_keysym_code(key)
+            .ok_or_else(|| DesktopError::not_supported(format!("No keysym for `{ch}`")))?;
+        keysyms.push(ks);
+    }
+    with_portal_remote_desktop(|sess| {
+        for &ks in &keysyms {
+            portal_notify_keysym(sess, ks, true)?;
+            portal_notify_keysym(sess, ks, false)?;
+        }
+        Ok(())
+    })
+}
+
+fn wayland_wtype_key(parsed: &crate::keys::ParsedKey) -> Result<(), DesktopError> {
+    let mut args: Vec<String> = Vec::new();
+    let mod_name = |m: Modifier| match m {
+        Modifier::Ctrl => "ctrl",
+        Modifier::Alt => "alt",
+        Modifier::Shift => "shift",
+        Modifier::Super => "logo",
+    };
+    for &m in &parsed.modifiers {
+        args.push("-M".into());
+        args.push(mod_name(m).into());
+    }
+    let key_str = match parsed.key {
+        KeyCode::Enter => "Return".to_string(),
+        KeyCode::Escape => "Escape".to_string(),
+        KeyCode::Tab => "Tab".to_string(),
+        KeyCode::Backspace => "BackSpace".to_string(),
+        KeyCode::Delete => "Delete".to_string(),
+        KeyCode::Insert => "Insert".to_string(),
+        KeyCode::Space => "space".to_string(),
+        KeyCode::Up => "Up".to_string(),
+        KeyCode::Down => "Down".to_string(),
+        KeyCode::Left => "Left".to_string(),
+        KeyCode::Right => "Right".to_string(),
+        KeyCode::Home => "Home".to_string(),
+        KeyCode::End => "End".to_string(),
+        KeyCode::PageUp => "Prior".to_string(),
+        KeyCode::PageDown => "Next".to_string(),
+        KeyCode::CapsLock => "Caps_Lock".to_string(),
+        KeyCode::PrintScreen => "Print".to_string(),
+        KeyCode::Pause => "Pause".to_string(),
+        KeyCode::F(n) => format!("F{n}"),
+        KeyCode::Numpad(n) => format!("KP_{n}"),
+        KeyCode::Char(c) => c.to_string(),
+    };
+    if matches!(parsed.key, KeyCode::Char(_)) && parsed.modifiers.is_empty() {
+        args.push("--".into());
+        args.push(key_str);
+    } else {
+        args.push("-k".into());
+        args.push(key_str);
+    }
+    for &m in parsed.modifiers.iter().rev() {
+        args.push("-m".into());
+        args.push(mod_name(m).into());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cli_tool("wtype", &arg_refs)
+}
+
 pub fn click(
     params: &ClickParams,
     cfg: &DesktopConfig,
@@ -1676,7 +3560,20 @@ pub fn click(
         ));
     }
 
-    let (sx, sy, wid, pid) = if params.element_index.is_some() || params.element_id.is_some() {
+    let (sx, sy, wid, pid) = if let Some(ocr_q) = params
+        .ocr_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (win, matched_lbl, rect) =
+            resolve_linux_ocr_target(&params.app, params.window_id, ocr_q, cfg, session)?;
+        if cfg.safety_gate {
+            safety::check_target_element("OcrText", &matched_lbl, &win.title, params.confirm)?;
+        }
+        let (cx, cy) = rect.center();
+        (cx, cy, win.window_id, win.pid)
+    } else if params.element_index.is_some() || params.element_id.is_some() {
         let c = cached.as_ref().ok_or_else(|| {
             DesktopError::stale("Call `get_app_state` first before clicking an element on Linux.")
         })?;
@@ -1687,18 +3584,20 @@ pub fn click(
         }
         if params.click_method != "global" && params.mouse_button == "left" && params.click_count <= 1 && params.modifiers.is_empty() {
             if let Some(obj) = lookup_atspi_obj(c.window_id, &rec.element_id) {
-                if let Ok(mut src) = DbusAtspiSource::connect() {
-                    if src.do_action(&obj, &["click", "press", "activate", "toggle", "jump", "open"]).is_ok() {
-                        return Ok(ActionReceipt {
-                            delivery: DeliveryStatus::DeliveredUnverified,
-                            via: "atspi_action".into(),
-                            message: format!("Clicked [{}] {} via AT-SPI2.", rec.index, rec.role),
-                            window_id: c.window_id,
-                            pre_action_tree_hash: Some(c.tree_hash),
-                            allow_hash_verification: true,
-                            settle_after_action: false,
-                        });
-                    }
+                if with_atspi_source(|src| {
+                    src.do_action(&obj, &["click", "press", "activate", "toggle", "jump", "open"])
+                })
+                .is_ok()
+                {
+                    return Ok(ActionReceipt {
+                        delivery: DeliveryStatus::DeliveredUnverified,
+                        via: "atspi_action".into(),
+                        message: format!("Clicked [{}] {} via AT-SPI2.", rec.index, rec.role),
+                        window_id: c.window_id,
+                        pre_action_tree_hash: Some(c.tree_hash),
+                        allow_hash_verification: true,
+                        settle_after_action: false,
+                    });
                 }
             }
         }
@@ -1736,6 +3635,7 @@ pub fn click(
                         DEFAULT_MAX_IMAGE_BYTES,
                         None,
                         &[],
+                        None,
                     ) {
                         if live_im.patch_grid.len() == 256 {
                             let nx = ((rx - win.bounds.x) / win.bounds.width.max(1.0)).clamp(0.0, 0.9999);
@@ -1776,6 +3676,49 @@ pub fn click(
     };
     let _ = pid;
 
+    if is_wayland_session() {
+        if params.modifiers.is_empty() && wayland_ydotool_mousemove(sx, sy).is_ok() {
+            let code = wayland_ydotool_click_code(params.mouse_button.as_str());
+            let mut ok = true;
+            for _ in 0..params.click_count.max(1) {
+                if run_cli_tool("ydotool", &["click", code]).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Ok(ActionReceipt {
+                    delivery: DeliveryStatus::DeliveredUnverified,
+                    via: "ydotool".into(),
+                    message: format!("Clicked ({sx:.0}, {sy:.0}) via Wayland ydotool."),
+                    window_id: wid,
+                    pre_action_tree_hash: None,
+                    allow_hash_verification: false,
+                    settle_after_action: false,
+                });
+            }
+        }
+        if wayland_dotool_click(
+            sx,
+            sy,
+            params.mouse_button.as_str(),
+            params.click_count,
+            &params.modifiers,
+        )
+        .is_ok()
+        {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "dotool".into(),
+                message: format!("Clicked ({sx:.0}, {sy:.0}) via Wayland dotool."),
+                window_id: wid,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+    }
+
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
@@ -1808,7 +3751,12 @@ pub fn click(
     run_cli_tool(
         "xdotool",
         &["mousemove", "--sync", &x_s, &y_s, "click", "--repeat", &rep_s, &btn_s],
-    )?;
+    )
+    .map_err(|_| {
+        DesktopError::not_supported(
+            "Coordinate click requires `ydotool` or `dotool` on Wayland, or X11/`xdotool`.",
+        )
+    })?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
@@ -1842,7 +3790,17 @@ pub fn hover(
         .window_id
         .and_then(|wid| session.get_by_window_id(wid))
         .or_else(|| session.get(&params.app));
-    let (sx, sy, wid) = if params.element_index.is_some() || params.element_id.is_some() {
+    let (sx, sy, wid) = if let Some(ocr_q) = params
+        .ocr_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (win, _lbl, rect) =
+            resolve_linux_ocr_target(&params.app, params.window_id, ocr_q, cfg, session)?;
+        let (cx, cy) = rect.center();
+        (cx, cy, win.window_id)
+    } else if params.element_index.is_some() || params.element_id.is_some() {
         let c = cached.as_ref().ok_or_else(|| {
             DesktopError::stale("Call `get_app_state` first before hovering an element on Linux.")
         })?;
@@ -1873,6 +3831,37 @@ pub fn hover(
         ));
     };
 
+    if is_wayland_session() {
+        if wayland_ydotool_mousemove(sx, sy).is_ok() {
+            if params.dwell_ms > 0 {
+                std::thread::sleep(Duration::from_millis(params.dwell_ms.min(5000)));
+            }
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "ydotool".into(),
+                message: format!("Hovered pointer at ({sx:.0}, {sy:.0}) via Wayland ydotool."),
+                window_id: wid,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+        if wayland_dotool_hover(sx, sy).is_ok() {
+            if params.dwell_ms > 0 {
+                std::thread::sleep(Duration::from_millis(params.dwell_ms.min(5000)));
+            }
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "dotool".into(),
+                message: format!("Hovered pointer at ({sx:.0}, {sy:.0}) via Wayland dotool."),
+                window_id: wid,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+    }
+
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
@@ -1895,7 +3884,11 @@ pub fn hover(
 
     let x_s = format!("{}", sx.round() as i32);
     let y_s = format!("{}", sy.round() as i32);
-    run_cli_tool("xdotool", &["mousemove", "--sync", &x_s, &y_s])?;
+    run_cli_tool("xdotool", &["mousemove", "--sync", &x_s, &y_s]).map_err(|_| {
+        DesktopError::not_supported(
+            "Hover requires `ydotool` or `dotool` on Wayland, or X11/`xdotool`.",
+        )
+    })?;
     if params.dwell_ms > 0 {
         std::thread::sleep(Duration::from_millis(params.dwell_ms.min(5000)));
     }
@@ -1935,23 +3928,30 @@ pub fn perform_secondary_action(
     let obj = lookup_atspi_obj(cached.window_id, &rec.element_id).ok_or_else(|| {
         DesktopError::stale("AT-SPI2 object reference not cached; call `get_app_state`.")
     })?;
-    let mut src = DbusAtspiSource::connect().map_err(DesktopError::state_unavailable)?;
     let act = params.action.trim().to_ascii_lowercase();
-    match act.as_str() {
-        "focus" => src.grab_focus(&obj).map_err(DesktopError::action_failed)?,
-        "invoke" | "press" | "default_action" | "toggle" => src
-            .do_action(&obj, &["click", "press", "activate", "toggle", "jump", "open"])
-            .map_err(DesktopError::uncertain)?,
-        "expand" | "collapse" => src
-            .do_action(&obj, &["expand or contract", "toggle", "activate", "click"])
-            .map_err(DesktopError::uncertain)?,
+    let act_res = with_atspi_source(|src| match act.as_str() {
+        "focus" => src.grab_focus(&obj),
+        "scroll_into_view" => src.scroll_into_view(&obj),
+        "increment" => src.step_value(&obj, true),
+        "decrement" => src.step_value(&obj, false),
+        "invoke" | "press" | "default_action" | "toggle" => {
+            src.do_action(&obj, &["click", "press", "activate", "toggle", "jump", "open"])
+        }
+        "expand" | "collapse" => {
+            src.do_action(&obj, &["expand or contract", "toggle", "activate", "click"])
+        }
         "select" => src
             .do_action(&obj, &["select", "click", "activate"])
-            .map_err(DesktopError::uncertain)?,
-        other => {
-            src.do_action(&obj, &[other])
-                .map_err(DesktopError::uncertain)?;
+            .or_else(|_| src.select_item(&obj)),
+        other => src.do_action(&obj, &[other]),
+    });
+    match (act.as_str(), act_res) {
+        (_, Ok(())) => {}
+        ("focus", Err(e)) => return Err(DesktopError::action_failed(e)),
+        ("scroll_into_view" | "increment" | "decrement", Err(e)) => {
+            return Err(DesktopError::not_supported(e));
         }
+        (_, Err(e)) => return Err(DesktopError::uncertain(e)),
     }
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
@@ -2004,6 +4004,49 @@ pub fn scroll(
         }
     };
     let count = (params.pages * 5.0).round().clamp(1.0, 50.0) as u32;
+    if is_wayland_session() {
+        if wayland_ydotool_mousemove(sx, sy).is_ok() {
+            let steps = (count as i32).max(1);
+            let (dx, dy) = match params.direction.trim().to_ascii_lowercase().as_str() {
+                "up" => (0, steps),
+                "down" => (0, -steps),
+                "left" => (-steps, 0),
+                "right" => (steps, 0),
+                _ => (0, -steps),
+            };
+            let dx_s = dx.to_string();
+            let dy_s = dy.to_string();
+            if run_cli_tool("ydotool", &["mousemove", "--wheel", "-x", &dx_s, "-y", &dy_s]).is_ok()
+            {
+                return Ok(ActionReceipt {
+                    delivery: DeliveryStatus::DeliveredUnverified,
+                    via: "ydotool".into(),
+                    message: format!(
+                        "Scrolled `{}` ({count}) at ({sx:.0}, {sy:.0}) via Wayland ydotool.",
+                        params.direction
+                    ),
+                    window_id: win.window_id,
+                    pre_action_tree_hash: None,
+                    allow_hash_verification: false,
+                    settle_after_action: false,
+                });
+            }
+        }
+        if wayland_dotool_scroll(sx, sy, &params.direction, count).is_ok() {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "dotool".into(),
+                message: format!(
+                    "Scrolled `{}` ({count}) at ({sx:.0}, {sy:.0}) via Wayland dotool.",
+                    params.direction
+                ),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+    }
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
@@ -2033,7 +4076,12 @@ pub fn scroll(
     run_cli_tool(
         "xdotool",
         &["mousemove", "--sync", &x_s, &y_s, "click", "--repeat", &cnt_s, &btn_s],
-    )?;
+    )
+    .map_err(|_| {
+        DesktopError::not_supported(
+            "Scroll requires `ydotool` or `dotool` on Wayland, or X11/`xdotool`.",
+        )
+    })?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
@@ -2058,30 +4106,121 @@ pub fn drag(
     }
     let win = resolve_live_window(params.window_id, &params.app)?;
     check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, false)?;
-    let img_meta = session
-        .get_by_window_id(win.window_id)
-        .and_then(|c| c.image_meta);
-    let (fx, fy) = resolve_point_to_screen(
-        params.from_x,
-        params.from_y,
-        params.coord_space,
-        params.screenshot_id.as_deref(),
-        win.bounds,
-        img_meta.as_deref(),
-    )?;
-    let (tx, ty) = resolve_point_to_screen(
-        params.to_x,
-        params.to_y,
-        params.coord_space,
-        params.screenshot_id.as_deref(),
-        win.bounds,
-        img_meta.as_deref(),
-    )?;
+    let cached = session.get_by_window_id(win.window_id);
+    let img_meta = cached.as_ref().and_then(|c| c.image_meta.clone());
+    let (fx, fy) = if params.from_element_index.is_some() || params.from_element_id.is_some() {
+        let c = cached.as_ref().ok_or_else(|| {
+            DesktopError::stale("Call `get_app_state` first before element drag on Linux.")
+        })?;
+        let rec = lookup_cached_linux_element(
+            c,
+            params.from_element_index,
+            params.from_element_id.as_deref(),
+        )?;
+        rec.bounds
+            .ok_or_else(|| DesktopError::state_unavailable("Source drag element has no bounds"))?
+            .center()
+    } else if let (Some(x), Some(y)) = (params.from_x, params.from_y) {
+        resolve_point_to_screen(
+            x,
+            y,
+            params.coord_space,
+            params.screenshot_id.as_deref(),
+            win.bounds,
+            img_meta.as_deref(),
+        )?
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide source drag target (`from_element_id`/`from_element_index` or `from_x`/`from_y`)",
+        ));
+    };
+    let (tx, ty) = if params.to_element_index.is_some() || params.to_element_id.is_some() {
+        let c = cached.as_ref().ok_or_else(|| {
+            DesktopError::stale("Call `get_app_state` first before element drag on Linux.")
+        })?;
+        let rec = lookup_cached_linux_element(
+            c,
+            params.to_element_index,
+            params.to_element_id.as_deref(),
+        )?;
+        rec.bounds
+            .ok_or_else(|| {
+                DesktopError::state_unavailable("Destination drag element has no bounds")
+            })?
+            .center()
+    } else if let (Some(x), Some(y)) = (params.to_x, params.to_y) {
+        resolve_point_to_screen(
+            x,
+            y,
+            params.coord_space,
+            params.screenshot_id.as_deref(),
+            win.bounds,
+            img_meta.as_deref(),
+        )?
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide destination drag target (`to_element_id`/`to_element_index` or `to_x`/`to_y`)",
+        ));
+    };
     let btn: u8 = match params.mouse_button.to_ascii_lowercase().as_str() {
         "right" => 3,
         "middle" => 2,
         _ => 1,
     };
+
+    if is_wayland_session() {
+        let (down_hex, up_hex) = match params.mouse_button.to_ascii_lowercase().as_str() {
+            "right" => ("0x41", "0x81"),
+            "middle" => ("0x42", "0x82"),
+            _ => ("0x40", "0x80"),
+        };
+        if wayland_ydotool_mousemove(fx, fy).is_ok()
+            && run_cli_tool("ydotool", &["click", down_hex]).is_ok()
+        {
+            let steps = params.steps.clamp(1, 30);
+            let step_delay = (params.duration_ms.min(5000) / steps as u64).max(5);
+            for s in 1..=steps {
+                let t = s as f64 / steps as f64;
+                let cx = fx + (tx - fx) * t;
+                let cy = fy + (ty - fy) * t;
+                if let Err(e) = wayland_ydotool_mousemove(cx, cy) {
+                    let _ = run_cli_tool("ydotool", &["click", up_hex]);
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(step_delay));
+            }
+            run_cli_tool("ydotool", &["click", up_hex])?;
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "ydotool".into(),
+                message: "Drag delivered via Wayland ydotool.".into(),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+        if wayland_dotool_drag(
+            fx,
+            fy,
+            tx,
+            ty,
+            params.mouse_button.as_str(),
+            params.steps,
+        )
+        .is_ok()
+        {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "dotool".into(),
+                message: "Drag delivered via Wayland dotool.".into(),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+    }
 
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
@@ -2119,7 +4258,7 @@ pub fn drag(
         }
     }
     Err(DesktopError::not_supported(
-        "Drag requires an active X11 session on Linux",
+        "Drag requires `ydotool` or `dotool` on Wayland, or an active X11 session.",
     ))
 }
 
@@ -2140,7 +4279,15 @@ pub fn type_text(
         let exe = read_proc_exe(win.pid);
         let is_term = safety::is_terminal_context("", &win.class_name, &exe);
         safety::check_type_text(&params.text, is_term, params.confirm)?;
+        if params.submit && !params.confirm && (cfg.safety_mode.is_strict() || is_term) {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Confirmation required (retry with `confirm: true`): `submit: true` presses Return after typing and may submit/execute.",
+            ));
+        }
+    } else {
+        check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, false)?;
     }
+    let mut target_atspi_obj: Option<ObjRef> = None;
     if params.element_index.is_some() || params.element_id.is_some() {
         if let Some(cached) = params
             .window_id
@@ -2153,37 +4300,150 @@ pub fn type_text(
                 params.element_id.as_deref(),
             ) {
                 if let Some(obj) = lookup_atspi_obj(cached.window_id, &rec.element_id) {
-                    if let Ok(mut src) = DbusAtspiSource::connect() {
-                        let _ = src.grab_focus(&obj);
-                    }
+                    let _ = with_atspi_source(|src| src.grab_focus(&obj));
+                    target_atspi_obj = Some(obj);
                 }
             }
         }
     }
-    if has_wayland() && !has_x11() {
-        let status = Command::new("wtype")
-            .args(["--", &params.text])
-            .status()
-            .map_err(|_| DesktopError::not_supported("`wtype` is required for Wayland type_text"))?;
-        if !status.success() {
-            return Err(DesktopError::action_failed("`wtype` exited with non-zero status"));
-        }
-    } else {
-        let status = Command::new("xdotool")
-            .args(["type", "--delay", "2", "--", &params.text])
-            .status()
-            .map_err(|_| DesktopError::not_supported("`xdotool` is required for type_text on Linux"))?;
-        if !status.success() {
-            return Err(DesktopError::action_failed("`xdotool` type exited with non-zero status"));
-        }
+
+    let send_linux_key = |spec: &str| -> Result<(), DesktopError> {
+        let p = PressKeyParams {
+            app: params.app.clone(),
+            window_id: Some(win.window_id),
+            key: spec.to_string(),
+            key_method: params.key_method.clone(),
+            confirm: true,
+        };
+        let mut no_gate = cfg.clone();
+        no_gate.safety_mode = safety::SafetyMode::Off;
+        press_key(&p, &no_gate, session).map(|_| ())
+    };
+
+    if params.clear_first {
+        send_linux_key("Ctrl+A")?;
+        std::thread::sleep(Duration::from_millis(20));
+        send_linux_key("BackSpace")?;
+        std::thread::sleep(Duration::from_millis(25));
     }
+
+    let want_paste = params.input_mode.trim().eq_ignore_ascii_case("paste");
+    let via_label = if want_paste {
+        let saved_clip = clipboard_op(
+            &crate::backend::ClipboardParams {
+                action: "read".into(),
+                text: None,
+            },
+            &DesktopConfig {
+                safety_mode: safety::SafetyMode::Off,
+                ..cfg.clone()
+            },
+        )
+        .ok();
+        clipboard_op(
+            &crate::backend::ClipboardParams {
+                action: "write".into(),
+                text: Some(params.text.clone()),
+            },
+            cfg,
+        )?;
+        let paste_res = send_linux_key("Ctrl+V");
+        std::thread::sleep(Duration::from_millis(60));
+        if let Some(prev_txt) = saved_clip {
+            let _ = clipboard_op(
+                &crate::backend::ClipboardParams {
+                    action: "write".into(),
+                    text: Some(prev_txt),
+                },
+                cfg,
+            );
+        }
+        paste_res?;
+        "clipboard_paste"
+    } else if is_wayland_session() {
+        if run_cli_tool("wtype", &["--", &params.text]).is_ok() {
+            "wtype"
+        } else if run_cli_tool("ydotool", &["type", "--", &params.text]).is_ok() {
+            "ydotool"
+        } else if wayland_dotool_type(&params.text).is_ok() {
+            "dotool"
+        } else if run_cli_tool("wlrctl", &["keyboard", "type", &params.text]).is_ok() {
+            "wlrctl"
+        } else if target_atspi_obj.as_ref().is_some_and(|obj| {
+            with_atspi_source(|src| src.insert_text_at_caret(obj, &params.text)).is_ok()
+        }) {
+            "atspi_insert_text"
+        } else if wayland_portal_type_text(&params.text).is_ok() {
+            "portal_remote_desktop"
+        } else if has_x11()
+            && run_cli_tool("xdotool", &["type", "--delay", "2", "--", &params.text]).is_ok()
+        {
+            "xdotool"
+        } else if has_x11() && x11_xtest_type_ascii(&params.text).is_ok() {
+            "x11_xtest"
+        } else {
+            return Err(DesktopError::not_supported(
+                "Typing on Wayland requires `wtype`, `ydotool`, `dotool`, `wlrctl`, XDG RemoteDesktop Portal, or `input_mode: \"paste\"` with `wl-copy`.",
+            ));
+        }
+    } else if run_cli_tool("xdotool", &["type", "--delay", "2", "--", &params.text]).is_ok() {
+        "xdotool"
+    } else if has_x11() && x11_xtest_type_ascii(&params.text).is_ok() {
+        "x11_xtest"
+    } else if run_cli_tool("ydotool", &["type", "--", &params.text]).is_ok() {
+        "ydotool"
+    } else if wayland_dotool_type(&params.text).is_ok() {
+        "dotool"
+    } else if target_atspi_obj.as_ref().is_some_and(|obj| {
+        with_atspi_source(|src| src.insert_text_at_caret(obj, &params.text)).is_ok()
+    }) {
+        "atspi_insert_text"
+    } else {
+        return Err(DesktopError::not_supported(
+            "`xdotool`, `ydotool`, or `dotool` is required for non-ASCII type_text on Linux",
+        ));
+    };
+
+    if params.submit {
+        std::thread::sleep(Duration::from_millis(25));
+        send_linux_key("Return")?;
+    }
+    let verified = if !params.submit {
+        target_atspi_obj.as_ref().is_some_and(|obj| {
+            std::thread::sleep(Duration::from_millis(25));
+            with_atspi_source(|src| Ok(src.text(obj, 2000)))
+                .ok()
+                .flatten()
+                .is_some_and(|cur| cur.contains(&params.text))
+        })
+    } else {
+        false
+    };
     Ok(ActionReceipt {
-        delivery: DeliveryStatus::DeliveredUnverified,
-        via: "xdotool".into(),
-        message: format!("Typed {} char(s) on Linux.", params.text.chars().count()),
+        delivery: if verified {
+            DeliveryStatus::DeliveredVerified
+        } else {
+            DeliveryStatus::DeliveredUnverified
+        },
+        via: if params.submit {
+            format!("{via_label}+submit")
+        } else {
+            via_label.into()
+        },
+        message: if params.submit {
+            format!(
+                "Typed {} char(s) via {via_label} and pressed Return on Linux.",
+                params.text.chars().count()
+            )
+        } else {
+            format!(
+                "Typed {} char(s) via {via_label} on Linux.",
+                params.text.chars().count()
+            )
+        },
         window_id: win.window_id,
         pre_action_tree_hash: None,
-        allow_hash_verification: false,
+        allow_hash_verification: params.submit,
         settle_after_action: false,
     })
 }
@@ -2209,10 +4469,61 @@ pub fn press_key(
         DesktopError::invalid_args(format!("No X11 keysym mapping for `{}`", params.key))
     })?;
 
+    if is_wayland_session() {
+        if wayland_ydotool_key(&parsed).is_ok() {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "ydotool".into(),
+                message: format!("Pressed `{}` via Wayland ydotool.", params.key),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: true,
+                settle_after_action: false,
+            });
+        }
+        if wayland_dotool_key(&parsed).is_ok() {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "dotool".into(),
+                message: format!("Pressed `{}` via Wayland dotool.", params.key),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: true,
+                settle_after_action: false,
+            });
+        }
+        if wayland_wtype_key(&parsed).is_ok() {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "wtype".into(),
+                message: format!("Pressed `{}` via Wayland wtype.", params.key),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: true,
+                settle_after_action: false,
+            });
+        }
+        if wayland_portal_press_key(&parsed).is_ok() {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "portal_remote_desktop".into(),
+                message: format!("Pressed `{}` via Wayland RemoteDesktop Portal.", params.key),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: true,
+                settle_after_action: false,
+            });
+        }
+    }
+
     if has_x11() {
         if let Ok((conn, _)) = x11_connect() {
-            if let Some(kc) = x11_keysym_to_keycode(&conn, keysym) {
-                let mods_guard = X11ModifiersGuard::press(&conn, &parsed.modifiers)?;
+            if let Some((kc, needs_shift)) = x11_keysym_to_keycode_with_shift(&conn, keysym) {
+                let mut mods = parsed.modifiers.clone();
+                if needs_shift && !mods.contains(&Modifier::Shift) {
+                    mods.push(Modifier::Shift);
+                }
+                let mods_guard = X11ModifiersGuard::press(&conn, &mods)?;
                 x11_fake_key(&conn, kc, true)?;
                 x11_fake_key(&conn, kc, false)?;
                 drop(mods_guard);
@@ -2230,9 +4541,12 @@ pub fn press_key(
         }
     }
 
-    let _ = KeyCode::Enter;
     let xdo_key = to_x11_keysym(&parsed).unwrap_or_else(|| params.key.clone());
-    run_cli_tool("xdotool", &["key", &xdo_key])?;
+    run_cli_tool("xdotool", &["key", &xdo_key]).map_err(|_| {
+        DesktopError::not_supported(
+            "Key press requires `ydotool`, `dotool`, or `wtype` on Wayland, or X11/`xdotool`.",
+        )
+    })?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
@@ -2276,15 +4590,27 @@ pub fn set_value(
     let obj = lookup_atspi_obj(cached.window_id, &rec.element_id).ok_or_else(|| {
         DesktopError::stale("AT-SPI2 object reference not cached; call `get_app_state`.")
     })?;
-    let mut src = DbusAtspiSource::connect().map_err(DesktopError::state_unavailable)?;
-    src.set_text(&obj, &params.value).map_err(|_| {
+    with_atspi_source(|src| src.set_text(&obj, &params.value)).map_err(|_| {
         DesktopError::not_supported(format!(
             "Element [{}] ({}, \"{}\") does not support AT-SPI EditableText or Value. Use `query_elements` with `role: \"entry\"`, `\"text\"`, or `\"spin button\"` to find an editable input node, or click the element and use `type_text` instead.",
             rec.index, rec.role, rec.name
         ))
     })?;
+    let verified = with_atspi_source(|src| Ok(src.text(&obj, 2000)))
+        .ok()
+        .flatten()
+        .is_some_and(|cur| cur == params.value)
+        || (params.value.is_empty()
+            && with_atspi_source(|src| Ok(src.text(&obj, 16)))
+                .ok()
+                .flatten()
+                .is_none());
     Ok(ActionReceipt {
-        delivery: DeliveryStatus::DeliveredUnverified,
+        delivery: if verified {
+            DeliveryStatus::DeliveredVerified
+        } else {
+            DeliveryStatus::DeliveredUnverified
+        },
         via: "atspi_value".into(),
         message: format!("Set value on [{}] {} via AT-SPI2.", rec.index, rec.role),
         window_id: cached.window_id,
@@ -2294,12 +4620,73 @@ pub fn set_value(
     })
 }
 
+fn wayland_focus_window(win: &WindowInfo) -> Option<&'static str> {
+    match current_compositor() {
+        LinuxCompositor::Hyprland => {
+            let addr = format!("address:0x{:x}", win.window_id);
+            if run_cli_tool("hyprctl", &["dispatch", "focuswindow", &addr]).is_ok() {
+                return Some("hyprctl");
+            }
+        }
+        LinuxCompositor::Sway => {
+            let cmd = format!("[con_id={}] focus", win.window_id);
+            if run_cli_tool("swaymsg", &[&cmd]).is_ok() {
+                return Some("swaymsg");
+            }
+        }
+        LinuxCompositor::Niri => {
+            let id_s = win.window_id.to_string();
+            if run_cli_tool("niri", &["msg", "action", "focus-window", "--id", &id_s]).is_ok() {
+                return Some("niri");
+            }
+        }
+        LinuxCompositor::Kde => {
+            if !win.title.is_empty()
+                && run_cli_tool("kdotool", &["search", "--name", &win.title, "windowactivate"])
+                    .is_ok()
+            {
+                return Some("kdotool");
+            }
+        }
+        _ => {}
+    }
+    if let Some(frame_obj) = lookup_atspi_window_frame(win.window_id) {
+        if with_atspi_source(|src| src.grab_focus(&frame_obj)).is_ok() {
+            return Some("atspi_focus");
+        }
+    }
+    if !win.class_name.is_empty() {
+        let app_arg = format!("app_id:{}", win.class_name);
+        if run_cli_tool("wlrctl", &["toplevel", "focus", &app_arg]).is_ok() {
+            return Some("wlrctl");
+        }
+    }
+    None
+}
+
 pub fn focus_window(
     params: &FocusWindowParams,
     _session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_display_session()?;
     let win = resolve_live_window(params.window_id, &params.app)?;
+    if is_wayland_session() {
+        if let Some(via) = wayland_focus_window(&win) {
+            return Ok(ActionReceipt {
+                delivery: if active_window_id() == Some(win.window_id) {
+                    DeliveryStatus::DeliveredVerified
+                } else {
+                    DeliveryStatus::DeliveredUnverified
+                },
+                via: via.into(),
+                message: format!("Focused `{}` via {via}.", win.title),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
+    }
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
@@ -2347,7 +4734,10 @@ pub fn focus_window(
     })
 }
 
-pub fn capture_screen(params: &CaptureScreenParams) -> Result<ScreenCapture, DesktopError> {
+pub fn capture_screen(
+    params: &CaptureScreenParams,
+    session: &SessionStore,
+) -> Result<ScreenCapture, DesktopError> {
     let layout = list_displays()?;
     let (display_id, bounds, scale_factor, displays) = match params
         .display
@@ -2373,6 +4763,21 @@ pub fn capture_screen(params: &CaptureScreenParams) -> Result<ScreenCapture, Des
         }
     };
 
+    let effective_region: Option<Rect> = if let Some(ref spec) = params.region_spec {
+        let cached_meta = spec
+            .screenshot_id
+            .as_deref()
+            .and_then(|sid| session.get_screen_screenshot(sid))
+            .map(|c| c.image_meta);
+        Some(resolve_region_to_local_pixels(
+            spec,
+            bounds,
+            cached_meta.as_deref(),
+        )?)
+    } else {
+        params.region
+    };
+
     let (screenshot_base64, image_meta) = capture_region_encoded(
         bounds,
         None,
@@ -2381,13 +4786,18 @@ pub fn capture_screen(params: &CaptureScreenParams) -> Result<ScreenCapture, Des
         params.max_image_edge,
         params.image_format,
         params.max_image_bytes,
-        params.region,
+        effective_region,
         &[],
+        None,
     )?;
 
     let unchanged = params.only_if_changed
         && !image_meta.image_hash.is_empty()
         && params.since_image_hash.as_deref() == Some(image_meta.image_hash.as_str());
+
+    if !unchanged {
+        session.put_screen_screenshot(bounds, Arc::new(image_meta.clone()));
+    }
 
     Ok(ScreenCapture {
         display_id,
@@ -2401,6 +4811,314 @@ pub fn capture_screen(params: &CaptureScreenParams) -> Result<ScreenCapture, Des
             screenshot_base64
         },
         unchanged,
+    })
+}
+
+pub fn element_at_point(
+    params: &ElementAtPointParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ElementAtPointResult, DesktopError> {
+    ensure_display_session()?;
+    let target_win = if params.window_id.is_some()
+        || params
+            .app
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    {
+        let w = resolve_live_window(params.window_id, params.app.as_deref().unwrap_or(""))?;
+        check_sensitive_linux(w.pid, &w.class_name, &w.title, cfg, true)?;
+        Some(w)
+    } else {
+        None
+    };
+
+    let (sx, sy) = match target_win.as_ref() {
+        Some(w) => {
+            let cached_meta = params
+                .screenshot_id
+                .as_deref()
+                .and_then(|sid| session.get_screenshot(sid))
+                .and_then(|c| c.image_meta)
+                .or_else(|| session.get_by_window_id(w.window_id).and_then(|c| c.image_meta));
+            resolve_point_to_screen(
+                params.x,
+                params.y,
+                params.coord_space,
+                params.screenshot_id.as_deref(),
+                w.bounds,
+                cached_meta.as_deref(),
+            )?
+        }
+        None => {
+            if params.coord_space == CoordSpace::Screen {
+                if !params.x.is_finite() || !params.y.is_finite() {
+                    return Err(DesktopError::invalid_args(
+                        "Coordinates `x` and `y` must be finite numbers",
+                    ));
+                }
+                (params.x, params.y)
+            } else {
+                let layout = list_displays()?;
+                let cached_meta = params
+                    .screenshot_id
+                    .as_deref()
+                    .and_then(|sid| session.get_screen_screenshot(sid))
+                    .map(|c| c.image_meta);
+                resolve_point_to_screen(
+                    params.x,
+                    params.y,
+                    params.coord_space,
+                    params.screenshot_id.as_deref(),
+                    layout.virtual_bounds,
+                    cached_meta.as_deref(),
+                )?
+            }
+        }
+    };
+
+    // Determine topmost visible (non-minimized / current-desktop) window at (sx, sy).
+    let all_wins = parse_wmctrl_windows().unwrap_or_default();
+    let topmost = all_wins
+        .iter()
+        .rev()
+        .find(|w| {
+            !w.is_minimized
+                && sx >= w.bounds.x
+                && sx < w.bounds.x + w.bounds.width
+                && sy >= w.bounds.y
+                && sy < w.bounds.y + w.bounds.height
+        })
+        .cloned();
+    let (is_occluded, occluding_window_title, occluding_pid) = match (&target_win, &topmost) {
+        (Some(tw), Some(top)) if top.window_id != tw.window_id && top.pid != tw.pid => (
+            true,
+            (!top.title.is_empty()).then_some(top.title.clone()),
+            (top.pid != 0).then_some(top.pid),
+        ),
+        _ => (false, None, None),
+    };
+    let hit_win = topmost.or(target_win);
+    if let Some(ref hw) = hit_win {
+        check_sensitive_linux(hw.pid, &hw.class_name, &hw.title, cfg, true)?;
+    }
+
+    // Try AT-SPI2 Component.GetAccessibleAtPoint first, falling back to smallest bounding cached element.
+    let mut hit_el: Option<ElementRecord> = None;
+    if let Some(ref hw) = hit_win {
+        if let Ok(found) = with_atspi_source(|src| {
+            let mut found_el = None;
+            if let Ok(apps) = src.apps() {
+                for app_obj in apps {
+                    if src.pid(&app_obj.bus) != Some(hw.pid) {
+                        continue;
+                    }
+                    if let Ok(frames) = src.children(&app_obj) {
+                        for frame in frames {
+                            let mut cur = frame;
+                            for _ in 0..16 {
+                                let Some(next) = src.accessible_at_point(
+                                    &cur,
+                                    sx.round() as i32,
+                                    sy.round() as i32,
+                                ) else {
+                                    break;
+                                };
+                                if next == cur {
+                                    break;
+                                }
+                                cur = next;
+                            }
+                            if let Ok(info) = src.info(&cur) {
+                                let is_pw = info.is_password();
+                                let role =
+                                    crate::atspi_core::normalize_atspi_role(&info.role_name, is_pw)
+                                        .to_string();
+                                let raw_name = if !info.name.trim().is_empty() {
+                                    &info.name
+                                } else {
+                                    &info.description
+                                };
+                                let name = crate::model::limit_text(
+                                    &crate::model::redact_secrets_in_text(raw_name),
+                                    TextLimit::Default500,
+                                );
+                                let digest = crate::model::name_digest(&name);
+                                let bounds = info.extents.and_then(|[x, y, w, h]| {
+                                    (w > 0 && h > 0).then_some(Rect {
+                                        x: x as f64,
+                                        y: y as f64,
+                                        width: w as f64,
+                                        height: h as f64,
+                                    })
+                                });
+                                let actions = if !is_pw && info.has_iface("Action") {
+                                    src.actions(&cur)
+                                } else {
+                                    Vec::new()
+                                };
+                                found_el = Some(ElementRecord {
+                                    index: 0,
+                                    element_id: crate::model::compute_logical_element_id(
+                                        &role, "", &digest, 1,
+                                    ),
+                                    runtime_id: vec![],
+                                    automation_id: String::new(),
+                                    name,
+                                    name_digest: digest,
+                                    role,
+                                    class_name: String::new(),
+                                    value: if is_pw {
+                                        Some("[REDACTED]".into())
+                                    } else {
+                                        None
+                                    },
+                                    is_enabled: crate::atspi_core::has_state(
+                                        &info.states,
+                                        crate::atspi_core::state::ENABLED,
+                                    ),
+                                    is_focused: crate::atspi_core::has_state(
+                                        &info.states,
+                                        crate::atspi_core::state::FOCUSED,
+                                    ),
+                                    is_password: is_pw,
+                                    toggle_state: None,
+                                    expand_state: None,
+                                    is_selected: crate::atspi_core::has_state(
+                                        &info.states,
+                                        crate::atspi_core::state::SELECTED,
+                                    )
+                                    .then_some(true),
+                                    is_read_only: crate::atspi_core::has_state(
+                                        &info.states,
+                                        crate::atspi_core::state::READ_ONLY,
+                                    )
+                                    .then_some(true),
+                                    is_offscreen: !crate::atspi_core::has_state(
+                                        &info.states,
+                                        crate::atspi_core::state::SHOWING,
+                                    ),
+                                    native_hwnd: 0,
+                                    window_hwnd: hw.window_id,
+                                    bounds,
+                                    actions,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    if found_el.is_some() {
+                        break;
+                    }
+                }
+            }
+            Ok(found_el)
+        }) {
+            hit_el = found;
+        }
+        if let Some(cached) = session.get_by_window_id(hw.window_id) {
+            if let Some(ref mut el) = hit_el {
+                if let Some(m) = cached
+                    .elements
+                    .iter()
+                    .find(|e| e.role == el.role && e.name_digest == el.name_digest)
+                {
+                    el.index = m.index;
+                    el.element_id = m.element_id.clone();
+                }
+            } else {
+                hit_el = cached
+                    .elements
+                    .iter()
+                    .filter(|e| {
+                        e.bounds.is_some_and(|b| {
+                            sx >= b.x
+                                && sx <= b.x + b.width
+                                && sy >= b.y
+                                && sy <= b.y + b.height
+                        })
+                    })
+                    .min_by(|a, b| {
+                        let aa = a.bounds.map(|r| r.width * r.height).unwrap_or(f64::INFINITY);
+                        let ba = b.bounds.map(|r| r.width * r.height).unwrap_or(f64::INFINITY);
+                        aa.partial_cmp(&ba).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .cloned();
+            }
+        }
+    }
+
+    Ok(ElementAtPointResult {
+        screen_x: sx,
+        screen_y: sy,
+        window_id: hit_win.as_ref().map(|w| w.window_id),
+        pid: hit_win.as_ref().map(|w| w.pid),
+        app_name: hit_win.as_ref().map(|w| read_proc_exe(w.pid)),
+        is_occluded,
+        occluding_window_title,
+        occluding_pid,
+        element: hit_el,
+    })
+}
+
+pub fn get_focused_element(
+    params: &FocusedElementParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<FocusedElementResult, DesktopError> {
+    ensure_display_session()?;
+    let win = if params.window_id.is_some()
+        || params
+            .app
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    {
+        resolve_live_window(params.window_id, params.app.as_deref().unwrap_or(""))?
+    } else {
+        let active = active_window_id();
+        let all = parse_wmctrl_windows()?;
+        all.into_iter()
+            .find(|w| active == Some(w.window_id) || w.is_focused)
+            .ok_or_else(|| DesktopError::state_unavailable("No active focused window on Linux"))?
+    };
+    check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, true)?;
+    let start_time = read_proc_start_time(win.pid);
+    let mut focused_el: Option<ElementRecord> = None;
+    let mut selected_text: Option<String> = None;
+    let mut caret_rect: Option<Rect> = None;
+
+    if let Ok(walked) = with_atspi_source(|src| {
+        walk_atspi_app_ext(
+            src,
+            win.pid,
+            start_time,
+            &read_proc_start_time,
+            win.window_id,
+            win.bounds,
+            48,
+            1200,
+            TextLimit::Default500,
+            false,
+        )
+    }) {
+        selected_text = walked.selected_text;
+        caret_rect = walked.caret_rect;
+        focused_el = walked.elements.into_iter().find(|e| e.is_focused);
+    }
+    if focused_el.is_none() {
+        if let Some(cached) = session.get_by_window_id(win.window_id) {
+            focused_el = cached.elements.iter().find(|e| e.is_focused).cloned();
+        }
+    }
+    Ok(FocusedElementResult {
+        app_name: Some(read_proc_exe(win.pid)),
+        pid: Some(win.pid),
+        window_id: Some(win.window_id),
+        element: focused_el,
+        selected_text,
+        caret_rect,
     })
 }
 
@@ -2423,6 +5141,97 @@ pub fn move_window(
             params.y.unwrap_or_else(|| win.bounds.y.round() as i32),
         )
     };
+    if is_wayland_session() {
+        match current_compositor() {
+            LinuxCompositor::Hyprland => {
+                let addr = format!("address:0x{:x}", win.window_id);
+                let mv = format!("exact {tx} {ty},{addr}");
+                let moved = run_cli_tool("hyprctl", &["dispatch", "movewindowpixel", &mv]).is_ok();
+                let resized = if let (Some(w), Some(h)) = (params.width, params.height) {
+                    let rs = format!("exact {} {},{addr}", w.max(60), h.max(60));
+                    run_cli_tool("hyprctl", &["dispatch", "resizewindowpixel", &rs]).is_ok()
+                } else {
+                    false
+                };
+                if moved || resized {
+                    let updated =
+                        resolve_live_window(Some(win.window_id), &params.app).unwrap_or(win);
+                    session.update_window_bounds(updated.window_id, updated.bounds);
+                    return Ok(ActionReceipt {
+                        delivery: DeliveryStatus::DeliveredVerified,
+                        via: "hyprctl".into(),
+                        message: format!(
+                            "Moved `{}` via Hyprland to ({:.0}, {:.0}, {:.0}x{:.0}).",
+                            updated.title,
+                            updated.bounds.x,
+                            updated.bounds.y,
+                            updated.bounds.width,
+                            updated.bounds.height
+                        ),
+                        window_id: updated.window_id,
+                        pre_action_tree_hash: None,
+                        allow_hash_verification: false,
+                        settle_after_action: false,
+                    });
+                }
+            }
+            LinuxCompositor::Sway => {
+                let mut parts = vec![format!("move position {tx} px {ty} px")];
+                if let (Some(w), Some(h)) = (params.width, params.height) {
+                    parts.push(format!("resize set {} px {} px", w.max(60), h.max(60)));
+                }
+                let cmd = format!("[con_id={}] {}", win.window_id, parts.join(", "));
+                if run_cli_tool("swaymsg", &[&cmd]).is_ok() {
+                    let updated =
+                        resolve_live_window(Some(win.window_id), &params.app).unwrap_or(win);
+                    session.update_window_bounds(updated.window_id, updated.bounds);
+                    return Ok(ActionReceipt {
+                        delivery: DeliveryStatus::DeliveredVerified,
+                        via: "swaymsg".into(),
+                        message: format!("Moved `{}` via Sway.", updated.title),
+                        window_id: updated.window_id,
+                        pre_action_tree_hash: None,
+                        allow_hash_verification: false,
+                        settle_after_action: false,
+                    });
+                }
+            }
+            LinuxCompositor::Kde => {
+                if !win.title.is_empty() {
+                    let xs = tx.to_string();
+                    let ys = ty.to_string();
+                    let moved = run_cli_tool(
+                        "kdotool",
+                        &["search", "--name", &win.title, "windowmove", &xs, &ys],
+                    )
+                    .is_ok();
+                    if moved {
+                        if let (Some(w), Some(h)) = (params.width, params.height) {
+                            let ws = w.max(60).to_string();
+                            let hs = h.max(60).to_string();
+                            let _ = run_cli_tool(
+                                "kdotool",
+                                &["search", "--name", &win.title, "windowsize", &ws, &hs],
+                            );
+                        }
+                        let updated =
+                            resolve_live_window(Some(win.window_id), &params.app).unwrap_or(win);
+                        session.update_window_bounds(updated.window_id, updated.bounds);
+                        return Ok(ActionReceipt {
+                            delivery: DeliveryStatus::DeliveredUnverified,
+                            via: "kdotool".into(),
+                            message: format!("Moved `{}` via KDE kdotool.", updated.title),
+                            window_id: updated.window_id,
+                            pre_action_tree_hash: None,
+                            allow_hash_verification: false,
+                            settle_after_action: false,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if has_x11() {
         if let Ok((conn, _)) = x11_connect() {
             let mut aux = ConfigureWindowAux::new().x(tx).y(ty);
@@ -2659,6 +5468,146 @@ pub fn annotate_screen(
     ))
 }
 
+fn x11_send_ewmh_client_msg(
+    conn: &RustConnection,
+    root: u32,
+    win_id: u32,
+    atom_name: &str,
+    data: [u32; 5],
+) -> Result<(), DesktopError> {
+    let atom = intern_atom(conn, atom_name)?;
+    let ev = xproto::ClientMessageEvent::new(32, win_id, atom, data);
+    conn.send_event(
+        false,
+        root,
+        xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+        ev,
+    )
+    .map_err(|e| DesktopError::action_failed(format!("X11 send_event {atom_name} failed: {e}")))?;
+    let _ = conn.flush();
+    Ok(())
+}
+
+fn wayland_manage_window(win: &WindowInfo, action: &str) -> Option<&'static str> {
+    match current_compositor() {
+        LinuxCompositor::Hyprland => {
+            let addr = format!("address:0x{:x}", win.window_id);
+            let ok = match action {
+                "close" => run_cli_tool("hyprctl", &["dispatch", "closewindow", &addr]).is_ok(),
+                "maximize" => {
+                    let _ = run_cli_tool("hyprctl", &["dispatch", "focuswindow", &addr]);
+                    run_cli_tool("hyprctl", &["dispatch", "fullscreen", "1"]).is_ok()
+                }
+                "restore" => {
+                    let _ = run_cli_tool("hyprctl", &["dispatch", "focuswindow", &addr]);
+                    run_cli_tool("hyprctl", &["dispatch", "fullscreen", "0"]).is_ok()
+                }
+                "minimize" => {
+                    let arg = format!("special:minimized,{addr}");
+                    run_cli_tool("hyprctl", &["dispatch", "movetoworkspacesilent", &arg]).is_ok()
+                }
+                _ => false,
+            };
+            ok.then_some("hyprctl")
+        }
+        LinuxCompositor::Sway => {
+            let cmd = match action {
+                "close" => format!("[con_id={}] kill", win.window_id),
+                "maximize" => format!("[con_id={}] fullscreen enable", win.window_id),
+                "restore" => format!("[con_id={}] fullscreen disable", win.window_id),
+                "minimize" => format!("[con_id={}] move scratchpad", win.window_id),
+                _ => return None,
+            };
+            run_cli_tool("swaymsg", &[&cmd]).is_ok().then_some("swaymsg")
+        }
+        LinuxCompositor::Niri => {
+            let id_s = win.window_id.to_string();
+            let ok = match action {
+                "close" => {
+                    run_cli_tool("niri", &["msg", "action", "close-window", "--id", &id_s]).is_ok()
+                }
+                "maximize" => {
+                    let _ = run_cli_tool("niri", &["msg", "action", "focus-window", "--id", &id_s]);
+                    run_cli_tool("niri", &["msg", "action", "maximize-column"]).is_ok()
+                }
+                _ => false,
+            };
+            ok.then_some("niri")
+        }
+        LinuxCompositor::Kde => {
+            if win.title.is_empty() {
+                return None;
+            }
+            let sub = match action {
+                "minimize" => "windowminimize",
+                "close" => "windowclose",
+                "restore" => "windowactivate",
+                _ => return None,
+            };
+            run_cli_tool("kdotool", &["search", "--name", &win.title, sub])
+                .is_ok()
+                .then_some("kdotool")
+        }
+        LinuxCompositor::Wlroots => {
+            if win.class_name.is_empty() {
+                return None;
+            }
+            let sub = match action {
+                "minimize" => "minimize",
+                "maximize" => "maximize",
+                "restore" => "unmaximize",
+                "close" => "close",
+                _ => return None,
+            };
+            let app_arg = format!("app_id:{}", win.class_name);
+            run_cli_tool("wlrctl", &["toplevel", sub, &app_arg])
+                .is_ok()
+                .then_some("wlrctl")
+        }
+        _ => None,
+    }
+}
+
+fn x11_manage_window(win: &WindowInfo, action: &str) -> Result<(), DesktopError> {
+    let (conn, screen_num) = x11_connect()?;
+    let root = conn.setup().roots[screen_num].root;
+    let wid = win.window_id as u32;
+    match action {
+        "minimize" => {
+            // ICCCM WM_CHANGE_STATE = IconicState (3)
+            x11_send_ewmh_client_msg(&conn, root, wid, "WM_CHANGE_STATE", [3, 0, 0, 0, 0])
+        }
+        "maximize" => {
+            let max_v = intern_atom(&conn, "_NET_WM_STATE_MAXIMIZED_VERT")?;
+            let max_h = intern_atom(&conn, "_NET_WM_STATE_MAXIMIZED_HORZ")?;
+            x11_send_ewmh_client_msg(&conn, root, wid, "_NET_WM_STATE", [1, max_v, max_h, 1, 0])
+        }
+        "restore" => {
+            let max_v = intern_atom(&conn, "_NET_WM_STATE_MAXIMIZED_VERT")?;
+            let max_h = intern_atom(&conn, "_NET_WM_STATE_MAXIMIZED_HORZ")?;
+            x11_send_ewmh_client_msg(&conn, root, wid, "_NET_WM_STATE", [0, max_v, max_h, 1, 0])?;
+            let _ = x11_send_ewmh_client_msg(
+                &conn,
+                root,
+                wid,
+                "_NET_ACTIVE_WINDOW",
+                [1, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            Ok(())
+        }
+        "close" => x11_send_ewmh_client_msg(
+            &conn,
+            root,
+            wid,
+            "_NET_CLOSE_WINDOW",
+            [x11rb::CURRENT_TIME, 1, 0, 0, 0],
+        ),
+        _ => Err(DesktopError::not_supported(format!(
+            "X11 EWMH does not handle `{action}`"
+        ))),
+    }
+}
+
 pub fn manage_window(
     params: &crate::backend::ManageWindowParams,
     cfg: &DesktopConfig,
@@ -2671,62 +5620,101 @@ pub fn manage_window(
     }
     ensure_display_session()?;
     let win = resolve_live_window(params.window_id, &params.app)?;
-    let wid_arg = format!("0x{:x}", win.window_id);
-    match params.action.as_str() {
-        "minimize" => {
-            run_cli_tool("xdotool", &["windowminimize", &wid_arg])?;
+    if matches!(
+        params.action.as_str(),
+        "snap_left" | "snap_right" | "center"
+    ) {
+        let layout = list_displays()?;
+        let disp = win
+            .display_id
+            .as_deref()
+            .and_then(|did| layout.displays.iter().find(|d| d.id == did))
+            .or_else(|| layout.displays.iter().find(|d| d.is_primary))
+            .or_else(|| layout.displays.first())
+            .ok_or_else(|| DesktopError::state_unavailable("No displays found"))?;
+        let wa = disp.work_area;
+        let (x, y, w, h) = match params.action.as_str() {
+            "snap_left" => (
+                wa.x.round() as i32,
+                wa.y.round() as i32,
+                (wa.width / 2.0).round() as i32,
+                wa.height.round() as i32,
+            ),
+            "snap_right" => (
+                (wa.x + wa.width / 2.0).round() as i32,
+                wa.y.round() as i32,
+                (wa.width / 2.0).round() as i32,
+                wa.height.round() as i32,
+            ),
+            _ => (
+                (wa.x + (wa.width - win.bounds.width) / 2.0).round() as i32,
+                (wa.y + (wa.height - win.bounds.height) / 2.0).round() as i32,
+                win.bounds.width.round() as i32,
+                win.bounds.height.round() as i32,
+            ),
+        };
+        return move_window(
+            &MoveWindowParams {
+                app: params.app.clone(),
+                window_id: Some(win.window_id),
+                x: Some(x),
+                y: Some(y),
+                width: Some(w),
+                height: Some(h),
+                display: None,
+            },
+            session,
+        );
+    }
+
+    if !matches!(
+        params.action.as_str(),
+        "minimize" | "maximize" | "restore" | "close"
+    ) {
+        return Err(DesktopError::invalid_args(format!(
+            "Unsupported manage_window action `{}`",
+            params.action
+        )));
+    }
+
+    let mut via_label: String = format!("manage_window:{}", params.action);
+    let mut handled = false;
+    if is_wayland_session() {
+        if let Some(via) = wayland_manage_window(&win, params.action.as_str()) {
+            via_label = format!("{via}:{}", params.action);
+            handled = true;
         }
-        "maximize" => {
-            run_cli_tool(
+    }
+    if !handled && has_x11() && x11_manage_window(&win, params.action.as_str()).is_ok() {
+        via_label = format!("x11_ewmh:{}", params.action);
+        handled = true;
+    }
+    if !handled {
+        let wid_arg = format!("0x{:x}", win.window_id);
+        match params.action.as_str() {
+            "minimize" => run_cli_tool("xdotool", &["windowminimize", &wid_arg])?,
+            "maximize" => run_cli_tool(
                 "wmctrl",
-                &["-i", "-r", &wid_arg, "-b", "add,maximized_vert,maximized_horz"],
-            )?;
-        }
-        "restore" => {
-            run_cli_tool(
+                &[
+                    "-i",
+                    "-r",
+                    &wid_arg,
+                    "-b",
+                    "add,maximized_vert,maximized_horz",
+                ],
+            )?,
+            "restore" => run_cli_tool(
                 "wmctrl",
-                &["-i", "-r", &wid_arg, "-b", "remove,maximized_vert,maximized_horz"],
-            )?;
-        }
-        "close" => {
-            run_cli_tool("wmctrl", &["-i", "-c", &wid_arg])?;
-        }
-        "snap_left" | "snap_right" | "center" => {
-            let layout = list_displays()?;
-            let disp = layout
-                .displays
-                .iter()
-                .find(|d| d.is_primary)
-                .or_else(|| layout.displays.first())
-                .ok_or_else(|| DesktopError::state_unavailable("No displays found"))?;
-            let wa = disp.work_area;
-            let (x, y, w, h) = match params.action.as_str() {
-                "snap_left" => (wa.x as i32, wa.y as i32, (wa.width / 2.0) as i32, wa.height as i32),
-                "snap_right" => ((wa.x + wa.width / 2.0) as i32, wa.y as i32, (wa.width / 2.0) as i32, wa.height as i32),
-                _ => (
-                    (wa.x + (wa.width - win.bounds.width) / 2.0) as i32,
-                    (wa.y + (wa.height - win.bounds.height) / 2.0) as i32,
-                    win.bounds.width as i32,
-                    win.bounds.height as i32,
-                ),
-            };
-            return move_window(
-                &MoveWindowParams {
-                    app: params.app.clone(),
-                    window_id: Some(win.window_id),
-                    x: Some(x),
-                    y: Some(y),
-                    width: Some(w),
-                    height: Some(h),
-                    display: None,
-                },
-                session,
-            );
-        }
-        other => {
-            return Err(DesktopError::invalid_args(format!(
-                "Unsupported manage_window action `{other}`"
-            )));
+                &[
+                    "-i",
+                    "-r",
+                    &wid_arg,
+                    "-b",
+                    "remove,maximized_vert,maximized_horz",
+                ],
+            )?,
+            "close" => run_cli_tool("wmctrl", &["-i", "-c", &wid_arg])?,
+            _ => {}
         }
     }
     if params.action == "close" {
@@ -2735,8 +5723,11 @@ pub fn manage_window(
     }
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
-        via: format!("manage_window:{}", params.action),
-        message: format!("Requested Linux window action `{}` on [{}].", params.action, win.window_id),
+        via: via_label,
+        message: format!(
+            "Requested Linux window action `{}` on [{}].",
+            params.action, win.window_id
+        ),
         window_id: win.window_id,
         pre_action_tree_hash: None,
         allow_hash_verification: false,
@@ -2806,7 +5797,6 @@ pub fn clipboard_op(
             ))
         }
         "write" | "clear" => {
-            use std::io::Write;
             let text = if params.action == "clear" {
                 ""
             } else {
@@ -2911,6 +5901,10 @@ mod tests {
                 is_focused: false,
                 is_password: false,
                 toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
                 native_hwnd: 0,
                 window_hwnd: 54321,
                 bounds: None,

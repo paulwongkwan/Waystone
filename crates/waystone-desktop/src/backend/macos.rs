@@ -314,6 +314,7 @@ fn raw_windows() -> Vec<WindowInfo> {
             is_minimized: false,
             is_maximized: false,
             is_popup: false,
+            is_elevated: false,
             display_id: None,
             scale_factor: None,
         });
@@ -402,6 +403,7 @@ pub fn list_apps() -> Result<Vec<AppInfo>, DesktopError> {
             window_count: 0,
             is_foreground: false,
             is_taskbar: false,
+            is_elevated: false,
             bounds: None,
         });
         entry.window_count += 1;
@@ -651,6 +653,10 @@ fn walk_ax(
             is_focused: false,
             is_password: is_pw,
             toggle_state: None,
+            expand_state: None,
+            is_selected: None,
+            is_read_only: None,
+            is_offscreen: false,
             native_hwnd: 0,
             window_hwnd: win_id,
             bounds,
@@ -1104,6 +1110,8 @@ pub fn get_app_state(
             cursor_pos: None,
             cursor_shape: None,
             caret_rect: None,
+            diff_only_rendered: false,
+            delimit_untrusted: cfg.delimit_untrusted_content,
         });
     }
 
@@ -1135,6 +1143,8 @@ pub fn get_app_state(
         cursor_pos: None,
         cursor_shape: None,
         caret_rect: None,
+        diff_only_rendered: false,
+        delimit_untrusted: cfg.delimit_untrusted_content,
     })
 }
 
@@ -1156,6 +1166,7 @@ pub fn query_elements(
             image_format: ImageFormat::Jpeg,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             region: None,
+            region_spec: None,
             since_tree_hash: None,
             since_image_hash: None,
             only_if_changed: false,
@@ -1163,6 +1174,8 @@ pub fn query_elements(
             interactive_only: false,
             include_ocr: false,
             diff_crop: false,
+            som_overlay: false,
+            diff_only: false,
         },
         cfg,
         session,
@@ -1587,22 +1600,52 @@ pub fn drag(
     let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
     let live_title = live_window_title_for_id(cached.window_id);
     check_sensitive_mac(&cached.app_name, &live_title, cfg, false)?;
-    let (fx, fy) = resolve_point_to_screen(
-        params.from_x,
-        params.from_y,
-        params.coord_space,
-        params.screenshot_id.as_deref(),
-        cached.window_bounds,
-        cached.image_meta.as_deref(),
-    )?;
-    let (tx, ty) = resolve_point_to_screen(
-        params.to_x,
-        params.to_y,
-        params.coord_space,
-        params.screenshot_id.as_deref(),
-        cached.window_bounds,
-        cached.image_meta.as_deref(),
-    )?;
+    let (fx, fy) = if params.from_element_index.is_some() || params.from_element_id.is_some() {
+        let rec = lookup_cached_mac_element(
+            &cached,
+            params.from_element_index,
+            params.from_element_id.as_deref(),
+        )?;
+        rec.bounds
+            .ok_or_else(|| DesktopError::state_unavailable("Source drag element has no bounds"))?
+            .center()
+    } else if let (Some(x), Some(y)) = (params.from_x, params.from_y) {
+        resolve_point_to_screen(
+            x,
+            y,
+            params.coord_space,
+            params.screenshot_id.as_deref(),
+            cached.window_bounds,
+            cached.image_meta.as_deref(),
+        )?
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide source drag target (`from_element_id`/`from_element_index` or `from_x`/`from_y`)",
+        ));
+    };
+    let (tx, ty) = if params.to_element_index.is_some() || params.to_element_id.is_some() {
+        let rec = lookup_cached_mac_element(
+            &cached,
+            params.to_element_index,
+            params.to_element_id.as_deref(),
+        )?;
+        rec.bounds
+            .ok_or_else(|| DesktopError::state_unavailable("Destination drag element has no bounds"))?
+            .center()
+    } else if let (Some(x), Some(y)) = (params.to_x, params.to_y) {
+        resolve_point_to_screen(
+            x,
+            y,
+            params.coord_space,
+            params.screenshot_id.as_deref(),
+            cached.window_bounds,
+            cached.image_meta.as_deref(),
+        )?
+    } else {
+        return Err(DesktopError::invalid_args(
+            "Provide destination drag target (`to_element_id`/`to_element_index` or `to_x`/`to_y`)",
+        ));
+    };
     let (down_t, drag_t, up_t, btn) = match params.mouse_button.to_ascii_lowercase().as_str() {
         "right" => (3u32, 7u32, 4u32, 1u32),
         "middle" => (25u32, 27u32, 26u32, 2u32),
@@ -1854,6 +1897,7 @@ pub fn focus_window(
 
 pub fn capture_screen(
     params: &CaptureScreenParams,
+    _session: &SessionStore,
 ) -> Result<ScreenCapture, DesktopError> {
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         return Err(DesktopError::perm_denied(
@@ -2404,4 +2448,81 @@ pub fn clipboard_op(
             "Unsupported clipboard action `{other}`"
         ))),
     }
+}
+
+
+pub fn element_at_point(
+    params: &crate::backend::ElementAtPointParams,
+    _cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<crate::model::ElementAtPointResult, DesktopError> {
+    let cached = params
+        .window_id
+        .and_then(|wid| session.get_by_window_id(wid))
+        .or_else(|| params.app.as_deref().and_then(|a| session.get(a)));
+    let bounds = cached
+        .as_ref()
+        .map(|c| c.window_bounds)
+        .unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        });
+    let (sx, sy) = resolve_point_to_screen(
+        params.x,
+        params.y,
+        params.coord_space,
+        params.screenshot_id.as_deref(),
+        bounds,
+        cached.as_ref().and_then(|c| c.image_meta.as_deref()),
+    )?;
+    let element = cached.as_ref().and_then(|c| {
+        c.elements
+            .iter()
+            .filter(|e| {
+                e.bounds.is_some_and(|b| {
+                    sx >= b.x && sx <= b.x + b.width && sy >= b.y && sy <= b.y + b.height
+                })
+            })
+            .min_by(|a, b| {
+                let aa = a.bounds.map(|r| r.width * r.height).unwrap_or(f64::INFINITY);
+                let ba = b.bounds.map(|r| r.width * r.height).unwrap_or(f64::INFINITY);
+                aa.partial_cmp(&ba).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .cloned()
+    });
+    Ok(crate::model::ElementAtPointResult {
+        screen_x: sx,
+        screen_y: sy,
+        window_id: cached.as_ref().map(|c| c.window_id),
+        pid: cached.as_ref().map(|c| c.pid),
+        app_name: cached.as_ref().map(|c| c.app_name.clone()),
+        is_occluded: false,
+        occluding_window_title: None,
+        occluding_pid: None,
+        element,
+    })
+}
+
+pub fn get_focused_element(
+    params: &crate::backend::FocusedElementParams,
+    _cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<crate::model::FocusedElementResult, DesktopError> {
+    let cached = params
+        .window_id
+        .and_then(|wid| session.get_by_window_id(wid))
+        .or_else(|| params.app.as_deref().and_then(|a| session.get(a)));
+    let element = cached
+        .as_ref()
+        .and_then(|c| c.elements.iter().find(|e| e.is_focused).cloned());
+    Ok(crate::model::FocusedElementResult {
+        app_name: cached.as_ref().map(|c| c.app_name.clone()),
+        pid: cached.as_ref().map(|c| c.pid),
+        window_id: cached.as_ref().map(|c| c.window_id),
+        element,
+        selected_text: None,
+        caret_rect: None,
+    })
 }

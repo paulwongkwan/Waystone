@@ -502,6 +502,263 @@ pub fn to_x11_keysym_code(key: KeyCode) -> Option<u32> {
     Some(ks)
 }
 
+/// Maps `KeyCode` to Linux evdev `(keycode, needs_shift)` from `linux/input-event-codes.h`.
+/// Used by `ydotool key` across all Wayland compositors (GNOME, KDE, Hyprland, Sway, Niri).
+#[allow(dead_code)]
+pub fn to_linux_evdev_keycode(key: KeyCode) -> Option<(u16, bool)> {
+    let mut needs_shift = false;
+    let code = match key {
+        KeyCode::Escape => 1,
+        KeyCode::Backspace => 14,
+        KeyCode::Tab => 15,
+        KeyCode::Enter => 28,
+        KeyCode::Space => 57,
+        KeyCode::CapsLock => 58,
+        KeyCode::F(1) => 59,
+        KeyCode::F(2) => 60,
+        KeyCode::F(3) => 61,
+        KeyCode::F(4) => 62,
+        KeyCode::F(5) => 63,
+        KeyCode::F(6) => 64,
+        KeyCode::F(7) => 65,
+        KeyCode::F(8) => 66,
+        KeyCode::F(9) => 67,
+        KeyCode::F(10) => 68,
+        KeyCode::F(11) => 87,
+        KeyCode::F(12) => 88,
+        KeyCode::F(13) => 183,
+        KeyCode::F(14) => 184,
+        KeyCode::F(15) => 185,
+        KeyCode::F(16) => 186,
+        KeyCode::F(17) => 187,
+        KeyCode::F(18) => 188,
+        KeyCode::F(19) => 189,
+        KeyCode::F(20) => 190,
+        KeyCode::F(21) => 191,
+        KeyCode::F(22) => 192,
+        KeyCode::F(23) => 193,
+        KeyCode::F(24) => 194,
+        KeyCode::PrintScreen => 99,
+        KeyCode::Home => 102,
+        KeyCode::Up => 103,
+        KeyCode::PageUp => 104,
+        KeyCode::Left => 105,
+        KeyCode::Right => 106,
+        KeyCode::End => 107,
+        KeyCode::Down => 108,
+        KeyCode::PageDown => 109,
+        KeyCode::Insert => 110,
+        KeyCode::Delete => 111,
+        KeyCode::Pause => 119,
+        KeyCode::Numpad(0) => 82,
+        KeyCode::Numpad(1) => 79,
+        KeyCode::Numpad(2) => 80,
+        KeyCode::Numpad(3) => 81,
+        KeyCode::Numpad(4) => 75,
+        KeyCode::Numpad(5) => 76,
+        KeyCode::Numpad(6) => 77,
+        KeyCode::Numpad(7) => 71,
+        KeyCode::Numpad(8) => 72,
+        KeyCode::Numpad(9) => 73,
+        KeyCode::Char(c) => {
+            if c.is_ascii_uppercase() {
+                needs_shift = true;
+            }
+            match c {
+                '1' => 2,
+                '!' => { needs_shift = true; 2 }
+                '2' => 3,
+                '@' => { needs_shift = true; 3 }
+                '3' => 4,
+                '#' => { needs_shift = true; 4 }
+                '4' => 5,
+                '$' => { needs_shift = true; 5 }
+                '5' => 6,
+                '%' => { needs_shift = true; 6 }
+                '6' => 7,
+                '^' => { needs_shift = true; 7 }
+                '7' => 8,
+                '&' => { needs_shift = true; 8 }
+                '8' => 9,
+                '*' => { needs_shift = true; 9 }
+                '9' => 10,
+                '(' => { needs_shift = true; 10 }
+                '0' => 11,
+                ')' => { needs_shift = true; 11 }
+                '-' => 12,
+                '_' => { needs_shift = true; 12 }
+                '=' => 13,
+                '+' => { needs_shift = true; 13 }
+                'q' | 'Q' => 16,
+                'w' | 'W' => 17,
+                'e' | 'E' => 18,
+                'r' | 'R' => 19,
+                't' | 'T' => 20,
+                'y' | 'Y' => 21,
+                'u' | 'U' => 22,
+                'i' | 'I' => 23,
+                'o' | 'O' => 24,
+                'p' | 'P' => 25,
+                '[' => 26,
+                '{' => { needs_shift = true; 26 }
+                ']' => 27,
+                '}' => { needs_shift = true; 27 }
+                'a' | 'A' => 30,
+                's' | 'S' => 31,
+                'd' | 'D' => 32,
+                'f' | 'F' => 33,
+                'g' | 'G' => 34,
+                'h' | 'H' => 35,
+                'j' | 'J' => 36,
+                'k' | 'K' => 37,
+                'l' | 'L' => 38,
+                ';' => 39,
+                ':' => { needs_shift = true; 39 }
+                '\'' => 40,
+                '"' => { needs_shift = true; 40 }
+                '`' => 41,
+                '~' => { needs_shift = true; 41 }
+                '\\' => 43,
+                '|' => { needs_shift = true; 43 }
+                'z' | 'Z' => 44,
+                'x' | 'X' => 45,
+                'c' | 'C' => 46,
+                'v' | 'V' => 47,
+                'b' | 'B' => 48,
+                'n' | 'N' => 49,
+                'm' | 'M' => 50,
+                ',' => 51,
+                '<' => { needs_shift = true; 51 }
+                '.' => 52,
+                '>' => { needs_shift = true; 52 }
+                '/' => 53,
+                '?' => { needs_shift = true; 53 }
+                ' ' => 57,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((code, needs_shift))
+}
+
+/// Formats `ParsedKey` as `ydotool key` evdev `<code:1> ... <code:0>` arguments.
+#[allow(dead_code)]
+pub fn format_ydotool_key_args(parsed: &ParsedKey) -> Option<Vec<String>> {
+    let (main_code, needs_shift) = to_linux_evdev_keycode(parsed.key)?;
+    let mut mod_codes: Vec<u16> = parsed
+        .modifiers
+        .iter()
+        .map(|m| match m {
+            Modifier::Ctrl => 29,   // KEY_LEFTCTRL
+            Modifier::Shift => 42,  // KEY_LEFTSHIFT
+            Modifier::Alt => 56,    // KEY_LEFTALT
+            Modifier::Super => 125, // KEY_LEFTMETA
+        })
+        .collect();
+    if needs_shift && !mod_codes.contains(&42) {
+        mod_codes.push(42);
+    }
+    let mut args = Vec::with_capacity(mod_codes.len() * 2 + 2);
+    for &mc in &mod_codes {
+        args.push(format!("{mc}:1"));
+    }
+    args.push(format!("{main_code}:1"));
+    args.push(format!("{main_code}:0"));
+    for &mc in mod_codes.iter().rev() {
+        args.push(format!("{mc}:0"));
+    }
+    Some(args)
+}
+
+/// Formats `ParsedKey` as a `dotool` `key <chord>` command line.
+#[allow(dead_code)]
+pub fn format_dotool_key_spec(parsed: &ParsedKey) -> Option<String> {
+    let mut needs_shift = false;
+    let main: String = match parsed.key {
+        KeyCode::Enter => "enter".into(),
+        KeyCode::Tab => "tab".into(),
+        KeyCode::Backspace => "backspace".into(),
+        KeyCode::Escape => "esc".into(),
+        KeyCode::Space => "space".into(),
+        KeyCode::Delete => "delete".into(),
+        KeyCode::Insert => "insert".into(),
+        KeyCode::Home => "home".into(),
+        KeyCode::End => "end".into(),
+        KeyCode::PageUp => "pageup".into(),
+        KeyCode::PageDown => "pagedown".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        KeyCode::CapsLock => "capslock".into(),
+        KeyCode::PrintScreen => "sysrq".into(),
+        KeyCode::Pause => "pause".into(),
+        KeyCode::F(n) if (1..=24).contains(&n) => format!("f{n}"),
+        KeyCode::Numpad(n) if n <= 9 => format!("kp{n}"),
+        KeyCode::Char(c) => {
+            if c.is_ascii_uppercase() {
+                needs_shift = true;
+            }
+            match c {
+                'a'..='z' => c.to_string(),
+                'A'..='Z' => c.to_ascii_lowercase().to_string(),
+                '0'..='9' => c.to_string(),
+                ' ' => "space".into(),
+                '-' => "minus".into(),
+                '_' => { needs_shift = true; "minus".into() }
+                '=' => "equal".into(),
+                '+' => { needs_shift = true; "equal".into() }
+                '[' => "leftbrace".into(),
+                '{' => { needs_shift = true; "leftbrace".into() }
+                ']' => "rightbrace".into(),
+                '}' => { needs_shift = true; "rightbrace".into() }
+                ';' => "semicolon".into(),
+                ':' => { needs_shift = true; "semicolon".into() }
+                '\'' => "apostrophe".into(),
+                '"' => { needs_shift = true; "apostrophe".into() }
+                '`' => "grave".into(),
+                '~' => { needs_shift = true; "grave".into() }
+                '\\' => "backslash".into(),
+                '|' => { needs_shift = true; "backslash".into() }
+                ',' => "comma".into(),
+                '<' => { needs_shift = true; "comma".into() }
+                '.' => "dot".into(),
+                '>' => { needs_shift = true; "dot".into() }
+                '/' => "slash".into(),
+                '?' => { needs_shift = true; "slash".into() }
+                '!' => { needs_shift = true; "1".into() }
+                '@' => { needs_shift = true; "2".into() }
+                '#' => { needs_shift = true; "3".into() }
+                '$' => { needs_shift = true; "4".into() }
+                '%' => { needs_shift = true; "5".into() }
+                '^' => { needs_shift = true; "6".into() }
+                '&' => { needs_shift = true; "7".into() }
+                '*' => { needs_shift = true; "8".into() }
+                '(' => { needs_shift = true; "9".into() }
+                ')' => { needs_shift = true; "0".into() }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut parts: Vec<String> = parsed
+        .modifiers
+        .iter()
+        .map(|m| match m {
+            Modifier::Ctrl => "ctrl".to_string(),
+            Modifier::Shift => "shift".to_string(),
+            Modifier::Alt => "alt".to_string(),
+            Modifier::Super => "super".to_string(),
+        })
+        .collect();
+    if needs_shift && !parts.iter().any(|p| p == "shift") {
+        parts.push("shift".to_string());
+    }
+    parts.push(main);
+    Some(parts.join("+"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +846,44 @@ mod tests {
                 "unexpected vk/shift for `{ch}`"
             );
         }
+    }
+
+    #[test]
+    fn maps_linux_evdev_ydotool_and_dotool_chords() {
+        let ctrl_c = parse_key_spec("Ctrl+c").unwrap();
+        assert_eq!(
+            format_ydotool_key_args(&ctrl_c),
+            Some(vec!["29:1".into(), "46:1".into(), "46:0".into(), "29:0".into()])
+        );
+        assert_eq!(format_dotool_key_spec(&ctrl_c).as_deref(), Some("ctrl+c"));
+
+        let bang = parse_key_spec("!").unwrap();
+        assert_eq!(to_linux_evdev_keycode(bang.key), Some((2, true)));
+        assert_eq!(
+            format_ydotool_key_args(&bang),
+            Some(vec!["42:1".into(), "2:1".into(), "2:0".into(), "42:0".into()])
+        );
+        assert_eq!(format_dotool_key_spec(&bang).as_deref(), Some("shift+1"));
+
+        let ctrl_shift_a = parse_key_spec("Ctrl+Shift+A").unwrap();
+        assert_eq!(
+            format_ydotool_key_args(&ctrl_shift_a),
+            Some(vec![
+                "29:1".into(),
+                "42:1".into(),
+                "30:1".into(),
+                "30:0".into(),
+                "42:0".into(),
+                "29:0".into(),
+            ])
+        );
+        assert_eq!(
+            format_dotool_key_spec(&ctrl_shift_a).as_deref(),
+            Some("ctrl+shift+a")
+        );
+
+        let enter = parse_key_spec("Return").unwrap();
+        assert_eq!(to_linux_evdev_keycode(enter.key), Some((28, false)));
+        assert_eq!(format_dotool_key_spec(&enter).as_deref(), Some("enter"));
     }
 }

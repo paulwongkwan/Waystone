@@ -3,6 +3,7 @@ pub mod backend;
 pub mod image_enc;
 pub mod jpeg_enc;
 pub mod keys;
+pub mod linux_support;
 pub mod model;
 pub mod ocr;
 pub mod overlay_render;

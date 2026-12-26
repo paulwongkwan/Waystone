@@ -46,12 +46,14 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "private_app": { "type": "string", "description": "Optional app name/title/PID to isolate (compositing only that app's windows onto black)" },
                     "region": {
                         "type": "object",
-                        "description": "Optional crop rectangle in physical pixels relative to the captured origin",
+                        "description": "Optional crop rectangle (physical px relative to captured origin by default, or set coord_space=\"normalized\" for 0..=1000 / \"screenshot\" with screenshot_id)",
                         "properties": {
                             "x": { "type": "number" },
                             "y": { "type": "number" },
-                            "width": { "type": "number", "minimum": 24 },
-                            "height": { "type": "number", "minimum": 24 }
+                            "width": { "type": "number", "exclusiveMinimum": 0 },
+                            "height": { "type": "number", "exclusiveMinimum": 0 },
+                            "coord_space": { "type": "string", "enum": ["window", "screen", "screenshot", "normalized"] },
+                            "screenshot_id": { "type": "string" }
                         },
                         "required": ["x", "y", "width", "height"],
                         "additionalProperties": false
@@ -115,16 +117,20 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "since_image_hash": { "type": "string", "description": "Previous image_hash for delta/unchanged checks" },
                     "only_if_changed": { "type": "boolean", "default": false, "description": "Return unchanged: true when hashes match" },
                     "private_window_only": { "type": "boolean", "default": false, "description": "Capture only the target window surface without occluding windows" },
-                    "include_ocr": { "type": "boolean", "default": false, "description": "Run OCR fallback to emit OcrText elements (auto-runs when AX tree has <= 3 nodes if enabled)" },
+                    "include_ocr": { "type": "boolean", "default": false, "description": "Run native OS / OCR fallback to emit OcrText elements" },
                     "diff_crop": { "type": "boolean", "default": false, "description": "When since_image_hash is provided and changes exist, crop screenshot to the changed bounding box" },
+                    "som_overlay": { "type": "boolean", "default": false, "description": "Burn numbered Set-of-Mark index badges ([1], [2], ...) for interactive/OCR elements onto the returned screenshot" },
+                    "diff_only": { "type": "boolean", "default": false, "description": "Return only added/removed/changed accessibility elements since since_tree_hash (or last cached snapshot) to save tokens" },
                     "region": {
                         "type": "object",
-                        "description": "Optional crop rectangle in window-local pixels before encoding",
+                        "description": "Optional crop rectangle (window-local px by default, or set coord_space=\"normalized\" for 0..=1000 / \"screenshot\" with screenshot_id for 2-step zoom)",
                         "properties": {
                             "x": { "type": "number" },
                             "y": { "type": "number" },
-                            "width": { "type": "number", "minimum": 24 },
-                            "height": { "type": "number", "minimum": 24 }
+                            "width": { "type": "number", "exclusiveMinimum": 0 },
+                            "height": { "type": "number", "exclusiveMinimum": 0 },
+                            "coord_space": { "type": "string", "enum": ["window", "screen", "screenshot", "normalized"] },
+                            "screenshot_id": { "type": "string" }
                         },
                         "required": ["x", "y", "width", "height"],
                         "additionalProperties": false
@@ -178,6 +184,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
+                    "ocr_text": { "type": "string", "description": "Visible text phrase to locate via OCR/AX and click its center (ideal for canvas/GPU apps)" },
                     "x": { "type": "number", "description": "X coordinate" },
                     "y": { "type": "number", "description": "Y coordinate" },
                     "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space: window (default), normalized (0..=1000), screenshot, or screen (physical desktop px)" },
@@ -203,6 +210,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
+                    "ocr_text": { "type": "string", "description": "Visible text phrase to locate via OCR/AX and click its center (ideal for canvas/GPU apps)" },
                     "x": { "type": "number", "description": "X coordinate" },
                     "y": { "type": "number", "description": "Y coordinate" },
                     "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for (x, y)" },
@@ -224,7 +232,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
-                    "action": { "type": "string", "enum": ["invoke", "default_action", "toggle", "select", "expand", "collapse", "focus", "increment", "decrement"], "description": "Accessibility action name" },
+                    "action": { "type": "string", "enum": ["invoke", "default_action", "toggle", "select", "expand", "collapse", "focus", "scroll_into_view", "increment", "decrement"], "description": "Accessibility action name" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
@@ -256,12 +264,16 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
         },
         DesktopToolDef {
             name: "drag".into(),
-            description: "Desktop mouse drag: drag from (from_x, from_y) to (to_x, to_y) in a window (window-local px by default; prefer move_window for exact placement).".into(),
+            description: "Desktop mouse drag: drag between elements (from_element_id/index -> to_element_id/index) or coordinates (from_x, from_y -> to_x, to_y).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
+                    "from_element_id": { "type": "string", "description": "Source element ID from get_app_state or query_elements" },
+                    "from_element_index": { "type": "integer", "minimum": 1, "description": "Source element index" },
+                    "to_element_id": { "type": "string", "description": "Destination element ID from get_app_state or query_elements" },
+                    "to_element_index": { "type": "integer", "minimum": 1, "description": "Destination element index" },
                     "from_x": { "type": "number" },
                     "from_y": { "type": "number" },
                     "to_x": { "type": "number" },
@@ -275,13 +287,12 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky drag" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
-                "required": ["from_x", "from_y", "to_x", "to_y"],
                 "additionalProperties": false
             }),
         },
         DesktopToolDef {
             name: "type_text".into(),
-            description: "Desktop keyboard typing: type non-empty text into a window's focused control or target element.".into(),
+            description: "Desktop keyboard typing: type or paste non-empty text into a window's focused control or target element, with optional clear_first and submit.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -291,6 +302,9 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "element_id": { "type": "string", "description": "Element ID to focus before typing" },
                     "element_index": { "type": "integer", "minimum": 1, "description": "Optional element index to focus before typing" },
                     "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto)" },
+                    "input_mode": { "type": "string", "enum": ["auto", "keys", "paste"], "default": "auto", "description": "Text entry mode: auto/keys (keystrokes) or paste (fast clipboard paste with automatic clipboard restore)" },
+                    "clear_first": { "type": "boolean", "default": false, "description": "Select-all and clear the target field before typing" },
+                    "submit": { "type": "boolean", "default": false, "description": "Press Return/Enter immediately after typing" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags risky input" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
@@ -422,9 +436,10 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "tool": { "type": "string", "enum": ["click", "hover", "type_text", "press_key", "scroll", "drag", "perform_secondary_action", "set_value", "focus_window", "move_window", "wait"] },
+                                "tool": { "type": "string", "enum": ["click", "hover", "type_text", "press_key", "scroll", "drag", "perform_secondary_action", "set_value", "focus_window", "move_window", "wait", "wait_for_state"] },
                                 "args": { "type": "object" },
-                                "ms": { "type": "integer", "minimum": 10, "maximum": 10000, "description": "Wait duration in ms when tool=\"wait\"" }
+                                "ms": { "type": "integer", "minimum": 10, "maximum": 10000, "description": "Wait duration in ms when tool=\"wait\"" },
+                                "optional": { "type": "boolean", "default": false, "description": "If true, log and skip step failure instead of aborting the batch" }
                             },
                             "required": ["tool"],
                             "additionalProperties": false
@@ -484,6 +499,35 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        DesktopToolDef {
+            name: "element_at_point".into(),
+            description: "Hit-test a screen or window coordinate in O(1) to inspect the live UI element underneath and detect whether another window occludes the target.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Optional app name, executable, window title, or PID (needed for window/normalized/screenshot coordinates and occlusion checks)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
+                    "x": { "type": "number", "description": "X coordinate" },
+                    "y": { "type": "number", "description": "Y coordinate" },
+                    "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "screen", "description": "Coordinate space (default screen physical px; window/normalized/screenshot when app/window_id provided)" },
+                    "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\" or zoomed \"normalized\"" }
+                },
+                "required": ["x", "y"],
+                "additionalProperties": false
+            }),
+        },
+        DesktopToolDef {
+            name: "get_focused_element".into(),
+            description: "Inspect the currently keyboard-focused UI control, text selection, and caret rectangle in O(1) without walking the full accessibility tree.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Optional app filter (omit to inspect whichever window currently has keyboard focus)" },
+                    "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id filter" }
+                },
                 "additionalProperties": false
             }),
         },

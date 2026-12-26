@@ -1272,7 +1272,7 @@ for line in sys.stdin:
         assert!(disabled_call.is_error);
 
         let expected_dp_count = waystone_desktop::tools::tool_definitions().len();
-        assert_eq!(expected_dp_count, 23);
+        assert_eq!(expected_dp_count, 25);
 
         // Enable desktop-pilot -> supported tools indexed immediately in SQLite.
         gw.set_plugin_enabled("desktop-pilot", true).await.unwrap();
@@ -1393,6 +1393,8 @@ for line in sys.stdin:
             "query_elements",
             "wait_for_state",
             "annotate_screen",
+            "element_at_point",
+            "get_focused_element",
         ] {
             assert!(
                 gw.is_tool_blocked("desktop-pilot", obs).is_none(),
@@ -2535,7 +2537,7 @@ for line in sys.stdin:
             .into_iter()
             .find(|m| m.id == "desktop-pilot")
             .unwrap();
-        assert!(dp.description.contains("23 tools"));
+        assert!(dp.description.contains("25 tools"));
 
         // Notification tools/call with invalid params returns None (no response)
         let notif_req: JsonRpcRequest =

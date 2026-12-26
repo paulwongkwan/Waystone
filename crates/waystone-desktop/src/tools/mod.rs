@@ -31,7 +31,7 @@ mod tests {
     #[test]
     fn all_19_tools_have_strict_object_schemas_and_global_default_on() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 23);
+        assert_eq!(defs.len(), 25);
         for d in defs {
             assert_eq!(d.input_schema["type"], "object");
             assert_eq!(d.input_schema["additionalProperties"], false);
@@ -39,7 +39,7 @@ mod tests {
         }
         let os_defs = tool_definitions();
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        assert_eq!(os_defs.len(), 23);
+        assert_eq!(os_defs.len(), 25);
 
         let default_cfg = DesktopConfig::from_env_map(&std::collections::BTreeMap::new());
         assert!(default_cfg.allow_global_input);
@@ -556,6 +556,10 @@ mod tests {
                 is_focused: false,
                 is_password: false,
                 toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
                 native_hwnd: 0,
                 window_hwnd: 777777,
                 bounds: None,
@@ -635,6 +639,10 @@ mod tests {
                 is_focused: false,
                 is_password: false,
                 toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
                 native_hwnd: 0,
                 window_hwnd: 54321,
                 bounds: None,
@@ -708,6 +716,315 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(1200),
             "wait_for_state(timeout_ms=200) took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn som_overlay_draws_badges_while_preserving_clean_dhash() {
+        let w = 320u32;
+        let h = 240u32;
+        let mut bgra = vec![40u8; (w as usize) * (h as usize) * 4];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let wb = crate::model::Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 320.0,
+            height: 240.0,
+        };
+        let els = vec![
+            crate::model::ElementRecord {
+                index: 1,
+                element_id: "aid:Button:save".into(),
+                runtime_id: vec![],
+                automation_id: "save".into(),
+                name: "Save".into(),
+                name_digest: crate::model::name_digest("Save"),
+                role: "Button".into(),
+                class_name: String::new(),
+                value: None,
+                is_enabled: true,
+                is_focused: false,
+                is_password: false,
+                toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
+                native_hwnd: 0,
+                window_hwnd: 1,
+                bounds: Some(crate::model::Rect {
+                    x: 120.0,
+                    y: 80.0,
+                    width: 60.0,
+                    height: 28.0,
+                }),
+                actions: vec!["invoke".into()],
+            },
+            crate::model::ElementRecord {
+                index: 2,
+                element_id: "aid:Edit:pw".into(),
+                runtime_id: vec![],
+                automation_id: "pw".into(),
+                name: "Password".into(),
+                name_digest: crate::model::name_digest("Password"),
+                role: "Edit".into(),
+                class_name: String::new(),
+                value: Some("[REDACTED]".into()),
+                is_enabled: true,
+                is_focused: false,
+                is_password: true,
+                toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
+                native_hwnd: 0,
+                window_hwnd: 1,
+                bounds: Some(crate::model::Rect {
+                    x: 120.0,
+                    y: 120.0,
+                    width: 100.0,
+                    height: 24.0,
+                }),
+                actions: vec![],
+            },
+        ];
+        let som = crate::image_enc::SomOverlayContext {
+            elements: &els,
+            window_bounds: wb,
+            extra_offset_x: 0.0,
+            extra_offset_y: 0.0,
+        };
+        let (plain_b64, plain_meta) = crate::image_enc::capture_slice_to_encoded_image_with_som(
+            &bgra,
+            w,
+            h,
+            640,
+            crate::image_enc::ImageFormat::Png,
+            2_000_000,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let (som_b64, som_meta) = crate::image_enc::capture_slice_to_encoded_image_with_som(
+            &bgra,
+            w,
+            h,
+            640,
+            crate::image_enc::ImageFormat::Png,
+            2_000_000,
+            None,
+            true,
+            Some(&som),
+        )
+        .unwrap();
+        // Encoded pixels differ (badge drawn), but clean dHash matches!
+        assert_ne!(plain_b64, som_b64);
+        assert_eq!(plain_meta.image_hash, som_meta.image_hash);
+    }
+
+    #[test]
+    fn region_zoom_and_ax_diff_tree_and_safety_scope_work() {
+        let origin = crate::model::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2160.0,
+        };
+        // Normalized 0..=1000 top-right quadrant -> 1920x1080 crop at (1920, 0)
+        let norm_spec = crate::model::RegionSpec {
+            rect: crate::model::Rect {
+                x: 500.0,
+                y: 0.0,
+                width: 500.0,
+                height: 500.0,
+            },
+            coord_space: crate::model::CoordSpace::Normalized,
+            screenshot_id: None,
+        };
+        let resolved = crate::session::resolve_region_to_local_pixels(&norm_spec, origin, None).unwrap();
+        assert!((resolved.x - 1920.0).abs() < 1e-6);
+        assert!((resolved.width - 1920.0).abs() < 1e-6);
+        assert!((resolved.height - 1080.0).abs() < 1e-6);
+
+        // Screenshot-space zoomed crop chains off prior cached ImageMeta
+        let meta = crate::model::ImageMeta {
+            width: 1280,
+            height: 720,
+            scale_x: 3.0,
+            scale_y: 3.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            raw_bytes: 50_000,
+            budget_scaled: false,
+            max_image_bytes: 110_000,
+            screenshot_id: "ss-zoom-1".into(),
+            is_region: false,
+            mime_type: "image/jpeg".into(),
+            image_hash: String::new(),
+            changed_regions: vec![],
+            changed_ratio: None,
+            patch_grid: vec![],
+        };
+        let ss_spec = crate::model::RegionSpec {
+            rect: crate::model::Rect {
+                x: 100.0,
+                y: 50.0,
+                width: 200.0,
+                height: 100.0,
+            },
+            coord_space: crate::model::CoordSpace::Screenshot,
+            screenshot_id: Some("ss-zoom-1".into()),
+        };
+        let z = crate::session::resolve_region_to_local_pixels(&ss_spec, origin, Some(&meta)).unwrap();
+        assert!((z.x - 300.0).abs() < 1e-6);
+        assert!((z.y - 150.0).abs() < 1e-6);
+        assert!((z.width - 600.0).abs() < 1e-6);
+        assert!((z.height - 300.0).abs() < 1e-6);
+
+        // AX diff tree shows +, ~, - accurately with rich state flags
+        let mk = |idx: usize, id: &str, name: &str, exp: Option<&str>, sel: Option<bool>| {
+            crate::model::ElementRecord {
+                index: idx,
+                element_id: id.into(),
+                runtime_id: vec![],
+                automation_id: String::new(),
+                name: name.into(),
+                name_digest: crate::model::name_digest(name),
+                role: "TreeItem".into(),
+                class_name: String::new(),
+                value: None,
+                is_enabled: true,
+                is_focused: false,
+                is_password: false,
+                toggle_state: None,
+                expand_state: exp.map(ToString::to_string),
+                is_selected: sel,
+                is_read_only: Some(true),
+                is_offscreen: false,
+                native_hwnd: 0,
+                window_hwnd: 1,
+                bounds: None,
+                actions: vec!["scroll_into_view".into()],
+            }
+        };
+        let prev = vec![
+            mk(1, "el:1", "Folder A", Some("collapsed"), Some(false)),
+            mk(2, "el:2", "Old Item", None, None),
+        ];
+        let curr = vec![
+            mk(1, "el:1", "Folder A", Some("expanded"), Some(true)),
+            mk(2, "el:3", "New Child", None, None),
+        ];
+        let diff = crate::model::compute_ax_diff_tree(&prev, &curr, origin);
+        assert!(diff.contains("~ [1] TreeItem \"Folder A\" (expanded) (selected) (read-only)"));
+        assert!(diff.contains("+ [2] TreeItem \"New Child\""));
+        assert!(diff.contains("- [2] TreeItem \"Old Item\" (el:2)"));
+
+        // Safety app allowlist
+        assert!(crate::safety::is_app_allowed("notepad", "Untitled", &[]));
+        assert!(crate::safety::is_app_allowed(
+            "notepad",
+            "Untitled",
+            &["notepad".into()]
+        ));
+        assert!(!crate::safety::is_app_allowed(
+            "powershell",
+            "Admin",
+            &["notepad".into()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_blocks_mutations_and_batch_supports_optional_steps() {
+        let session = Arc::new(SessionStore::new());
+        let mut ro_map = std::collections::BTreeMap::new();
+        ro_map.insert("WAYSTONE_DESKTOP_READ_ONLY".into(), "1".into());
+        let ro_cfg = DesktopConfig::from_env_map(&ro_map);
+        assert!(ro_cfg.read_only);
+
+        let blocked = exec(
+            "click",
+            json!({"app": "Notepad", "x": 10, "y": 10}),
+            ro_cfg.clone(),
+            Arc::clone(&session),
+        )
+        .await;
+        assert!(blocked.is_error);
+        assert_eq!(blocked.structured_content.unwrap()["code"], "PERM_DENIED");
+
+        let blocked_clip_write = exec(
+            "clipboard",
+            json!({"action": "write", "text": "hello"}),
+            ro_cfg.clone(),
+            Arc::clone(&session),
+        )
+        .await;
+        assert!(blocked_clip_write.is_error);
+        assert_eq!(
+            blocked_clip_write.structured_content.unwrap()["code"],
+            "PERM_DENIED"
+        );
+
+        let allowed_annotate = exec(
+            "annotate_screen",
+            json!({"action": "clear"}),
+            ro_cfg,
+            Arc::clone(&session),
+        )
+        .await;
+        assert!(!allowed_annotate.is_error);
+
+        // Batch with an optional failing step continues and completes subsequent wait step!
+        let batch_res = exec(
+            "batch_actions",
+            json!({
+                "steps": [
+                    {"tool": "click", "optional": true, "args": {"app": "NonExistentAppXYZ123", "x": 10, "y": 10}},
+                    {"tool": "wait", "ms": 15}
+                ],
+                "include_state_after": false
+            }),
+            DesktopConfig::default(),
+            session,
+        )
+        .await;
+        assert!(!batch_res.is_error, "batch with optional failing step should succeed");
+        let sc = batch_res.structured_content.unwrap();
+        assert_eq!(sc["completed_steps"], 1);
+        assert_eq!(sc["skipped_optional_steps"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn live_windows_element_at_point_and_get_focused_element_smoke() {
+        let session = Arc::new(SessionStore::new());
+        let cfg = DesktopConfig::default();
+
+        let hit = exec(
+            "element_at_point",
+            json!({"x": 100, "y": 100, "coord_space": "screen"}),
+            cfg.clone(),
+            Arc::clone(&session),
+        )
+        .await;
+        assert!(!hit.is_error, "element_at_point failed: {:?}", hit.content);
+        let hit_text = match &hit.content[0] {
+            DesktopContent::Text(t) => t,
+            _ => panic!("expected text"),
+        };
+        let hit_json: Value = serde_json::from_str(hit_text).unwrap();
+        assert_eq!(hit_json["screen_x"], 100.0);
+        assert_eq!(hit_json["screen_y"], 100.0);
+
+        let focused = exec("get_focused_element", json!({}), cfg, session).await;
+        assert!(
+            !focused.is_error,
+            "get_focused_element failed: {:?}",
+            focused.content
         );
     }
 }

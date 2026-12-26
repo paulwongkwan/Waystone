@@ -79,6 +79,7 @@ pub(super) async fn execute_batch_actions(
         "focus_window",
         "move_window",
         "wait",
+        "wait_for_state",
     ];
     for (idx, step) in steps.iter().enumerate() {
         let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
@@ -107,6 +108,7 @@ pub(super) async fn execute_batch_actions(
         Arc::clone(&kill_latched),
     ));
     let mut completed_steps = 0usize;
+    let mut skipped_optional_steps: Vec<Value> = Vec::new();
     let mut last_app = default_app.clone().unwrap_or_default();
     let mut last_wid = default_wid;
 
@@ -214,6 +216,10 @@ pub(super) async fn execute_batch_actions(
             completed_steps += 1;
             continue;
         }
+        let optional_step = step
+            .get("optional")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut step_args = step
             .get("args")
             .filter(|v| !v.is_null())
@@ -230,7 +236,9 @@ pub(super) async fn execute_batch_actions(
                     obj.insert("window_id".into(), json!(w));
                 }
             }
-            obj.insert("return_state".into(), json!("none"));
+            if tool != "wait_for_state" {
+                obj.insert("return_state".into(), json!("none"));
+            }
             if let Some(a) = obj.get("app").and_then(|v| v.as_str()) {
                 last_app = a.to_string();
             }
@@ -259,6 +267,14 @@ pub(super) async fn execute_batch_actions(
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
+            if optional_step && !kill_latched.load(Ordering::Acquire) {
+                skipped_optional_steps.push(json!({
+                    "step": idx + 1,
+                    "tool": tool,
+                    "error": msg,
+                }));
+                continue;
+            }
             return DesktopToolResult {
                 content: vec![DesktopContent::Text(format!(
                     "Batch failed at step {} (`{tool}`, completed_steps={completed_steps}): {msg}",
@@ -269,6 +285,7 @@ pub(super) async fn execute_batch_actions(
                     "completed_steps": completed_steps,
                     "failed_step": idx + 1,
                     "failed_tool": tool,
+                    "skipped_optional_steps": skipped_optional_steps,
                 })),
             };
         }
@@ -285,13 +302,19 @@ pub(super) async fn execute_batch_actions(
     drop(monitor);
 
     if !include_state_after || (last_app.is_empty() && last_wid.is_none()) {
+        let skipped_note = if skipped_optional_steps.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} optional step(s) skipped)", skipped_optional_steps.len())
+        };
         return DesktopToolResult {
             content: vec![DesktopContent::Text(format!(
-                "Completed {completed_steps} batch step(s)."
+                "Completed {completed_steps} batch step(s){skipped_note}."
             ))],
             is_error: false,
             structured_content: Some(json!({
                 "completed_steps": completed_steps,
+                "skipped_optional_steps": skipped_optional_steps,
                 "window_id": last_wid,
             })),
         };
@@ -309,6 +332,7 @@ pub(super) async fn execute_batch_actions(
         image_format: ImageFormat::Jpeg,
         max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
         region: None,
+        region_spec: None,
         since_tree_hash: None,
         since_image_hash: None,
         only_if_changed: false,
@@ -316,6 +340,8 @@ pub(super) async fn execute_batch_actions(
         interactive_only: false,
         include_ocr: false,
         diff_crop: false,
+        som_overlay: false,
+        diff_only: false,
     };
     let cfg2 = cfg.clone();
     let s2 = Arc::clone(&session);

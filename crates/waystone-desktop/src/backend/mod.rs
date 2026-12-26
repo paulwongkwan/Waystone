@@ -6,7 +6,8 @@ use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_EDGE};
 use crate::keys::Modifier;
 use crate::model::{
     ActionReceipt, AppInfo, AppSnapshot, CoordSpace, DesktopError, DisplayInfo, DisplayLayout,
-    ElementRecord, ImageMeta, Rect, ReturnStateMode, TextLimit, WindowInfo,
+    ElementAtPointResult, ElementRecord, FocusedElementResult, ImageMeta, Rect, RegionSpec,
+    ReturnStateMode, TextLimit, WindowInfo,
 };
 use crate::overlay_render::AnnotationShape;
 use crate::safety::SafetyMode;
@@ -30,6 +31,9 @@ pub struct DesktopConfig {
     pub verify_visual_patch: bool,
     pub skip_post_sleep: bool,
     pub sensitive_app_denylist: Vec<String>,
+    pub allowed_apps: Vec<String>,
+    pub read_only: bool,
+    pub delimit_untrusted_content: bool,
     pub kill_latched: Option<Arc<AtomicBool>>,
 }
 
@@ -67,6 +71,20 @@ impl DesktopConfig {
                     .collect()
             })
             .unwrap_or_default();
+        let allowed_apps = env_map
+            .get("WAYSTONE_DESKTOP_ALLOWED_APPS")
+            .cloned()
+            .or_else(|| std::env::var("WAYSTONE_DESKTOP_ALLOWED_APPS").ok())
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let read_only = env_flag_opt(env_map, "WAYSTONE_DESKTOP_READ_ONLY").unwrap_or(false);
+        let delimit_untrusted_content = env_flag_opt(env_map, "WAYSTONE_DESKTOP_DELIMIT_UNTRUSTED")
+            .unwrap_or(safety_mode.is_active());
         let default_return_state = env_map
             .get("WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE")
             .cloned()
@@ -82,6 +100,9 @@ impl DesktopConfig {
             verify_visual_patch,
             skip_post_sleep: false,
             sensitive_app_denylist,
+            allowed_apps,
+            read_only,
+            delimit_untrusted_content,
             kill_latched: None,
         }
     }
@@ -121,6 +142,7 @@ pub struct GetStateParams {
     pub image_format: ImageFormat,
     pub max_image_bytes: usize,
     pub region: Option<Rect>,
+    pub region_spec: Option<RegionSpec>,
     pub since_tree_hash: Option<u64>,
     pub since_image_hash: Option<String>,
     pub only_if_changed: bool,
@@ -128,6 +150,8 @@ pub struct GetStateParams {
     pub interactive_only: bool,
     pub include_ocr: bool,
     pub diff_crop: bool,
+    pub som_overlay: bool,
+    pub diff_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +167,7 @@ pub struct CaptureScreenParams {
     pub image_format: ImageFormat,
     pub max_image_bytes: usize,
     pub region: Option<Rect>,
+    pub region_spec: Option<RegionSpec>,
     pub since_image_hash: Option<String>,
     pub only_if_changed: bool,
     pub private_app: Option<String>,
@@ -212,6 +237,7 @@ pub struct ClickParams {
     pub window_id: Option<i64>,
     pub element_index: Option<usize>,
     pub element_id: Option<String>,
+    pub ocr_text: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub coord_space: CoordSpace,
@@ -230,6 +256,7 @@ pub struct HoverParams {
     pub window_id: Option<i64>,
     pub element_index: Option<usize>,
     pub element_id: Option<String>,
+    pub ocr_text: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub coord_space: CoordSpace,
@@ -266,10 +293,14 @@ pub struct ScrollParams {
 pub struct DragParams {
     pub app: String,
     pub window_id: Option<i64>,
-    pub from_x: f64,
-    pub from_y: f64,
-    pub to_x: f64,
-    pub to_y: f64,
+    pub from_element_index: Option<usize>,
+    pub from_element_id: Option<String>,
+    pub to_element_index: Option<usize>,
+    pub to_element_id: Option<String>,
+    pub from_x: Option<f64>,
+    pub from_y: Option<f64>,
+    pub to_x: Option<f64>,
+    pub to_y: Option<f64>,
     pub coord_space: CoordSpace,
     pub screenshot_id: Option<String>,
     pub mouse_button: String,
@@ -287,7 +318,26 @@ pub struct TypeTextParams {
     pub element_index: Option<usize>,
     pub element_id: Option<String>,
     pub key_method: String,
+    pub input_mode: String,
+    pub clear_first: bool,
+    pub submit: bool,
     pub confirm: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ElementAtPointParams {
+    pub app: Option<String>,
+    pub window_id: Option<i64>,
+    pub x: f64,
+    pub y: f64,
+    pub coord_space: CoordSpace,
+    pub screenshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FocusedElementParams {
+    pub app: Option<String>,
+    pub window_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -608,16 +658,59 @@ pub fn focus_window(
     }
 }
 
-pub fn capture_screen(params: &CaptureScreenParams) -> Result<ScreenCapture, DesktopError> {
+pub fn capture_screen(
+    params: &CaptureScreenParams,
+    session: &SessionStore,
+) -> Result<ScreenCapture, DesktopError> {
     #[cfg(target_os = "windows")]
-    return windows::capture_screen(params);
+    return windows::capture_screen(params, session);
     #[cfg(target_os = "macos")]
-    return macos::capture_screen(params);
+    return macos::capture_screen(params, session);
     #[cfg(target_os = "linux")]
-    return linux::capture_screen(params);
+    return linux::capture_screen(params, session);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = params;
+        let _ = (params, session);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn element_at_point(
+    params: &ElementAtPointParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ElementAtPointResult, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::element_at_point(params, cfg, session);
+    #[cfg(target_os = "macos")]
+    return macos::element_at_point(params, cfg, session);
+    #[cfg(target_os = "linux")]
+    return linux::element_at_point(params, cfg, session);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (params, cfg, session);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
+pub fn get_focused_element(
+    params: &FocusedElementParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<FocusedElementResult, DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::get_focused_element(params, cfg, session);
+    #[cfg(target_os = "macos")]
+    return macos::get_focused_element(params, cfg, session);
+    #[cfg(target_os = "linux")]
+    return linux::get_focused_element(params, cfg, session);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (params, cfg, session);
         Err(DesktopError::not_supported(
             "Desktop Pilot is not supported on this OS",
         ))

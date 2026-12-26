@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::model::{CoordSpace, DesktopError, ElementRecord, ImageMeta, Rect};
+use crate::model::{CoordSpace, DesktopError, ElementRecord, ImageMeta, Rect, RegionSpec};
 
 pub const MAX_CACHED_APPS: usize = 16;
+pub const MAX_CACHED_SCREEN_SHOTS: usize = 8;
 pub const SNAPSHOT_TTL: Duration = Duration::from_secs(600);
 
 /// Lightweight per-window session metadata. Never holds PNG or raw RGBA image buffers.
@@ -24,10 +25,18 @@ pub struct CachedAppState {
     pub last_unverified_action_sig: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedScreenShot {
+    pub bounds: Rect,
+    pub image_meta: Arc<ImageMeta>,
+    pub updated_at: Instant,
+}
+
 #[derive(Debug, Default)]
 struct StoreInner {
     by_window: HashMap<i64, CachedAppState>,
     last_window_by_app: HashMap<String, i64>,
+    screen_shots: HashMap<String, CachedScreenShot>,
 }
 
 #[derive(Debug, Default)]
@@ -238,6 +247,43 @@ impl SessionStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.by_window.clear();
         inner.last_window_by_app.clear();
+        inner.screen_shots.clear();
+    }
+
+    pub fn put_screen_screenshot(&self, bounds: Rect, image_meta: Arc<ImageMeta>) {
+        if image_meta.screenshot_id.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut inner, now);
+        inner.screen_shots.insert(
+            image_meta.screenshot_id.clone(),
+            CachedScreenShot {
+                bounds,
+                image_meta,
+                updated_at: now,
+            },
+        );
+        while inner.screen_shots.len() > MAX_CACHED_SCREEN_SHOTS {
+            if let Some(oldest) = inner
+                .screen_shots
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                inner.screen_shots.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn get_screen_screenshot(&self, screenshot_id: &str) -> Option<CachedScreenShot> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut inner, now);
+        inner.screen_shots.get(screenshot_id).cloned()
     }
 
     pub fn get_fresh_tree_hash(&self, window_id: i64, max_age: Duration) -> Option<u64> {
@@ -305,6 +351,9 @@ impl SessionStore {
         inner
             .last_window_by_app
             .retain(|_, wid| inner.by_window.contains_key(wid));
+        inner
+            .screen_shots
+            .retain(|_, v| now.saturating_duration_since(v.updated_at) <= SNAPSHOT_TTL);
     }
 
     fn enforce_cap_locked(inner: &mut StoreInner) {
@@ -417,6 +466,133 @@ pub fn screenshot_to_screen_point(
     (bounds.x + ox + x * sx, bounds.y + oy + y * sy)
 }
 
+/// Resolves a `RegionSpec` (in `window`, `screen`, `screenshot`, or `normalized` 0..=1000 coordinates)
+/// into a pixel crop rectangle relative to `origin_bounds` (`x >= 0, y >= 0, width >= 24, height >= 24`).
+pub fn resolve_region_to_local_pixels(
+    spec: &RegionSpec,
+    origin_bounds: Rect,
+    cached_meta: Option<&ImageMeta>,
+) -> Result<Rect, DesktopError> {
+    let r = spec.rect;
+    if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+        return Err(DesktopError::invalid_args(
+            "`region` coordinates must be finite numbers",
+        ));
+    }
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return Err(DesktopError::invalid_args(
+            "`region` width and height must be > 0",
+        ));
+    }
+    let resolved = match spec.coord_space {
+        CoordSpace::Window => {
+            if r.x < 0.0 || r.y < 0.0 {
+                return Err(DesktopError::invalid_args(
+                    "`region` x and y must be >= 0 (relative to the captured origin)",
+                ));
+            }
+            r
+        }
+        CoordSpace::Screen => Rect {
+            x: (r.x - origin_bounds.x).max(0.0),
+            y: (r.y - origin_bounds.y).max(0.0),
+            width: r.width,
+            height: r.height,
+        },
+        CoordSpace::Screenshot => {
+            let meta = cached_meta.ok_or_else(|| {
+                DesktopError::state_unavailable(
+                    "No cached screenshot for `region.coord_space: \"screenshot\"`; pass a valid `screenshot_id` from a prior capture.",
+                )
+            })?;
+            let req_sid = spec
+                .screenshot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(sid) = req_sid else {
+                return Err(DesktopError::invalid_args(format!(
+                    "`region.coord_space: \"screenshot\"` requires `region.screenshot_id` (latest: `{}`).",
+                    meta.screenshot_id
+                )));
+            };
+            if meta.screenshot_id != sid {
+                return Err(DesktopError::stale(format!(
+                    "Region screenshot_id `{sid}` does not match cached screenshot `{}`.",
+                    meta.screenshot_id
+                )));
+            }
+            if r.x < 0.0 || r.y < 0.0 || r.x >= meta.width as f64 || r.y >= meta.height as f64 {
+                return Err(DesktopError::invalid_args(format!(
+                    "Region origin ({:.0}, {:.0}) is outside screenshot dimensions ({}x{})",
+                    r.x, r.y, meta.width, meta.height
+                )));
+            }
+            let sx = meta.scale_x.max(0.01);
+            let sy = meta.scale_y.max(0.01);
+            Rect {
+                x: (meta.offset_x + r.x * sx).max(0.0),
+                y: (meta.offset_y + r.y * sy).max(0.0),
+                width: r.width * sx,
+                height: r.height * sy,
+            }
+        }
+        CoordSpace::Normalized => {
+            if r.x < 0.0
+                || r.y < 0.0
+                || r.x > 1000.0
+                || r.y > 1000.0
+                || r.width > 1000.0
+                || r.height > 1000.0
+            {
+                return Err(DesktopError::invalid_args(
+                    "`region` normalized coordinates must be within 0..=1000",
+                ));
+            }
+            if let Some(sid) = spec
+                .screenshot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let meta = cached_meta.ok_or_else(|| {
+                    DesktopError::state_unavailable(
+                        "No cached screenshot for `region.screenshot_id` with `coord_space: \"normalized\"`.",
+                    )
+                })?;
+                if meta.screenshot_id != sid {
+                    return Err(DesktopError::stale(format!(
+                        "Region screenshot_id `{sid}` does not match cached screenshot `{}`.",
+                        meta.screenshot_id
+                    )));
+                }
+                let base_w = meta.width as f64 * meta.scale_x.max(0.01);
+                let base_h = meta.height as f64 * meta.scale_y.max(0.01);
+                Rect {
+                    x: (meta.offset_x + (r.x / 1000.0) * base_w).max(0.0),
+                    y: (meta.offset_y + (r.y / 1000.0) * base_h).max(0.0),
+                    width: (r.width / 1000.0) * base_w,
+                    height: (r.height / 1000.0) * base_h,
+                }
+            } else {
+                Rect {
+                    x: ((r.x / 1000.0) * origin_bounds.width).max(0.0),
+                    y: ((r.y / 1000.0) * origin_bounds.height).max(0.0),
+                    width: (r.width / 1000.0) * origin_bounds.width,
+                    height: (r.height / 1000.0) * origin_bounds.height,
+                }
+            }
+        }
+    };
+    if resolved.width < 24.0 || resolved.height < 24.0 {
+        return Err(DesktopError::invalid_args(format!(
+            "Resolved `region` dimensions ({:.0}x{:.0} px) must be >= 24x24 physical pixels",
+            resolved.width, resolved.height
+        )));
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +682,10 @@ mod tests {
             is_focused: false,
             is_password: false,
             toggle_state: None,
+            expand_state: None,
+            is_selected: None,
+            is_read_only: None,
+            is_offscreen: false,
             native_hwnd: 0,
             window_hwnd: 1001,
             bounds: None,
@@ -527,6 +707,10 @@ mod tests {
             is_focused: false,
             is_password: false,
             toggle_state: None,
+            expand_state: None,
+            is_selected: None,
+            is_read_only: None,
+            is_offscreen: false,
             native_hwnd: 0,
             window_hwnd: 2002,
             bounds: None,
@@ -664,6 +848,10 @@ mod tests {
                 is_focused: false,
                 is_password: false,
                 toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
                 native_hwnd: 0,
                 window_hwnd: 42,
                 bounds: None,
@@ -689,6 +877,10 @@ mod tests {
             is_focused: false,
             is_password: false,
             toggle_state: None,
+            expand_state: None,
+            is_selected: None,
+            is_read_only: None,
+            is_offscreen: false,
             native_hwnd: 0,
             window_hwnd: 42,
             bounds: None,

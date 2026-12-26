@@ -14,7 +14,7 @@
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-28%20Servers-10B981?style=for-the-badge)](#-28-official--built-in-mcp-servers-with-official-icons)
-[![Desktop Pilot](https://img.shields.io/badge/Computer%20Use-Desktop%20Pilot%20(23%20Tools)-EC4899?style=for-the-badge)](#-desktop-pilot--built-in-computer-use)
+[![Desktop Pilot](https://img.shields.io/badge/Computer%20Use-Desktop%20Pilot%20(25%20Tools)-EC4899?style=for-the-badge)](#-desktop-pilot--built-in-computer-use)
 [![AI Clients](https://img.shields.io/badge/AI%20Clients-21%20Supported-0EA5E9?style=for-the-badge)](#-2-connect-your-ai-clients-clients-tab)
 [![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-6-skills-catalog-skills-tab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
@@ -36,7 +36,7 @@ An **MCP Gateway** is a single local proxy and control plane that sits between y
 | **RAM & Zombie Process Sprawl** — Editors keep idle Node.js / Python stdio servers alive in the background, leaking orphan processes on exit. | **Lazy Spawn & Idle Reap** — `npx` / `uvx` servers start only when `call_tool` hits them, sleep after idle timeout (optional **Keep Warm**), and are cleanly reaped via **Windows Job Objects** or **Unix Process Groups**. |
 | **Plaintext Secrets on Disk** — PATs and API keys end up scattered in clear-text editor JSON files. | **OS-Native Encrypted Vault & Multi-Account OAuth** — Secrets stay inside `secrets.bin` encrypted with **Windows DPAPI** (`CryptProtectData`), **macOS Keychain (AES-256-GCM)**, or **Linux Secret Service + AES-256-GCM**, alongside centralized OAuth 2.1 + PKCE sign-in. |
 | **Blind Tool Execution** — Agents can invoke write or destructive actions silently with zero oversight or inspectability. | **Safety Gate, Approval Modal, Diagnostics & Profiles** — Toggle **Safe Mode (Read-Only)**, flag tools for **Interactive Human Approval**, switch **Workspace Profiles**, export **Diagnostics ZIP** in Settings (or run `waystone doctor` / `waystone status` / `waystone export-diagnostics`), and inspect live `stderr` + SQLite audit logs (`desktop-pilot__get_action_log`). |
-| **Heavy / Brittle Desktop Automation** — Separate Python/Docker computer-use sidecars burn hundreds of MBs of RAM and rely on blind screenshot clicks that break across DPI scales. | **Built-In Desktop Pilot (Native Computer Use)** — 23 in-process Rust tools with zero extra RAM: native accessibility trees (`interactive_only`), pure-Rust 4:2:0 JPEG encoding, OCR (`tesseract`), Guide Mode overlays, multi-monitor `PerMonitorV2` physical pixels, and read-back verification. |
+| **Heavy / Brittle Desktop Automation** — Separate Python/Docker computer-use sidecars burn hundreds of MBs of RAM and rely on blind screenshot clicks that break across DPI scales. | **Built-In Desktop Pilot (Native Computer Use)** — 25 in-process Rust tools with zero extra RAM: native accessibility trees (`interactive_only`, `diff_only`), Set-of-Mark overlays (`som_overlay`), pure-Rust 4:2:0 JPEG encoding, native WinRT/Tesseract OCR, Windows Graphics Capture, Wayland `grim`/`ydotool`, Guide Mode overlays, multi-monitor `PerMonitorV2` physical pixels, and read-back verification. |
 
 ---
 
@@ -84,7 +84,7 @@ flowchart LR
     end
 
     subgraph Servers["28 Official & Built-In MCP Servers + 36 External Skills"]
-        DP["Built-In Computer Use (1)<br/>Desktop Pilot (23 cross-platform UI, screen & guide tools)"]
+        DP["Built-In Computer Use (1)<br/>Desktop Pilot (25 cross-platform UI, screen & guide tools)"]
         ST["Lazy npx / uvx Stdio (6)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB · gflow"]
         OA["Remote HTTP & OAuth 2.1 (12)<br/>Docs · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
@@ -102,8 +102,8 @@ flowchart LR
 - 🖥️ **Adaptive Native Cross-Platform Desktop UI & Tray / Menu Bar** *(Slint Software Renderer)*:
   - Pure Rust native binary with prebuilt releases for **Windows (`x64` & `ARM64`)** and **Linux (`x86_64` & `aarch64` ARM64)** (macOS supported via build-from-source) — ~15–28 MB RAM with window open, ~4–8 MB minimized.
   - Fully adaptive layouts across compact (`800×600`), default, and wide windows with shrink-to-fit Inspector drawers, responsive server cards/badges, quick dismiss (`×`) on **My Catalog**, bilingual UI (**English** & **繁體中文（香港）**), **Dark / Light** themes, **Minimize to System Tray / Menu Bar**, and **Start on Login**.
-- 🖱️ **Built-In Desktop Pilot (Native Computer Use, 23 Tools, Zero Extra RAM)**:
-  - Runs in-process inside Waystone with zero child processes across **Windows, macOS & Linux** (23 tools including `clipboard`, `manage_window`, `get_action_log`, and `reset_kill_switch`).
+- 🖱️ **Built-In Desktop Pilot (Native Computer Use, 25 Tools, Zero Extra RAM)**:
+  - Runs in-process inside Waystone with zero child processes across **Windows, macOS & Linux** (25 tools including `element_at_point`, `get_focused_element`, `clipboard`, `manage_window`, `get_action_log`, and `reset_kill_switch`).
   - Full **multi-monitor & mixed-DPI awareness** (`PerMonitorV2`, `normalized` `0..=1000` & physical screen coordinates, `capture_screen` per-display or full virtual desktop, exact `move_window` across scaling boundaries), click-through **Guide Mode** overlays (`annotate_screen`), **Slim & Fast** engine (`interactive_only` compact filtering, pure-Rust zero-dep baseline JPEG encoder, `O(1)` live UIA re-acquisition, zero-copy GDI capture, and a warm 30s auto-expiring worker thread with 0 idle background threads), Read-Only Safe Mode compatibility, live **Global Physical Input & Shortcuts** toggle, and optional deterministic safety gate (`WAYSTONE_DESKTOP_SAFETY_GATE=1`).
 - 🧩 **28 Curated Official & Built-In MCP Servers (Zero Docker)**:
   - **1 built-in native Computer Use plugin** (`Desktop Pilot`), **6 lazy-spawned `npx` / `uvx` / CLI stdio servers** (including **Google Flow (`gflow`)**, Windows Job Object / Unix PGID supervision, neutral `npx` working directory, and direct Windows `node.exe` + bundled `npx-cli.js` invocation), **3 public no-auth Docs HTTP servers**, **2 secret/key remote servers** (`GitHub`, `Google Developer Knowledge`), **7 OAuth 2.1 + DCR remote servers**, and **9 Google Workspace `/mcp/v1` remote servers** with real-time MCP `list_changed` SSE / stdio notifications and dynamic `add_tool` / `remove_tool` support.
@@ -124,7 +124,7 @@ flowchart LR
 
 ## 🖱️ Desktop Pilot — Built-In Computer Use
 
-**Desktop Pilot** (`desktop-pilot`, powered by `waystone-desktop`) is Waystone's built-in native Computer Use MCP server. It runs **in-process inside Waystone with zero child processes and zero extra RAM**, and exposes **23 tools** to every connected AI client through `search_tools` → `call_tool`.
+**Desktop Pilot** (`desktop-pilot`, powered by `waystone-desktop`) is Waystone's built-in native Computer Use MCP server. It runs **in-process inside Waystone with zero child processes and zero extra RAM**, and exposes **25 tools** to every connected AI client through `search_tools` → `call_tool`.
 
 ### Key Capabilities
 
@@ -134,29 +134,31 @@ flowchart LR
 - **Lean Defaults & Reliable Verification**: Action tools default to `return_state: "none"` (lean receipts; pass `ax` or `full` when needed, or override with `WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE`), direct `window_id` targeting that keeps working even after window titles change, automatic Chrome/Chromium cold-start accessibility warm-up, ComboBox dropdown auto-collapse, read-back verification for `type_text` / `set_value` / title-bar `drag`, and auto-refreshed window bounds on chained actions.
 - **Safety & Input Controls**: Full **Safe Mode (Read-Only)** support (permits observation tools + `annotate_screen` Guide Mode and blocks all 11 input/window mutation tools), a live **Global Physical Input & Shortcuts** toggle in Desktop Pilot's inspector drawer (enabled by default; disable to restrict input to background-safe accessibility and window messages), and an opt-in **Deterministic Safety Gate** (`WAYSTONE_DESKTOP_SAFETY_GATE=1`, off by default) that blocks obfuscated destructive terminal commands and requires `confirm: true` on risky shortcuts/targets.
 
-### All 23 Tools
+### All 25 Tools
 
 | Tool | Category | Read-Only Safe Mode | Description |
 | :--- | :--- | :---: | :--- |
 | `list_displays` | Observation & Multi-Monitor | Allowed | List all active physical displays (bounds, work area, DPI, `scale_factor`, primary flag) and overall `virtual_bounds` |
-| `capture_screen` | Observation & Multi-Monitor | Allowed | Capture a screenshot of a display, the full virtual desktop, or a single `private_app` (supports `only_if_changed` + `since_image_hash`) |
-| `list_apps` | Observation & Multi-Monitor | Allowed | List running desktop GUI applications (name, PID, executable, window count, focus status, Taskbar entries) |
-| `list_windows` | Observation & Multi-Monitor | Allowed | List visible top-level and popup windows for an app with `window_id`, title, physical bounds, `display_id`, and `scale_factor` (supports `display` filter) |
-| `get_app_state` | Observation & Multi-Monitor | Allowed | Return an indexed UI accessibility tree and/or an adaptive JPEG/PNG screenshot with scale metadata, `ax_delta_summary`, `only_if_changed` delta support, and `interactive_only` compact filtering |
+| `capture_screen` | Observation & Multi-Monitor | Allowed | Capture a display, full virtual desktop, `private_app`, or zoomed `region` (`normalized` / `screenshot` / pixel space; supports `only_if_changed`) |
+| `list_apps` | Observation & Multi-Monitor | Allowed | List running desktop GUI applications (name, PID, executable, window count, focus, `is_elevated`, Taskbar entries) |
+| `list_windows` | Observation & Multi-Monitor | Allowed | List visible top-level and popup windows for an app with `window_id`, title, physical bounds, `is_elevated`, `display_id`, and `scale_factor` |
+| `get_app_state` | Observation & Multi-Monitor | Allowed | Return indexed UI accessibility tree (with `diff_only` incremental diffs, `interactive_only`, rich states) and/or adaptive screenshot with optional `som_overlay` Set-of-Mark badges, `include_ocr`, `diff_crop`, and zoomed `region` |
 | `query_elements` | Observation & Multi-Monitor | Allowed | Search a window's accessibility elements by `text`, `role`, or `automation_id` without rendering the full tree |
-| `wait_for_state` | Observation & Multi-Monitor | Allowed | Poll accessibility-only window state until target text/role appears/disappears or the UI tree settles |
+| `wait_for_state` | Observation & Multi-Monitor | Allowed | Poll accessibility-only window state until target text/role appears/disappears, visual changes occur, or the UI tree settles |
+| `element_at_point` | Observation & Multi-Monitor | Allowed | O(1) hit-test at screen/window/normalized/screenshot coordinates returning the live element underneath and occlusion detection |
+| `get_focused_element` | Observation & Multi-Monitor | Allowed | O(1) lookup of the currently keyboard-focused control, text selection, and caret rectangle |
 | `annotate_screen` | Guide Mode Overlay | Allowed | Draw or clear non-activating, click-through visual highlights (`box`, `circle`, `arrow`, `badge`, `label`) on screen |
-| `click` | Input & Window Control | Blocked | Click an element (`element_index` / `element_id`) or coordinates (`window`, `normalized` `0..=1000`, `screen`, or `screenshot` space) with optional `modifiers` and `verify_patch` |
-| `hover` | Input & Window Control | Blocked | Move the mouse pointer over an element or coordinates without clicking to reveal tooltips or hover menus |
-| `perform_secondary_action` | Input & Window Control | Blocked | Invoke an accessibility pattern (`invoke`, `default_action`, `toggle`, `select`, `expand`, `collapse`, `focus`, `increment`, `decrement`) |
+| `click` | Input & Window Control | Blocked | Click an element (`element_index`/`element_id`), visible `ocr_text` phrase, or coordinates (`window`, `normalized`, `screen`, `screenshot`) with `modifiers` and `verify_patch` |
+| `hover` | Input & Window Control | Blocked | Hover over an element, `ocr_text` phrase, or coordinates without clicking to reveal tooltips or menus |
+| `perform_secondary_action` | Input & Window Control | Blocked | Invoke an accessibility pattern (`invoke`, `default_action`, `toggle`, `select`, `expand`, `collapse`, `focus`, `scroll_into_view`, `increment`, `decrement`) |
 | `scroll` | Input & Window Control | Blocked | Scroll an element or coordinate up, down, left, or right by viewport `pages` (supports fractional values) |
-| `drag` | Input & Window Control | Blocked | Smoothly drag between `(from_x, from_y)` and `(to_x, to_y)` with `mouse_button`, `modifiers`, `steps`/`duration_ms`, and title-bar verification |
-| `type_text` | Input & Window Control | Blocked | Type Unicode text into a focused control or target element with read-back verification |
+| `drag` | Input & Window Control | Blocked | Smoothly drag between elements (`from_element_id`/`index` → `to_element_id`/`index`) or coordinates with `mouse_button`, `modifiers`, and `steps`/`duration_ms` |
+| `type_text` | Input & Window Control | Blocked | Type or fast-paste (`input_mode: "paste"`) Unicode text with optional `clear_first`, `submit`, and read-back verification |
 | `press_key` | Input & Window Control | Blocked | Press a single key or modifier shortcut (`Return`, `Tab`, `Escape`, `Ctrl+A`, `Ctrl+L`, `F5`, etc.) |
 | `set_value` | Input & Window Control | Blocked | Programmatically set and verify an element's value via UIA/AX/AT-SPI (`""` clears) |
 | `focus_window` | Input & Window Control | Blocked | Restore if minimized and bring the target window into the foreground |
 | `move_window` | Input & Window Control | Blocked | Place and optionally resize a window in physical screen pixels (or relative to a `display` work area) across mixed-DPI monitors |
-| `batch_actions` | Input & Window Control | Blocked | Execute `1..=32` ordered UI actions in one call with fail-fast error reporting and a single settled final snapshot |
+| `batch_actions` | Input & Window Control | Blocked | Execute `1..=32` ordered UI steps (including `wait_for_state` and `optional: true` steps) in one call with a single settled final snapshot |
 | `clipboard` | System & Diagnostics | Allowed | Read, write, or clear the OS clipboard (secrets such as `sk-ws-*` are redacted on read when SafetyMode is active; contents are never logged) |
 | `manage_window` | Input & Window Control | Blocked | Minimize, maximize, restore, close (`confirm: true` required), snap left/right, or center a window |
 | `get_action_log` | System & Diagnostics | Allowed | Return recent gateway SQLite audit activity (matching Overview → Recent Gateway Activity) plus in-process Desktop Pilot trace entries |
@@ -176,9 +178,9 @@ flowchart LR
 
 ### Platform Support
 
-- **Windows (`x64` & `ARM64`)**: All 23 tools via UI Automation (UIA, including UWP `CoreWindow` & `LegacyIAccessible`) + Win32 + `PerMonitorV2` multi-monitor & GDI/BitBlt capture.
-- **macOS (`Apple Silicon arm64`)**: All 23 tools via Accessibility (`AXUIElement`) + `CGEvent` (with private `CGEventSource` & PID/window routing) + `CoreGraphics` screen/window capture — grant **Accessibility** and **Screen Recording** permissions to Waystone in **System Settings → Privacy & Security**.
-- **Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)**: All 23 tools via pure-Rust `zbus` AT-SPI2 + `x11rb` X11/XTest/XFixes + Wayland XDG Desktop Portals (`Screenshot`).
+- **Windows (`x64` & `ARM64`)**: All 25 tools via cached UI Automation (UIA, including UWP `CoreWindow`, `ScrollItemPattern` & `LegacyIAccessible`) + Win32 + `PerMonitorV2` multi-monitor + Windows Graphics Capture (WGC) / GDI capture + native WinRT OCR (`Windows.Media.Ocr`).
+- **macOS (`Apple Silicon arm64`)**: All 25 tools via Accessibility (`AXUIElement`) + `CGEvent` (with private `CGEventSource` & PID/window routing) + `CoreGraphics` screen/window capture — grant **Accessibility** and **Screen Recording** permissions to Waystone in **System Settings → Privacy & Security**.
+- **Linux (`x86_64` & `aarch64` ARM64, Wayland & X11)**: All 25 tools with Wayland-first session & compositor detection across **GNOME** (`Mutter.DisplayConfig` D-Bus + `gnome-screenshot`/Portal), **KDE Plasma** (`kscreen-doctor` + silent `spectacle` + `kdotool`), **Hyprland** (`hyprctl`), **Sway** (`swaymsg`), **Niri** (`niri msg`), **wlroots** (`wlr-randr`/`grim`/`wlrctl`), and **X11** (`x11rb` EWMH/XComposite/XTest/XFixes cursor shape + virtual-desktop filtering + clamped off-screen capture + `Xft.dpi` scaling); pure-Rust `zbus` AT-SPI2 with thread-local connection reuse, `org.a11y.atspi.Cache.GetItems` batch prefetch, `Text.GetCharacterExtents` caret rect, `Selection.SelectChild`, `EditableText` read-back verification, and universal Wayland window discovery; plus `ydotool` (evdev keycodes) / `dotool` / `wtype` / `wlrctl` / persistent XDG `RemoteDesktop` Portal Wayland input.
 
 ---
 
@@ -188,7 +190,7 @@ flowchart LR
 
 | Icon | Server | Runtime | Notes |
 | :---: | :--- | :--- | :--- |
-| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | Built-in Rust (`waystone-desktop`) | 23 Computer Use tools across Windows/macOS/Linux: multi-monitor `list_displays`, `capture_screen`, `move_window`, `manage_window`, `clipboard`, `get_action_log`, `reset_kill_switch`, `annotate_screen` Guide Mode, `batch_actions`, UI tree inspection, clicks, hover, drag, scroll, typing, and shortcuts |
+| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | Built-in Rust (`waystone-desktop`) | 25 Computer Use tools across Windows/macOS/Linux: multi-monitor `list_displays`, `capture_screen`, `element_at_point`, `get_focused_element`, `move_window`, `manage_window`, `clipboard`, `get_action_log`, `reset_kill_switch`, `annotate_screen` Guide Mode, `batch_actions`, SoM overlays, WinRT/Tesseract OCR, WGC, Wayland `grim`/`ydotool`, UI tree diffs, clicks, hover, drag, scroll, typing, and shortcuts |
 
 ### Local `npx` / `uvx` / CLI Stdio Servers (6) — Lazy-Spawned & Idle-Reaped
 

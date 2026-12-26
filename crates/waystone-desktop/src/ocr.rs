@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 const TESSERACT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Runs optional OS-native / `tesseract` CLI OCR over an RGBA8 buffer and returns `OcrText`
-/// `ElementRecord`s in window-relative coordinates. Returns `Vec::new()` gracefully when no
-/// OCR engine is available.
+/// Runs native OS OCR (Windows `Windows.Media.Ocr` when available) with `tesseract` CLI fallback
+/// over an RGBA8 buffer and returns `OcrText` `ElementRecord`s in screen coordinates.
+/// Returns `Vec::new()` gracefully when no OCR engine is available.
 pub fn recognize_text_from_rgba(
     rgba: &[u8],
     width: u32,
@@ -23,10 +23,242 @@ pub fn recognize_text_from_rgba(
     if width < 8 || height < 8 || expected.is_none_or(|need| rgba.len() < need) {
         return Vec::new();
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(recs) = try_winrt_ocr_rgba(rgba, width, height, window_bounds, window_id, start_index) {
+            if !recs.is_empty() {
+                return recs;
+            }
+        }
+    }
+
     let Ok(png) = encode_png_bytes(rgba, width, height) else {
         return Vec::new();
     };
     run_tesseract_tsv(&png, width, height, window_bounds, window_id, start_index)
+}
+
+#[cfg(target_os = "windows")]
+fn try_winrt_ocr_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    window_bounds: Rect,
+    window_id: i64,
+    start_index: usize,
+) -> Option<Vec<ElementRecord>> {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages().ok()?;
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(4096);
+    if width > max_dim || height > max_dim {
+        return None;
+    }
+
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    let mut bgra = Vec::with_capacity(byte_len);
+    for px in rgba[..byte_len].as_chunks::<4>().0 {
+        bgra.push(px[2]); // B
+        bgra.push(px[1]); // G
+        bgra.push(px[0]); // R
+        bgra.push(255);   // A
+    }
+
+    let writer = DataWriter::new().ok()?;
+    writer.WriteBytes(&bgra).ok()?;
+    let buffer = writer.DetachBuffer().ok()?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Bgra8,
+        width as i32,
+        height as i32,
+        BitmapAlphaMode::Ignore,
+    )
+    .ok()?;
+
+    let async_op = engine.RecognizeAsync(&bitmap).ok()?;
+    let ocr_res = async_op.get().ok()?;
+    let lines = ocr_res.Lines().ok()?;
+
+    let sx = if width > 0 {
+        window_bounds.width / width as f64
+    } else {
+        1.0
+    };
+    let sy = if height > 0 {
+        window_bounds.height / height as f64
+    } else {
+        1.0
+    };
+
+    let mut records = Vec::new();
+    let line_count = lines.Size().unwrap_or(0);
+    for li in 0..line_count {
+        let Ok(line) = lines.GetAt(li) else {
+            continue;
+        };
+        let Ok(words) = line.Words() else {
+            continue;
+        };
+        let word_count = words.Size().unwrap_or(0);
+        for wi in 0..word_count {
+            let Ok(word) = words.GetAt(wi) else {
+                continue;
+            };
+            let raw_text = word.Text().map(|h| h.to_string()).unwrap_or_default();
+            let text = raw_text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let Ok(r) = word.BoundingRect() else {
+                continue;
+            };
+            if r.Width <= 0.0 || r.Height <= 0.0 {
+                continue;
+            }
+            let redacted = crate::model::redact_secrets_in_text(text);
+            let idx = records.len();
+            records.push(ElementRecord {
+                index: start_index + idx,
+                element_id: format!("ocr:w{li}_{wi}"),
+                runtime_id: Vec::new(),
+                automation_id: String::new(),
+                name: redacted.as_ref().to_string(),
+                name_digest: crate::model::name_digest(redacted.as_ref()),
+                role: "OcrText".to_string(),
+                class_name: String::new(),
+                value: None,
+                is_enabled: true,
+                is_focused: false,
+                is_password: false,
+                toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
+                native_hwnd: 0,
+                window_hwnd: window_id,
+                bounds: Some(Rect {
+                    x: window_bounds.x + (r.X as f64) * sx,
+                    y: window_bounds.y + (r.Y as f64) * sy,
+                    width: (r.Width as f64) * sx,
+                    height: (r.Height as f64) * sy,
+                }),
+                actions: Vec::new(),
+            });
+            if records.len() >= 200 {
+                return Some(records);
+            }
+        }
+    }
+    Some(records)
+}
+
+/// Finds the best matching element (AX or `OcrText`) for a requested text phrase, supporting both
+/// single-element matches and adjacent multi-word `OcrText` phrase joins on the same visual line.
+/// Returns `(matched_label, matched_bounds)`.
+pub fn find_text_target_bounds(elements: &[ElementRecord], query: &str) -> Option<(String, Rect)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let ql = q.to_ascii_lowercase();
+
+    // 1. Exact case-insensitive match on any single element with bounds (prefer OcrText or interactive).
+    let mut best_exact: Option<(&ElementRecord, Rect, u8)> = None;
+    let mut best_substr: Option<(&ElementRecord, Rect, u8)> = None;
+    for el in elements {
+        if el.is_password || el.is_offscreen || !el.is_enabled {
+            continue;
+        }
+        let Some(b) = el.bounds.filter(|r| r.is_non_empty()) else {
+            continue;
+        };
+        let name_l = el.name.trim().to_ascii_lowercase();
+        let val_l = el
+            .value
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let prio = if el.role == "OcrText" { 2 } else { 1 };
+        if (name_l == ql || (!val_l.is_empty() && val_l == ql))
+            && best_exact.is_none_or(|(_, _, p)| prio > p)
+        {
+            best_exact = Some((el, b, prio));
+        } else if (name_l.contains(&ql) || (!val_l.is_empty() && val_l.contains(&ql)))
+            && best_substr.is_none_or(|(prev, _, p)| {
+                prio > p || (prio == p && el.name.len() < prev.name.len())
+            })
+        {
+            best_substr = Some((el, b, prio));
+        }
+    }
+    if let Some((el, b, _)) = best_exact {
+        return Some((el.name.clone(), b));
+    }
+
+    // 2. Multi-word phrase search across adjacent same-line OcrText words.
+    let q_words: Vec<&str> = ql.split_whitespace().collect();
+    if q_words.len() >= 2 {
+        let ocr_words: Vec<(&ElementRecord, Rect)> = elements
+            .iter()
+            .filter(|e| e.role == "OcrText" && !e.name.trim().is_empty())
+            .filter_map(|e| e.bounds.filter(|r| r.is_non_empty()).map(|b| (e, b)))
+            .collect();
+        if ocr_words.len() >= q_words.len() {
+            for win_slice in ocr_words.windows(q_words.len()) {
+                let words_match = win_slice
+                    .iter()
+                    .zip(q_words.iter())
+                    .all(|((el, _), qw)| el.name.trim().to_ascii_lowercase().contains(qw));
+                if !words_match {
+                    continue;
+                }
+                let first_b = win_slice[0].1;
+                let same_line = win_slice.iter().all(|(_, b)| {
+                    (b.y - first_b.y).abs() <= first_b.height.max(b.height).max(16.0) * 1.2
+                });
+                if same_line {
+                    let min_x = win_slice
+                        .iter()
+                        .map(|(_, b)| b.x)
+                        .fold(f64::INFINITY, f64::min);
+                    let min_y = win_slice
+                        .iter()
+                        .map(|(_, b)| b.y)
+                        .fold(f64::INFINITY, f64::min);
+                    let max_x = win_slice
+                        .iter()
+                        .map(|(_, b)| b.x + b.width)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let max_y = win_slice
+                        .iter()
+                        .map(|(_, b)| b.y + b.height)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let joined = win_slice
+                        .iter()
+                        .map(|(e, _)| e.name.trim())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return Some((
+                        joined,
+                        Rect {
+                            x: min_x,
+                            y: min_y,
+                            width: (max_x - min_x).max(1.0),
+                            height: (max_y - min_y).max(1.0),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    best_substr.map(|(el, b, _)| (el.name.clone(), b))
 }
 
 struct TempPngFile(std::path::PathBuf);
@@ -158,6 +390,10 @@ pub fn parse_tesseract_tsv(
             is_focused: false,
             is_password: false,
             toggle_state: None,
+            expand_state: None,
+            is_selected: None,
+            is_read_only: None,
+            is_offscreen: false,
             native_hwnd: 0,
             window_hwnd: window_id,
             bounds: Some(Rect {
@@ -215,5 +451,23 @@ mod tests {
         assert!(recs[0].name.contains("[REDACTED]"));
         assert!(!recs[1].name.contains("hunter2"));
         assert!(recs[1].name.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn find_text_target_bounds_joins_multi_word_ocr_phrases() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t10\t20\t40\t18\t95.0\tSave\n\
+                   5\t1\t1\t1\t1\t2\t55\t21\t50\t18\t95.0\tChanges\n";
+        let bounds = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let recs = parse_tesseract_tsv(tsv, bounds, 1.0, 1.0, 1, 1);
+        let (lbl, rect) = find_text_target_bounds(&recs, "save changes").unwrap();
+        assert_eq!(lbl, "Save Changes");
+        assert_eq!(rect.x, 110.0);
+        assert_eq!(rect.width, 95.0);
     }
 }

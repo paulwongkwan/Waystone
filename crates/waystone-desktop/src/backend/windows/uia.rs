@@ -118,6 +118,7 @@ pub(super) fn read_cached_actions(el: &IUIAutomationElement) -> Vec<String> {
         (UIA_IsValuePatternAvailablePropertyId, "set_value"),
         (UIA_IsRangeValuePatternAvailablePropertyId, "range_value"),
         (UIA_IsScrollPatternAvailablePropertyId, "scroll"),
+        (UIA_IsScrollItemPatternAvailablePropertyId, "scroll_into_view"),
     ];
     for (prop, label) in checks {
         if let Ok(v) = unsafe { el.GetCachedPropertyValue(prop) } {
@@ -168,6 +169,145 @@ pub(super) fn read_cached_toggle_state(
         1 => Some("checked".to_string()),
         2 => Some("indeterminate".to_string()),
         _ => None,
+    }
+}
+
+pub(super) fn read_cached_expand_state(
+    el: &IUIAutomationElement,
+    actions: &[String],
+) -> Option<String> {
+    if !actions.iter().any(|a| a == "expand_collapse") {
+        return None;
+    }
+    let Ok(v) =
+        (unsafe { el.GetCachedPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId) })
+    else {
+        return None;
+    };
+    let state_num = i32::try_from(&v).ok()?;
+    if state_num == ExpandCollapseState_Collapsed.0 {
+        Some("collapsed".to_string())
+    } else if state_num == ExpandCollapseState_Expanded.0 {
+        Some("expanded".to_string())
+    } else if state_num == ExpandCollapseState_PartiallyExpanded.0 {
+        Some("partially_expanded".to_string())
+    } else {
+        None
+    }
+}
+
+pub(super) fn read_cached_is_selected(
+    el: &IUIAutomationElement,
+    actions: &[String],
+) -> Option<bool> {
+    if !actions.iter().any(|a| a == "select") {
+        return None;
+    }
+    unsafe { el.GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId) }
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+}
+
+pub(super) fn read_cached_is_read_only(
+    el: &IUIAutomationElement,
+    actions: &[String],
+    role: &str,
+) -> Option<bool> {
+    if !actions.iter().any(|a| a == "set_value") && !matches!(role, "Edit" | "Document" | "ComboBox")
+    {
+        return None;
+    }
+    unsafe { el.GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId) }
+        .ok()
+        .and_then(|v| bool::try_from(&v).ok())
+}
+
+pub(super) fn element_record_from_cached_uia(
+    el: &IUIAutomationElement,
+    window_hwnd: i64,
+    index: usize,
+    text_limit: TextLimit,
+) -> ElementRecord {
+    let is_offscreen = unsafe { el.GetCachedPropertyValue(UIA_IsOffscreenPropertyId) }
+        .ok()
+        .map(|v| variant_bool(&v))
+        .unwrap_or(false);
+    let name_raw = unsafe { el.CachedName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let name = limit_text(&redact_secrets_in_text(&name_raw), text_limit);
+    let ctrl_id = unsafe { el.CachedControlType() }.map(|c| c.0).unwrap_or(0);
+    let role = control_type_name(ctrl_id).to_string();
+    let automation_id = unsafe { el.CachedAutomationId() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let class_name = unsafe { el.CachedClassName() }
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let is_enabled = unsafe { el.CachedIsEnabled() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let is_focused = unsafe { el.CachedHasKeyboardFocus() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let is_password = unsafe { el.CachedIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let native_hwnd = unsafe { el.CachedNativeWindowHandle() }
+        .map(|h| h.0 as isize as i64)
+        .unwrap_or(0);
+    let bounds = read_cached_rect(el);
+    let actions = if is_password {
+        Vec::new()
+    } else {
+        read_cached_actions(el)
+    };
+    let value = read_cached_value(el, is_password, text_limit);
+    let toggle_state = if is_password {
+        None
+    } else {
+        read_cached_toggle_state(el, &actions, &role)
+    };
+    let expand_state = if is_password {
+        None
+    } else {
+        read_cached_expand_state(el, &actions)
+    };
+    let is_selected = if is_password {
+        None
+    } else {
+        read_cached_is_selected(el, &actions)
+    };
+    let is_read_only = if is_password {
+        None
+    } else {
+        read_cached_is_read_only(el, &actions, &role)
+    };
+    let runtime_id = read_cached_runtime_id(el);
+    let digest = name_digest(&name);
+    let element_id = compute_logical_element_id(&role, &automation_id, &digest, 1);
+    ElementRecord {
+        index,
+        element_id,
+        runtime_id,
+        automation_id,
+        name,
+        name_digest: digest,
+        role,
+        class_name,
+        value,
+        is_enabled,
+        is_focused,
+        is_password,
+        toggle_state,
+        expand_state,
+        is_selected,
+        is_read_only,
+        is_offscreen,
+        native_hwnd,
+        window_hwnd,
+        bounds,
+        actions,
     }
 }
 
@@ -258,6 +398,21 @@ pub(super) fn walk_uia_tree(
     } else {
         read_cached_toggle_state(el, &actions, &role)
     };
+    let expand_state = if is_password {
+        None
+    } else {
+        read_cached_expand_state(el, &actions)
+    };
+    let is_selected = if is_password {
+        None
+    } else {
+        read_cached_is_selected(el, &actions)
+    };
+    let is_read_only = if is_password {
+        None
+    } else {
+        read_cached_is_read_only(el, &actions, &role)
+    };
     let runtime_id = read_cached_runtime_id(el);
 
     let is_container_role = matches!(
@@ -313,6 +468,10 @@ pub(super) fn walk_uia_tree(
             is_focused,
             is_password,
             toggle_state,
+            expand_state,
+            is_selected,
+            is_read_only,
+            is_offscreen,
             native_hwnd,
             window_hwnd,
             bounds,
@@ -325,7 +484,14 @@ pub(super) fn walk_uia_tree(
         depth + 1
     };
 
-    if is_password || matches!(role.as_str(), "Text" | "Separator" | "Image" | "Thumb") {
+    if is_password
+        || matches!(
+            role.as_str(),
+            "Text" | "Separator" | "Image" | "Thumb" | "ProgressBar" | "ScrollBar"
+        )
+        || (!use_subtree_cache
+            && matches!(role.as_str(), "CheckBox" | "RadioButton" | "Slider" | "Edit"))
+    {
         return;
     }
 
@@ -450,6 +616,7 @@ pub fn query_elements(
             "[SafetyGate] Inspection blocked for sensitive credential/security application.",
         ));
     }
+    safety::check_app_scope(&win.exe_stem, &win.title, &cfg.allowed_apps)?;
 
     let use_subtree = !is_chromium_window(&win.exe_stem, &win.class_name);
     let (uia, req) = if use_subtree {
@@ -817,5 +984,312 @@ pub(super) fn post_action_pause(cfg: &DesktopConfig, ms: u64) {
     if !cfg.skip_post_sleep {
         std::thread::sleep(Duration::from_millis(ms));
     }
+}
+
+/// O(1) hit-test at `(x, y)` (resolved via `coord_space`) returning the live UIA element under
+/// that point plus whether another window/application currently occludes the target window.
+pub fn element_at_point(
+    params: &ElementAtPointParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<ElementAtPointResult, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+
+    let target_win = if params.window_id.is_some()
+        || params
+            .app
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    {
+        let app_q = params.app.as_deref().unwrap_or("");
+        let w = resolve_target_window(app_q, params.window_id)?;
+        if cfg.safety_mode.is_active()
+            && safety::is_sensitive_app_denylist(&w.exe_stem, &w.title, &cfg.sensitive_app_denylist)
+        {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Inspection blocked for sensitive credential/security application.",
+            ));
+        }
+        safety::check_app_scope(&w.exe_stem, &w.title, &cfg.allowed_apps)?;
+        Some(w)
+    } else {
+        None
+    };
+
+    let (sx, sy) = match target_win.as_ref() {
+        Some(w) => {
+            let wid = hwnd_to_i64(w.hwnd);
+            let cached_meta = params
+                .screenshot_id
+                .as_deref()
+                .and_then(|sid| session.get_screenshot(sid))
+                .and_then(|c| c.image_meta)
+                .or_else(|| session.get_by_window_id(wid).and_then(|c| c.image_meta));
+            resolve_point_to_screen(
+                params.x,
+                params.y,
+                params.coord_space,
+                params.screenshot_id.as_deref(),
+                w.bounds,
+                cached_meta.as_deref(),
+            )?
+        }
+        None => {
+            if params.coord_space == CoordSpace::Screen {
+                if !params.x.is_finite() || !params.y.is_finite() {
+                    return Err(DesktopError::invalid_args(
+                        "Coordinates `x` and `y` must be finite numbers",
+                    ));
+                }
+                (params.x, params.y)
+            } else {
+                let layout = list_displays()?;
+                let cached_meta = params
+                    .screenshot_id
+                    .as_deref()
+                    .and_then(|sid| session.get_screen_screenshot(sid))
+                    .map(|c| c.image_meta);
+                resolve_point_to_screen(
+                    params.x,
+                    params.y,
+                    params.coord_space,
+                    params.screenshot_id.as_deref(),
+                    layout.virtual_bounds,
+                    cached_meta.as_deref(),
+                )?
+            }
+        }
+    };
+
+    let pt = POINT {
+        x: sx.round() as i32,
+        y: sy.round() as i32,
+    };
+    let hit_hwnd = unsafe { WindowFromPoint(pt) };
+    let root_hit_hwnd = if !hit_hwnd.0.is_null() {
+        let anc = unsafe { GetAncestor(hit_hwnd, GA_ROOT) };
+        if !anc.0.is_null() {
+            anc
+        } else {
+            hit_hwnd
+        }
+    } else {
+        hit_hwnd
+    };
+    let mut hit_pid = 0u32;
+    if !root_hit_hwnd.0.is_null() {
+        unsafe { GetWindowThreadProcessId(root_hit_hwnd, Some(&mut hit_pid)) };
+    }
+    let hit_title = if !root_hit_hwnd.0.is_null() {
+        redact_secrets_in_text(&get_window_text_str(root_hit_hwnd)).into_owned()
+    } else {
+        String::new()
+    };
+    let (_, hit_exe_stem, _, _) = get_process_meta(hit_pid);
+
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&hit_exe_stem, &hit_title, &cfg.sensitive_app_denylist)
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Hit-test blocked over sensitive credential/security application.",
+        ));
+    }
+    if target_win.is_none() && hit_pid != 0 {
+        safety::check_app_scope(&hit_exe_stem, &hit_title, &cfg.allowed_apps)?;
+    }
+
+    let (is_occluded, occluding_window_title, occluding_pid) = match target_win.as_ref() {
+        Some(w) if !root_hit_hwnd.0.is_null() && root_hit_hwnd != w.hwnd && hit_pid != w.pid => (
+            true,
+            (!hit_title.is_empty()).then_some(hit_title.clone()),
+            (hit_pid != 0).then_some(hit_pid),
+        ),
+        _ => (false, None, None),
+    };
+
+    let (uia, req) = create_uia_and_cache()?;
+    let wid = if !root_hit_hwnd.0.is_null() {
+        Some(hwnd_to_i64(root_hit_hwnd))
+    } else {
+        target_win.as_ref().map(|w| hwnd_to_i64(w.hwnd))
+    };
+    let mut element = unsafe { uia.ElementFromPointBuildCache(pt, &req) }
+        .ok()
+        .map(|el| element_record_from_cached_uia(&el, wid.unwrap_or(0), 0, TextLimit::Default500));
+
+    // Reconcile against SessionStore so the returned element carries its cached index/element_id if known.
+    if let (Some(ref mut rec), Some(w_id)) = (&mut element, wid) {
+        if let Some(cached) = session.get_by_window_id(w_id) {
+            if let Some(matched) = cached.elements.iter().find(|e| {
+                (!rec.runtime_id.is_empty() && e.runtime_id == rec.runtime_id)
+                    || (e.role == rec.role
+                        && ((!rec.automation_id.is_empty() && e.automation_id == rec.automation_id)
+                            || (!rec.name_digest.is_empty() && e.name_digest == rec.name_digest)))
+            }) {
+                rec.index = matched.index;
+                rec.element_id = matched.element_id.clone();
+            }
+        }
+    }
+
+    Ok(ElementAtPointResult {
+        screen_x: sx,
+        screen_y: sy,
+        window_id: wid,
+        pid: (hit_pid != 0)
+            .then_some(hit_pid)
+            .or_else(|| target_win.as_ref().map(|w| w.pid)),
+        app_name: (!hit_exe_stem.is_empty())
+            .then_some(hit_exe_stem)
+            .or_else(|| target_win.as_ref().map(|w| w.exe_stem.clone())),
+        is_occluded,
+        occluding_window_title,
+        occluding_pid,
+        element,
+    })
+}
+
+/// O(1) lookup of the currently keyboard-focused UIA control, caret rect, and text selection.
+pub fn get_focused_element(
+    params: &FocusedElementParams,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Result<FocusedElementResult, DesktopError> {
+    ensure_per_monitor_dpi_aware();
+    let _com = ComGuard::init()?;
+
+    let filter_win = if params.window_id.is_some()
+        || params
+            .app
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    {
+        let app_q = params.app.as_deref().unwrap_or("");
+        let w = resolve_target_window(app_q, params.window_id)?;
+        if cfg.safety_mode.is_active()
+            && safety::is_sensitive_app_denylist(&w.exe_stem, &w.title, &cfg.sensitive_app_denylist)
+        {
+            return Err(DesktopError::perm_denied(
+                "[SafetyGate] Inspection blocked for sensitive credential/security application.",
+            ));
+        }
+        safety::check_app_scope(&w.exe_stem, &w.title, &cfg.allowed_apps)?;
+        Some(w)
+    } else {
+        None
+    };
+
+    let (uia, req) = create_uia_and_cache()?;
+    let Ok(focused) = (unsafe { uia.GetFocusedElementBuildCache(&req) }) else {
+        return Ok(FocusedElementResult {
+            app_name: filter_win.as_ref().map(|w| w.exe_stem.clone()),
+            pid: filter_win.as_ref().map(|w| w.pid),
+            window_id: filter_win.as_ref().map(|w| hwnd_to_i64(w.hwnd)),
+            element: None,
+            selected_text: None,
+            caret_rect: None,
+        });
+    };
+
+    let f_pid = unsafe { focused.GetCachedPropertyValue(UIA_ProcessIdPropertyId) }
+        .ok()
+        .and_then(|v| i32::try_from(&v).ok())
+        .unwrap_or(0) as u32;
+    if let Some(ref fw) = filter_win {
+        if f_pid != 0 && f_pid != fw.pid {
+            return Ok(FocusedElementResult {
+                app_name: Some(fw.exe_stem.clone()),
+                pid: Some(fw.pid),
+                window_id: Some(hwnd_to_i64(fw.hwnd)),
+                element: None,
+                selected_text: None,
+                caret_rect: None,
+            });
+        }
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    let win_hwnd = filter_win
+        .as_ref()
+        .map(|w| w.hwnd)
+        .unwrap_or(fg);
+    let wid = (!win_hwnd.0.is_null()).then(|| hwnd_to_i64(win_hwnd));
+    let win_title = if !win_hwnd.0.is_null() {
+        get_window_text_str(win_hwnd)
+    } else {
+        String::new()
+    };
+    let (_, exe_stem, _, _) = get_process_meta(f_pid);
+
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&exe_stem, &win_title, &cfg.sensitive_app_denylist)
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Focused-element inspection blocked for sensitive credential/security application.",
+        ));
+    }
+    if filter_win.is_none() && f_pid != 0 {
+        safety::check_app_scope(&exe_stem, &win_title, &cfg.allowed_apps)?;
+    }
+
+    let mut rec = element_record_from_cached_uia(&focused, wid.unwrap_or(0), 0, TextLimit::Default500);
+    rec.is_focused = true;
+    if let Some(w_id) = wid {
+        if let Some(cached) = session.get_by_window_id(w_id) {
+            if let Some(matched) = cached.elements.iter().find(|e| {
+                (!rec.runtime_id.is_empty() && e.runtime_id == rec.runtime_id)
+                    || (e.role == rec.role
+                        && ((!rec.automation_id.is_empty() && e.automation_id == rec.automation_id)
+                            || (!rec.name_digest.is_empty() && e.name_digest == rec.name_digest)))
+            }) {
+                rec.index = matched.index;
+                rec.element_id = matched.element_id.clone();
+            }
+        }
+    }
+
+    let (_, selected_text) = if f_pid != 0 {
+        read_focus_and_selection(&uia, f_pid, TextLimit::Default500)
+    } else {
+        (None, None)
+    };
+    let mut gti = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let tid = if !win_hwnd.0.is_null() {
+        unsafe { GetWindowThreadProcessId(win_hwnd, None) }
+    } else {
+        0
+    };
+    let caret_rect = if tid != 0
+        && unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok()
+        && (gti.rcCaret.right > gti.rcCaret.left || gti.rcCaret.bottom > gti.rcCaret.top)
+    {
+        Some(Rect {
+            x: gti.rcCaret.left as f64,
+            y: gti.rcCaret.top as f64,
+            width: (gti.rcCaret.right - gti.rcCaret.left).max(1) as f64,
+            height: (gti.rcCaret.bottom - gti.rcCaret.top).max(1) as f64,
+        })
+    } else {
+        None
+    };
+
+    Ok(FocusedElementResult {
+        app_name: (!exe_stem.is_empty())
+            .then_some(exe_stem)
+            .or_else(|| filter_win.as_ref().map(|w| w.exe_stem.clone())),
+        pid: (f_pid != 0)
+            .then_some(f_pid)
+            .or_else(|| filter_win.as_ref().map(|w| w.pid)),
+        window_id: wid,
+        element: Some(rec),
+        selected_text,
+        caret_rect,
+    })
 }
 

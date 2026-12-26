@@ -38,26 +38,29 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
-    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationRangeValuePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+    ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
+    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
     ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope, TreeScope_Children,
     TreeScope_Descendants, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId,
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
     UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
     UIA_IsLegacyIAccessiblePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId, UIA_IsRangeValuePatternAvailablePropertyId,
-    UIA_IsScrollPatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
-    UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
-    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_RuntimeIdPropertyId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_IsScrollItemPatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId,
+    UIA_RuntimeIdPropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValueIsReadOnlyPropertyId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyW, SendInput, VkKeyScanExW, INPUT, INPUT_0,
@@ -67,7 +70,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL,
     VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_TAB,
+    VK_SHIFT, VK_TAB, VK_BACK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, ChildWindowFromPointEx,
@@ -92,24 +95,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::backend::{
-    AnnotateAction, AnnotateParams, ClickParams, DesktopConfig, DragParams, FocusWindowParams,
-    GetStateParams, HoverParams, PressKeyParams, QueryParams, QueryResult, ScrollParams,
-    SecondaryActionParams, SetValueParams, TypeTextParams,
+    AnnotateAction, AnnotateParams, ClickParams, DesktopConfig, DragParams, ElementAtPointParams,
+    FocusWindowParams, FocusedElementParams, GetStateParams, HoverParams, PressKeyParams,
+    QueryParams, QueryResult, ScrollParams, SecondaryActionParams, SetValueParams, TypeTextParams,
 };
 use crate::image_enc::{
-    capture_slice_to_encoded_image, capture_to_encoded_image, patch_cell_matches, ImageFormat,
+    capture_slice_to_encoded_image, capture_slice_to_encoded_image_with_som,
+    capture_to_encoded_image, patch_cell_matches, ImageFormat, SomOverlayContext,
 };
 use crate::keys::{parse_key_spec, to_windows_vk, KeyCode, Modifier};
 use crate::model::{
-    compute_ax_delta_summary, compute_logical_element_id, format_element_line, hash_tree_text,
-    is_interactive_or_stateful, is_prunable_wrapper, is_redundant_child_text, limit_text,
-    name_digest, redact_secrets_in_text, ActionReceipt, AppInfo, AppSnapshot, CoordSpace,
-    DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect,
-    TextLimit, WindowInfo,
+    compute_ax_delta_summary, compute_ax_diff_tree, compute_logical_element_id,
+    format_element_line, hash_tree_text, is_interactive_or_stateful, is_prunable_wrapper,
+    is_redundant_child_text, limit_text, name_digest, redact_secrets_in_text, ActionReceipt,
+    AppInfo, AppSnapshot, CoordSpace, DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout,
+    ElementAtPointResult, ElementRecord, FocusedElementResult, ImageMeta, Rect, TextLimit,
+    WindowInfo,
 };
 use crate::overlay_render::ResolvedAnnotation;
 use crate::safety::{self, ArbiterDecision, InputArbiter, UserEvent, UserEventKind, EVENT_TAG};
-use crate::session::{resolve_point_to_screen, CachedAppState, SessionStore};
+use crate::session::{
+    resolve_point_to_screen, resolve_region_to_local_pixels, CachedAppState, SessionStore,
+};
 
 const MAX_UIA_RAW_NODES: usize = 3000;
 
@@ -134,7 +141,7 @@ pub use com::release_worker_com;
 pub use hooks::ScopedInputMonitor;
 pub use input::{click, clipboard_op, drag, focus_window, hover, manage_window, move_window, perform_secondary_action, press_key, scroll, set_value, type_text};
 pub use overlay::{annotate_screen, clear_overlays};
-pub use uia::query_elements;
+pub use uia::{element_at_point, get_focused_element, query_elements};
 pub use window_enum::{check_window_alive, list_apps, list_displays, list_windows};
 #[cfg(test)]
 mod tests {
@@ -162,6 +169,7 @@ mod tests {
             owner: HWND(std::ptr::null_mut()),
             is_taskbar: false,
             taskbar_label: None,
+            is_elevated: false,
             display_id: Some("display-1".into()),
             scale_factor: Some(1.0),
         }
@@ -228,6 +236,10 @@ mod tests {
                 is_focused: false,
                 is_password: false,
                 toggle_state: None,
+                expand_state: None,
+                is_selected: None,
+                is_read_only: None,
+                is_offscreen: false,
                 native_hwnd: 0,
                 window_hwnd: 456,
                 bounds: None,
@@ -566,16 +578,21 @@ mod tests {
             assert!(d.scale_factor > 0.0);
         }
 
-        let cap_res = capture_screen(&crate::backend::CaptureScreenParams {
-            display: Some("primary".into()),
-            max_image_edge: 512,
-            image_format: ImageFormat::Jpeg,
-            max_image_bytes: 110_000,
-            region: None,
-            since_image_hash: None,
-            only_if_changed: false,
-            private_app: None,
-        });
+        let store = SessionStore::new();
+        let cap_res = capture_screen(
+            &crate::backend::CaptureScreenParams {
+                display: Some("primary".into()),
+                max_image_edge: 512,
+                image_format: ImageFormat::Jpeg,
+                max_image_bytes: 110_000,
+                region: None,
+                region_spec: None,
+                since_image_hash: None,
+                only_if_changed: false,
+                private_app: None,
+            },
+            &store,
+        );
         match cap_res {
             Ok(cap) => {
                 assert!(!cap.screenshot_base64.is_empty());

@@ -353,6 +353,10 @@ mod tests {
             is_focused: false,
             is_password: false,
             toggle_state: None,
+            expand_state: None,
+            is_selected: None,
+            is_read_only: None,
+            is_offscreen: false,
             native_hwnd: 0,
             window_hwnd: 1,
             bounds: Some(Rect {

@@ -30,6 +30,9 @@ pub fn is_read_only_safe_verb(tool_name: &str) -> bool {
     if tokens.is_empty() {
         return false;
     }
+    if tool_name == "element_at_point" {
+        return true;
+    }
     READ_VERBS.contains(&tokens[0].as_str()) && !is_write_or_destructive_tool(tool_name)
 }
 

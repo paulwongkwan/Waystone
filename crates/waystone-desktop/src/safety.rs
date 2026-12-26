@@ -646,6 +646,57 @@ pub fn is_sensitive_app_denylist(app_name: &str, window_title: &str, extra_denyl
     false
 }
 
+/// Returns true when `allowed_apps` is empty (unrestricted) or when either `app_name` or
+/// `window_title` contains at least one configured allowlist entry (case-insensitive).
+pub fn is_app_allowed(app_name: &str, window_title: &str, allowed_apps: &[String]) -> bool {
+    if allowed_apps.is_empty() {
+        return true;
+    }
+    let app_l = app_name.trim().to_ascii_lowercase();
+    let title_l = window_title.trim().to_ascii_lowercase();
+    allowed_apps.iter().any(|entry| {
+        let e = entry.trim().to_ascii_lowercase();
+        !e.is_empty() && (app_l.contains(&e) || title_l.contains(&e))
+    })
+}
+
+pub fn check_app_scope(
+    app_name: &str,
+    window_title: &str,
+    allowed_apps: &[String],
+) -> Result<(), DesktopError> {
+    if !is_app_allowed(app_name, window_title, allowed_apps) {
+        return Err(DesktopError::perm_denied(format!(
+            "[SafetyGate] Access blocked: `{app_name}` is not in WAYSTONE_DESKTOP_ALLOWED_APPS ({}).",
+            allowed_apps.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Returns true for tools that mutate OS/application UI or clipboard state (blocked in Read-Only mode).
+pub fn is_mutating_tool(tool_name: &str, args: &serde_json::Value) -> bool {
+    match tool_name {
+        "click"
+        | "hover"
+        | "perform_secondary_action"
+        | "scroll"
+        | "drag"
+        | "type_text"
+        | "press_key"
+        | "set_value"
+        | "focus_window"
+        | "move_window"
+        | "manage_window"
+        | "batch_actions" => true,
+        "clipboard" => !args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("read")),
+        _ => false,
+    }
+}
+
 pub fn check_shortcut_exfiltration(
     parsed: &ParsedKey,
     is_terminal_or_sensitive: bool,

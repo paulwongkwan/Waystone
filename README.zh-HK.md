@@ -14,7 +14,7 @@
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-28%20個伺服器-10B981?style=for-the-badge)](#-28-個官方及內置-mcp-伺服器目錄官方圖示總覽)
-[![Desktop Pilot](https://img.shields.io/badge/電腦操作-Desktop%20Pilot%20(23%20項工具)-EC4899?style=for-the-badge)](#-desktop-pilot--內置原生電腦操作computer-use)
+[![Desktop Pilot](https://img.shields.io/badge/電腦操作-Desktop%20Pilot%20(25%20項工具)-EC4899?style=for-the-badge)](#-desktop-pilot--內置原生電腦操作computer-use)
 [![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2021%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
 [![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-6-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
@@ -36,7 +36,7 @@ Waystone 為 **Windows（`x64` 與 `ARM64`）** 與 **Linux（`x86_64` 與 `aarc
 | **記憶體與背景殭屍程序失控** — 編輯器開啟大量常駐 stdio 子程序，關閉時容易遺留孤兒程序。 | **延遲啟動與閒置回收** — `npx` / `uvx` 伺服器只在呼叫 `call_tool` 時啟動，閒置自動關閉（亦可選 **保持常駐**），並以 **Windows Job Object**／**Unix Process Group** 乾淨回收。 |
 | **明文金鑰外洩風險** — API Key 與 Token 明文散落於各款編輯器設定檔。 | **系統級加密保險庫與多帳戶 OAuth** — 機密資料統一加密存放於 `secrets.bin`（**Windows DPAPI**、**macOS 鑰匙圈 AES-256-GCM** 或 **Linux 密鑰服務 + AES-256-GCM**），支援 Chrome OAuth 2.1 + PKCE 一鍵登入。 |
 | **缺乏執行把關與除錯視角** — AI 代理直接調用寫入／刪除工具卻無人工審查或紀錄。 | **安全審查閘道、測試場與即時日誌** — 支援 **唯讀模式（Safe Mode）**、個別工具停用、高風險工具 **互動式人工審批彈窗**、**工具測試場（Playground）** 及 `stderr` 即時日誌。 |
-| **傳統桌面自動化笨重易錯** — 另開 Python/Docker 電腦操作服務動輒佔用數百 MB 記憶體，且純靠截圖盲點在跨 DPI 螢幕容易失準。 | **內置 Desktop Pilot（原生 Computer Use）** — 23 項零額外記憶體 Rust 原生工具，預設精簡回傳（`return_state: "none"`），結合系統無障礙樹（`interactive_only` 精簡過濾）、純 Rust 零依賴 JPEG 編碼、導引覆蓋層、DWM 邊框補償跨 DPI `move_window` 與回讀驗證。 |
+| **傳統桌面自動化笨重易錯** — 另開 Python/Docker 電腦操作服務動輒佔用數百 MB 記憶體，且純靠截圖盲點在跨 DPI 螢幕容易失準。 | **內置 Desktop Pilot（原生 Computer Use）** — 25 項零額外記憶體 Rust 原生工具，預設精簡回傳（`return_state: "none"`），結合系統無障礙樹（`interactive_only`／`diff_only`）、Set-of-Mark 徽章（`som_overlay`）、純 Rust 零依賴 JPEG 編碼、原生 WinRT/Tesseract OCR、WGC、Wayland `grim`/`ydotool`、導引覆蓋層與回讀驗證。 |
 
 ---
 
@@ -84,7 +84,7 @@ flowchart LR
     end
 
     subgraph Servers["28 個官方及內置 MCP 伺服器 + 36 項外部官方技能"]
-        DP["內置電腦操作 (1)<br/>Desktop Pilot（23 項跨平台多螢幕桌面自動化及導引工具）"]
+        DP["內置電腦操作 (1)<br/>Desktop Pilot（25 項跨平台多螢幕桌面自動化及導引工具）"]
         ST["延遲啟動 npx / uvx Stdio (6)<br/>Playwright · Chrome DevTools · Git · Firebase · MongoDB · gflow"]
         OA["遠端 HTTP 與 OAuth 2.1 (12)<br/>文件 · GitHub · GitLab · Stripe · Figma · Cloudflare..."]
         GWSP["Google Workspace OAuth (9)<br/>Gmail · Drive · Docs · Sheets · Calendar..."]
@@ -102,9 +102,9 @@ flowchart LR
 - 🖥️ **自適應原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
   - 同一套 Rust 程式碼編譯，預先編譯發行版原生支援 **Windows（`x64` 與 `ARM64`）** 及 **Linux（`x86_64` 與 `aarch64` ARM64）**（macOS 支援從原始碼建置；開啟視窗約 15–28 MB RAM，縮小待機約 4–8 MB）。
   - 全面適配精簡（`800×600`）、預設與寬螢幕視窗（檢查器抽屜自動貼合內容高度、卡片／標籤自動換行、「我的目錄」一鍵 `×` 移除）、**繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**及 **開機自動啟動**。
-- 🖱️ **內置 Desktop Pilot（原生 Computer Use 電腦操作，23 項工具，零額外記憶體）**：
-  - 直接在 Waystone 處理程序內原生執行，毋須額外啟動 Node.js／Python 子程序（含 `clipboard`、`manage_window`、`get_action_log`、`reset_kill_switch` 等全部 23 項工具）。
-  - 預設精簡回傳（`return_state: "none"`），完整支援 **Windows／macOS／Linux 全平台 23/23 工具**、**多螢幕與混合 DPI 縮放**（`PerMonitorV2`、`normalized` 0..=1000 座標空間、DWM 邊框補償 `move_window`、增量雜湊觀測）、點擊穿透螢幕導引覆蓋層（`annotate_screen`）、批次動作（`batch_actions`）、唯讀模式（Safe Mode）相容，以及全域實體輸入與可選確定性安全閘門（`WAYSTONE_DESKTOP_SAFETY_GATE`）即時開關。
+- 🖱️ **內置 Desktop Pilot（原生 Computer Use 電腦操作，25 項工具，零額外記憶體）**：
+  - 直接在 Waystone 處理程序內原生執行，毋須額外啟動 Node.js／Python 子程序（含 `element_at_point`、`get_focused_element`、`clipboard`、`manage_window`、`get_action_log`、`reset_kill_switch` 等全部 25 項工具）。
+  - 預設精簡回傳（`return_state: "none"`），完整支援 **Windows／macOS／Linux 全平台 25/25 工具**、**多螢幕與混合 DPI 縮放**（`PerMonitorV2`、`normalized` 0..=1000 座標空間、兩段式區域縮放裁切、Set-of-Mark `som_overlay` 編號徽章、原生 WinRT/Tesseract OCR、Windows Graphics Capture、Wayland `grim`/`ydotool`、增量無障礙樹差異 `diff_only`）、點擊穿透螢幕導引覆蓋層（`annotate_screen`）、智慧批次動作（`batch_actions`）、唯讀模式（Safe Mode）相容，以及全域實體輸入、應用程式白名單與確定性安全閘門。
 - 🧩 **28 個精選官方及內置 MCP 伺服器目錄（免 Docker）**：
   - **1 個內置原生電腦操作外掛**（`Desktop Pilot`）、**6 個延遲啟動 `npx` / `uvx` / CLI stdio 伺服器**（包含 **Google Flow (`gflow`)**、Windows Job Object / Unix PGID 程序管理、隔離 `npx` 中性工作目錄）、**3 個免驗證遠端文件伺服器**、**2 個金鑰／PAT 遠端伺服器**（`GitHub`、`Google Developer Knowledge`）、**7 個 OAuth 2.1 + DCR 伺服器**，以及 **9 個 Google Workspace `/mcp/v1` 遠端伺服器**，支援 `add_tool`／`remove_tool` 動態增刪與即時 MCP `list_changed` 通知。
 - 🛡️ **每工具安全審查、互動表單授權彈窗、測試場與即時日誌**：
@@ -124,7 +124,7 @@ flowchart LR
 
 ## 🖱️ Desktop Pilot — 內置原生電腦操作（Computer Use）
 
-**Desktop Pilot**（`desktop-pilot`，由 `waystone-desktop` 驅動）是 Waystone 內置的原生 Computer Use MCP 伺服器，直接在 Waystone 處理程序內執行，**零額外子程序、零額外記憶體負擔**；所有已連接的 AI 用戶端皆可透過 `search_tools` → `call_tool` 呼叫全部 **23 項工具**。
+**Desktop Pilot**（`desktop-pilot`，由 `waystone-desktop` 驅動）是 Waystone 內置的原生 Computer Use MCP 伺服器，直接在 Waystone 處理程序內執行，**零額外子程序、零額外記憶體負擔**；所有已連接的 AI 用戶端皆可透過 `search_tools` → `call_tool` 呼叫全部 **25 項工具**。
 
 ### 核心能力
 
@@ -134,7 +134,7 @@ flowchart LR
 - **精簡預設與可靠驗證**：操作工具預設 `return_state: "none"`（精簡回執；需要時傳入 `ax` 或 `full`，亦可用 `WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE` 覆寫），支援 `window_id` 直接鎖定視窗（即使視窗標題變更仍有效）、Chrome/Chromium 冷啟動無障礙樹自動預熱、ComboBox 下拉選單自動收合、`type_text` / `set_value` / 標題列 `drag` 回讀驗證，以及連續操作時自動更新視窗邊界快取。
 - **安全與輸入控制**：完整相容 **唯讀模式（Safe Mode）**（放行觀測工具與 `annotate_screen` 導引覆蓋層，封鎖全部 11 項輸入與視窗操作工具），並可在 Desktop Pilot 檢查器抽屜即時切換 **允許全域實體輸入與快捷鍵**（預設開啟）及可選的 **確定性安全閘門（`WAYSTONE_DESKTOP_SAFETY_GATE=1`，預設關閉）**（攔截混淆的破壞性終端指令，並要求高風險捷徑／目標傳入 `confirm: true`）。
 
-### 全部 23 項工具一覽
+### 全部 25 項工具一覽
 
 | 工具名稱 | 分類 | 唯讀模式 | 說明 |
 | :--- | :--- | :---: | :--- |
@@ -144,7 +144,9 @@ flowchart LR
 | `list_windows` | 觀測與多螢幕 | 允許 | 列出指定應用的可見頂層與彈出視窗，含 `window_id`、標題、實體邊界、`display_id` 與 `scale_factor`（支援 `display` 篩選） |
 | `get_app_state` | 觀測與多螢幕 | 允許 | 取得視窗的帶索引 UI 無障礙樹及／或自適應 JPEG/PNG 截圖、`ax_delta_summary`、增量雜湊觀測與 `interactive_only` 精簡過濾 |
 | `query_elements` | 觀測與多螢幕 | 允許 | 依 `text`、`role` 或 `automation_id` 搜尋視窗無障礙元件，毋須輸出整棵元件樹 |
-| `wait_for_state` | 觀測與多螢幕 | 允許 | 純無障礙輪詢視窗狀態，直到目標文字／角色出現、消失或 UI 樹穩定 |
+| `wait_for_state` | 觀測與多螢幕 | 允許 | 純無障礙輪詢視窗狀態，直到目標文字／角色出現、消失、畫面變動或 UI 樹穩定 |
+| `element_at_point` | 觀測與多螢幕 | 允許 | O(1) 座標命中測試，回傳該點下的即時 UI 元件並偵測是否遭其他視窗遮擋 |
+| `get_focused_element` | 觀測與多螢幕 | 允許 | O(1) 查詢目前鍵盤焦點控制項、選取文字與輸入游標位置 |
 | `annotate_screen` | 導引覆蓋層 | 允許 | 在螢幕繪製或清除不搶焦點的點擊穿透視覺標記（`box`、`circle`、`arrow`、`badge`、`label`） |
 | `click` | 輸入與視窗控制 | 封鎖 | 依 `element_index` / `element_id` 或座標（`window`、`normalized` `0..=1000`、`screen` 或 `screenshot`）點擊元件（支援 `modifiers` 與 `verify_patch`） |
 | `hover` | 輸入與視窗控制 | 封鎖 | 將滑鼠指標移至目標元件或座標而不點擊，以顯示工具提示或懸停選單 |
@@ -176,9 +178,9 @@ flowchart LR
 
 ### 平台支援說明
 
-- **Windows（`x64` 與 `ARM64`）**：支援全部 23 項工具，採用原生 UI Automation (UIA，含 UWP `CoreWindow` 與 `LegacyIAccessible`) + Win32 + `PerMonitorV2` 多螢幕與 GDI/BitBlt 截圖。
-- **macOS（Apple Silicon `arm64`）**：支援全部 23 項工具，採用 Accessibility（`AXUIElement`）+ `CGEvent`（獨立事件源與 PID／視窗路由）+ `CoreGraphics` 螢幕／視窗截圖 — 請於 **系統設定 → 私隱與安全性** 授權 Waystone **輔助使用** 與 **螢幕錄影** 權限。
-- **Linux（`x86_64` 與 `aarch64` ARM64，X11 與 Wayland）**：支援全部 23 項工具，採用純 Rust `zbus` AT-SPI2 + `x11rb` X11/XTest/XFixes + Wayland XDG Desktop Portals（`Screenshot`）。
+- **Windows（`x64` 與 `ARM64`）**：支援全部 25 項工具，採用快取式 UI Automation (UIA，含 UWP `CoreWindow`、`ScrollItemPattern` 與 `LegacyIAccessible`) + Win32 + `PerMonitorV2` 多螢幕 + Windows Graphics Capture (WGC) / GDI 截圖 + 原生 WinRT OCR（`Windows.Media.Ocr`）。
+- **macOS（Apple Silicon `arm64`）**：支援全部 25 項工具，採用 Accessibility（`AXUIElement`）+ `CGEvent`（獨立事件源與 PID／視窗路由）+ `CoreGraphics` 螢幕／視窗截圖 — 請於 **系統設定 → 私隱與安全性** 授權 Waystone **輔助使用** 與 **螢幕錄影** 權限。
+- **Linux（`x86_64` 與 `aarch64` ARM64，Wayland 與 X11）**：支援全部 25 項工具，採用 Wayland 優先工作階段與合成器偵測，全面支援 **GNOME**（`Mutter.DisplayConfig` D-Bus + `gnome-screenshot`／Portal）、**KDE Plasma**（`kscreen-doctor` + 背景 `spectacle` + `kdotool`）、**Hyprland**（`hyprctl`）、**Sway**（`swaymsg`）、**Niri**（`niri msg`）、**wlroots**（`wlr-randr`／`grim`／`wlrctl`）及 **X11**（純 Rust `x11rb` EWMH／XComposite 遮擋視窗截圖／XTest／XFixes 游標形狀、虛擬桌面過濾、螢幕外裁切保護與 `Xft.dpi` 縮放）；純 Rust `zbus` AT-SPI2 支援連線快取、`org.a11y.atspi.Cache.GetItems` 批次預取、`Text.GetCharacterExtents` 輸入游標位置、`Selection.SelectChild`、`EditableText` 回讀驗證及通用 Wayland 視窗探索；並支援 `ydotool`（evdev 鍵碼）／`dotool`／`wtype`／`wlrctl`／持久憑證 XDG `RemoteDesktop` Portal Wayland 輸入。
 
 ---
 
@@ -188,7 +190,7 @@ flowchart LR
 
 | 圖示 | 伺服器名稱 | 執行方式 | 說明 |
 | :---: | :--- | :--- | :--- |
-| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | 內置 Rust（`waystone-desktop`） | 23 項跨平台電腦操作工具：支援 Windows／macOS／Linux 多螢幕 `list_displays`、`capture_screen`、`move_window`、`manage_window`、`clipboard`、`get_action_log`、`reset_kill_switch`、`annotate_screen` 導引覆蓋層、`batch_actions`、無障礙樹檢視、點擊、懸停、拖曳、捲動、輸入及快捷鍵 |
+| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | 內置 Rust（`waystone-desktop`） | 25 項跨平台電腦操作工具：支援 Windows／macOS／Linux 多螢幕 `list_displays`、`capture_screen`、`element_at_point`、`get_focused_element`、`move_window`、`manage_window`、`clipboard`、`get_action_log`、`reset_kill_switch`、`annotate_screen` 導引覆蓋層、`batch_actions`、SoM 徽章、WinRT/Tesseract OCR、WGC、Wayland `grim`/`ydotool`、無障礙樹差異檢視、點擊、懸停、拖曳、捲動、輸入及快捷鍵 |
 
 ### 本機 `npx` / `uvx` / CLI Stdio 伺服器（6 個）— 按需啟動、閒置自動回收
 

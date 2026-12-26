@@ -16,6 +16,7 @@ pub(super) struct RawWindow {
     pub(super) owner: HWND,
     pub(super) is_taskbar: bool,
     pub(super) taskbar_label: Option<String>,
+    pub(super) is_elevated: bool,
     pub(super) display_id: Option<String>,
     pub(super) scale_factor: Option<f64>,
 }
@@ -50,14 +51,14 @@ pub(super) fn get_class_name_str(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
-pub(super) fn get_process_meta(pid: u32) -> (String, String, Option<u64>) {
+pub(super) fn get_process_meta(pid: u32) -> (String, String, Option<u64>, bool) {
     if pid == 0 {
-        return (String::new(), String::new(), None);
+        return (String::new(), String::new(), None, false);
     }
     let Ok(proc_handle) = (unsafe {
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid)
     }) else {
-        return (String::new(), String::new(), None);
+        return (String::new(), String::new(), None, false);
     };
     let mut buf = [0u16; 1024];
     let mut size = buf.len() as u32;
@@ -77,6 +78,28 @@ pub(super) fn get_process_meta(pid: u32) -> (String, String, Option<u64>) {
     let times_ok = alive
         && unsafe { GetProcessTimes(proc_handle, &mut created, &mut exited, &mut kernel, &mut user) }
             .is_ok();
+    let mut elevated = false;
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) }.is_ok() {
+        let mut info = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut info as *mut TOKEN_ELEVATION).cast::<c_void>()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        }
+        .is_ok()
+        {
+            elevated = info.TokenIsElevated != 0;
+        }
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(token);
+        }
+    }
     unsafe {
         let _ = windows::Win32::Foundation::CloseHandle(proc_handle);
     }
@@ -87,7 +110,7 @@ pub(super) fn get_process_meta(pid: u32) -> (String, String, Option<u64>) {
         None
     };
     if ok.is_err() || size == 0 {
-        return (String::new(), String::new(), start_time);
+        return (String::new(), String::new(), start_time, elevated);
     }
     let full = String::from_utf16_lossy(&buf[..size as usize]);
     let file_name = std::path::Path::new(&full)
@@ -100,7 +123,7 @@ pub(super) fn get_process_meta(pid: u32) -> (String, String, Option<u64>) {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    (file_name, stem, start_time)
+    (file_name, stem, start_time, elevated)
 }
 
 pub(super) fn resolve_uwp_core_window(
@@ -324,7 +347,7 @@ pub(super) fn enum_visible_windows() -> Vec<RawWindow> {
     struct EnumCtx {
         fg: HWND,
         displays: Vec<(isize, DisplayInfo)>,
-        pid_cache: HashMap<u32, (String, String, Option<u64>)>,
+        pid_cache: HashMap<u32, (String, String, Option<u64>, bool)>,
         items: Vec<RawWindow>,
     }
 
@@ -350,15 +373,15 @@ pub(super) fn enum_visible_windows() -> Vec<RawWindow> {
         }
         let mut raw_pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut raw_pid));
-        let (raw_exe_name, _, raw_st) = ctx
+        let (raw_exe_name, _, raw_st, raw_elev) = ctx
             .pid_cache
             .entry(raw_pid)
             .or_insert_with(|| get_process_meta(raw_pid))
             .clone();
         let (pid, uia_hwnd) = resolve_uwp_core_window(hwnd, raw_pid, &raw_exe_name, &class_name);
-        let (exe_name, exe_stem, process_start_time) = if pid == raw_pid {
+        let (exe_name, exe_stem, process_start_time, is_elevated) = if pid == raw_pid {
             let entry = ctx.pid_cache.get(&raw_pid).unwrap();
-            (entry.0.clone(), entry.1.clone(), raw_st)
+            (entry.0.clone(), entry.1.clone(), raw_st, raw_elev)
         } else {
             ctx.pid_cache
                 .entry(pid)
@@ -400,6 +423,7 @@ pub(super) fn enum_visible_windows() -> Vec<RawWindow> {
             owner,
             is_taskbar,
             taskbar_label: None,
+            is_elevated,
             display_id,
             scale_factor,
         });
@@ -619,10 +643,10 @@ pub(super) fn inspect_single_hwnd(hwnd: HWND) -> Option<RawWindow> {
     let title = get_window_text_str(hwnd);
     let mut raw_pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut raw_pid)) };
-    let (raw_exe_name, raw_exe_stem, raw_st) = get_process_meta(raw_pid);
+    let (raw_exe_name, raw_exe_stem, raw_st, raw_elev) = get_process_meta(raw_pid);
     let (pid, uia_hwnd) = resolve_uwp_core_window(hwnd, raw_pid, &raw_exe_name, &class_name);
-    let (exe_name, exe_stem, process_start_time) = if pid == raw_pid {
-        (raw_exe_name, raw_exe_stem, raw_st)
+    let (exe_name, exe_stem, process_start_time, is_elevated) = if pid == raw_pid {
+        (raw_exe_name, raw_exe_stem, raw_st, raw_elev)
     } else {
         get_process_meta(pid)
     };
@@ -666,6 +690,7 @@ pub(super) fn inspect_single_hwnd(hwnd: HWND) -> Option<RawWindow> {
         owner,
         is_taskbar,
         taskbar_label: is_taskbar.then(|| "Taskbar".to_string()),
+        is_elevated,
         display_id,
         scale_factor,
     })
@@ -764,6 +789,7 @@ pub fn list_apps() -> Result<Vec<AppInfo>, DesktopError> {
                     window_count: 1,
                     is_foreground: w.is_focused,
                     is_taskbar: true,
+                    is_elevated: w.is_elevated,
                     bounds: Some(w.bounds),
                 },
             );
@@ -787,11 +813,15 @@ pub fn list_apps() -> Result<Vec<AppInfo>, DesktopError> {
             window_count: 0,
             is_foreground: false,
             is_taskbar: false,
+            is_elevated: w.is_elevated,
             bounds: Some(w.bounds),
         });
         entry.window_count += 1;
         if w.is_focused {
             entry.is_foreground = true;
+        }
+        if w.is_elevated {
+            entry.is_elevated = true;
         }
     }
 
@@ -881,6 +911,7 @@ pub(super) fn filter_list_windows(
             is_minimized: w.is_minimized,
             is_maximized: w.is_maximized,
             is_popup: !w.owner.0.is_null(),
+            is_elevated: w.is_elevated,
             display_id: w.display_id,
             scale_factor: w.scale_factor,
         })

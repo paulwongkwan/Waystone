@@ -1,6 +1,7 @@
 use super::*;
 pub fn capture_screen(
     params: &crate::backend::CaptureScreenParams,
+    session: &SessionStore,
 ) -> Result<crate::backend::ScreenCapture, DesktopError> {
     ensure_per_monitor_dpi_aware();
     let layout = list_displays()?;
@@ -37,6 +38,21 @@ pub fn capture_screen(
     let cap_w = (bounds.width.round() as i32).clamp(1, 16384) as u32;
     let cap_h = (bounds.height.round() as i32).clamp(1, 16384) as u32;
 
+    let effective_region: Option<Rect> = if let Some(ref spec) = params.region_spec {
+        let cached_meta = spec
+            .screenshot_id
+            .as_deref()
+            .and_then(|sid| session.get_screen_screenshot(sid))
+            .map(|c| c.image_meta);
+        Some(resolve_region_to_local_pixels(
+            spec,
+            bounds,
+            cached_meta.as_deref(),
+        )?)
+    } else {
+        params.region
+    };
+
     let (screenshot_base64, image_meta) = if let Some(ref priv_app) = params.private_app {
         let bgra = capture_private_windows_bgra(priv_app, cap_x, cap_y, cap_w, cap_h)?;
         capture_to_encoded_image(
@@ -46,11 +62,11 @@ pub fn capture_screen(
             params.max_image_edge,
             params.image_format,
             params.max_image_bytes,
-            params.region,
+            effective_region,
         )
     } else {
         let (blt_x, blt_y, blt_w, blt_h, reg_off_x, reg_off_y, is_reg) =
-            if let Some(reg) = params.region {
+            if let Some(reg) = effective_region {
                 let rx = (reg.x.floor() as i64).clamp(0, cap_w as i64) as u32;
                 let ry = (reg.y.floor() as i64).clamp(0, cap_h as i64) as u32;
                 let rx2 = ((reg.x + reg.width).ceil() as i64).clamp(0, cap_w as i64) as u32;
@@ -119,7 +135,7 @@ pub fn capture_screen(
         })
     }
     .map_err(|e| {
-        if params.region.is_some() {
+        if effective_region.is_some() {
             DesktopError::invalid_args(e.to_string())
         } else {
             DesktopError::state_unavailable(e.to_string())
@@ -131,6 +147,10 @@ pub fn capture_screen(
             .since_image_hash
             .as_deref()
             .is_some_and(|h| !h.is_empty() && h == image_meta.image_hash);
+
+    if !unchanged {
+        session.put_screen_screenshot(bounds, Arc::new(image_meta.clone()));
+    }
 
     Ok(crate::backend::ScreenCapture {
         display_id,
@@ -411,9 +431,15 @@ pub(super) fn capture_window_raw_bgra(
             }
             return Ok((bgra, full_w, full_h, 0.0, 0.0));
         }
+        if let Some((mut bgra, gw, gh)) = wgc::try_capture_wgc_bgra(hwnd) {
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut bgra, gw, gh, mask_rects);
+            }
+            return Ok((bgra, gw, gh, 0.0, 0.0));
+        }
     }
     if private_window_only {
-        return Err("Private window capture failed (PrintWindow unavailable; BitBlt fallback disabled in private_window_only mode)".to_string());
+        return Err("Private window capture failed (PrintWindow and Windows Graphics Capture both unavailable; BitBlt fallback disabled in private_window_only mode)".to_string());
     }
     let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
@@ -469,6 +495,7 @@ pub(super) fn capture_window_image(
     region: Option<Rect>,
     private_window_only: bool,
     mask_rects: &[Rect],
+    som: Option<&SomOverlayContext<'_>>,
 ) -> Result<(String, ImageMeta), String> {
     let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
     if screen_dc.0.is_invalid() {
@@ -523,7 +550,13 @@ pub(super) fn capture_window_image(
                     let adj_masks = offset_rects(mask_rects, reg_ox, reg_oy);
                     crate::image_enc::mask_password_rects(slice_mut, blt_w, blt_h, &adj_masks);
                 }
-                let res = capture_slice_to_encoded_image(
+                let som_adj = som.map(|s| SomOverlayContext {
+                    elements: s.elements,
+                    window_bounds: s.window_bounds,
+                    extra_offset_x: s.extra_offset_x + reg_ox,
+                    extra_offset_y: s.extra_offset_y + reg_oy,
+                });
+                let res = capture_slice_to_encoded_image_with_som(
                     slice_mut,
                     blt_w,
                     blt_h,
@@ -532,6 +565,7 @@ pub(super) fn capture_window_image(
                     max_bytes,
                     None,
                     true,
+                    som_adj.as_ref(),
                 );
                 if let Ok((b64, mut meta)) = res {
                     if is_reg {
@@ -545,27 +579,46 @@ pub(super) fn capture_window_image(
         }
     }
 
-    // PrintWindow fallback for occluded, off-screen, or private_window_only captures.
+    // PrintWindow + Windows Graphics Capture fallback for occluded, GPU-accelerated, or private_window_only captures.
     if full_w >= 24 && full_h >= 24 {
         if let Ok(mut bgra) = capture_window_print_bgra(hwnd, full_w, full_h) {
             if !mask_rects.is_empty() {
                 crate::image_enc::mask_password_rects(&mut bgra, full_w, full_h, mask_rects);
             }
-            return capture_to_encoded_image(
-                bgra,
+            return capture_slice_to_encoded_image_with_som(
+                &bgra,
                 full_w,
                 full_h,
                 max_edge,
                 format,
                 max_bytes,
                 region,
+                true,
+                som,
+            )
+            .map_err(|e| e.to_string());
+        }
+        if let Some((mut bgra, gw, gh)) = wgc::try_capture_wgc_bgra(hwnd) {
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut bgra, gw, gh, mask_rects);
+            }
+            return capture_slice_to_encoded_image_with_som(
+                &bgra,
+                gw,
+                gh,
+                max_edge,
+                format,
+                max_bytes,
+                region,
+                true,
+                som,
             )
             .map_err(|e| e.to_string());
         }
     }
 
     if private_window_only {
-        return Err("Private window capture failed (PrintWindow unavailable; BitBlt fallback disabled in private_window_only mode)".to_string());
+        return Err("Private window capture failed (PrintWindow and Windows Graphics Capture both unavailable; BitBlt fallback disabled in private_window_only mode)".to_string());
     }
 
     // Fallback: BitBlt against the virtual desktop intersection and preserve any clip offset.
@@ -618,9 +671,24 @@ pub(super) fn capture_window_image(
         width: r.width,
         height: r.height,
     });
-    let (b64, mut meta) =
-        capture_to_encoded_image(bgra, w, h, max_edge, format, max_bytes, adj_region)
-            .map_err(|e| e.to_string())?;
+    let som_adj = som.map(|s| SomOverlayContext {
+        elements: s.elements,
+        window_bounds: s.window_bounds,
+        extra_offset_x: s.extra_offset_x + cap_off_x,
+        extra_offset_y: s.extra_offset_y + cap_off_y,
+    });
+    let (b64, mut meta) = capture_slice_to_encoded_image_with_som(
+        &bgra,
+        w,
+        h,
+        max_edge,
+        format,
+        max_bytes,
+        adj_region,
+        true,
+        som_adj.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
     meta.offset_x += cap_off_x;
     meta.offset_y += cap_off_y;
     Ok((b64, meta))
@@ -669,6 +737,7 @@ pub fn get_app_state(
             "[SafetyGate] Capture blocked for sensitive credential/security application.",
         ));
     }
+    safety::check_app_scope(&win.exe_stem, &win.title, &cfg.allowed_apps)?;
 
     let wid = hwnd_to_i64(win.hwnd);
     let mut elements = Vec::new();
@@ -937,6 +1006,22 @@ pub fn get_app_state(
     }
 
     let prev_cached = session.get_by_window_id(wid);
+    let effective_region: Option<Rect> = if let Some(ref spec) = params.region_spec {
+        let cached_meta = spec
+            .screenshot_id
+            .as_deref()
+            .and_then(|sid| session.get_screenshot(sid))
+            .and_then(|c| c.image_meta)
+            .or_else(|| prev_cached.as_ref().and_then(|p| p.image_meta.clone()));
+        Some(resolve_region_to_local_pixels(
+            spec,
+            win.bounds,
+            cached_meta.as_deref(),
+        )?)
+    } else {
+        params.region
+    };
+
     let password_mask_rects: Vec<Rect> = if cfg.safety_mode.is_active() {
         let src_els: &[ElementRecord] = if !elements.is_empty() {
             &elements
@@ -962,7 +1047,7 @@ pub fn get_app_state(
 
     let want_diff_crop = params.diff_crop
         && params.include_screenshot
-        && params.region.is_none()
+        && effective_region.is_none()
         && params.since_image_hash.is_some();
     let need_raw_pixels = params.include_ocr || want_diff_crop;
 
@@ -1011,13 +1096,26 @@ pub fn get_app_state(
                         }
                     }
                     if params.include_screenshot {
-                        let adj_region = params.region.map(|r| Rect {
+                        let som_els: &[ElementRecord] = if !elements.is_empty() {
+                            &elements
+                        } else if let Some(ref prev) = prev_cached {
+                            &prev.elements
+                        } else {
+                            &[]
+                        };
+                        let som_ctx = params.som_overlay.then_some(SomOverlayContext {
+                            elements: som_els,
+                            window_bounds: win.bounds,
+                            extra_offset_x: cap_ox,
+                            extra_offset_y: cap_oy,
+                        });
+                        let adj_region = effective_region.map(|r| Rect {
                             x: r.x - cap_ox,
                             y: r.y - cap_oy,
                             width: r.width,
                             height: r.height,
                         });
-                        match capture_slice_to_encoded_image(
+                        match capture_slice_to_encoded_image_with_som(
                             &bgra,
                             cap_w,
                             cap_h,
@@ -1026,6 +1124,7 @@ pub fn get_app_state(
                             params.max_image_bytes,
                             adj_region,
                             true,
+                            som_ctx.as_ref(),
                         ) {
                             Ok((mut b64, mut meta)) => {
                                 meta.offset_x += cap_ox;
@@ -1055,7 +1154,7 @@ pub fn get_app_state(
                                                     height: crop_r.height,
                                                 };
                                                 if let Ok((crop_b64, mut crop_meta)) =
-                                                    capture_slice_to_encoded_image(
+                                                    capture_slice_to_encoded_image_with_som(
                                                         &bgra,
                                                         cap_w,
                                                         cap_h,
@@ -1064,6 +1163,7 @@ pub fn get_app_state(
                                                         params.max_image_bytes,
                                                         Some(local_crop),
                                                         true,
+                                                        som_ctx.as_ref(),
                                                     )
                                                 {
                                                     crop_meta.offset_x += cap_ox;
@@ -1082,7 +1182,7 @@ pub fn get_app_state(
                             }
                             Err(e) => {
                                 let msg = e.to_string();
-                                if params.region.is_some() {
+                                if effective_region.is_some() {
                                     return Err(DesktopError::invalid_args(msg));
                                 }
                                 if !params.include_ax && !ocr_added {
@@ -1101,22 +1201,36 @@ pub fn get_app_state(
                 }
             }
         } else {
+            let som_els: &[ElementRecord] = if !elements.is_empty() {
+                &elements
+            } else if let Some(ref prev) = prev_cached {
+                &prev.elements
+            } else {
+                &[]
+            };
+            let som_ctx = params.som_overlay.then_some(SomOverlayContext {
+                elements: som_els,
+                window_bounds: win.bounds,
+                extra_offset_x: 0.0,
+                extra_offset_y: 0.0,
+            });
             match capture_window_image(
                 win.hwnd,
                 win.bounds,
                 params.max_image_edge,
                 params.image_format,
                 params.max_image_bytes,
-                params.region,
+                effective_region,
                 params.private_window_only,
                 &password_mask_rects,
+                som_ctx.as_ref(),
             ) {
                 Ok((b64, meta)) => {
                     screenshot_base64 = Some(b64);
                     image_meta = Some(meta);
                 }
                 Err(msg) => {
-                    if params.region.is_some() {
+                    if effective_region.is_some() {
                         return Err(DesktopError::invalid_args(msg));
                     }
                     if !params.include_ax {
@@ -1128,8 +1242,31 @@ pub fn get_app_state(
         }
     }
 
-    let tree_text = lines.join("\n");
-    let tree_hash = hash_tree_text(&tree_text);
+    let full_tree_text = lines.join("\n");
+    let tree_hash = hash_tree_text(&full_tree_text);
+    let mut diff_only_rendered = false;
+    let tree_text = if params.diff_only && params.include_ax {
+        let baseline = prev_cached.as_ref().filter(|c| {
+            c.ax_valid
+                && !c.elements.is_empty()
+                && params
+                    .since_tree_hash
+                    .map(|req_h| c.tree_hash == req_h)
+                    .unwrap_or(true)
+        });
+        if let Some(prev) = baseline {
+            diff_only_rendered = true;
+            compute_ax_diff_tree(&prev.elements, &elements, win.bounds)
+        } else {
+            note_parts.push(
+                "diff_only requested without a matching cached baseline; returned full accessibility tree."
+                    .into(),
+            );
+            full_tree_text
+        }
+    } else {
+        full_tree_text
+    };
     if let (Some(ref mut im), Some(ref prev)) = (&mut image_meta, &prev_cached) {
         if params.since_image_hash.is_some() && im.changed_regions.is_empty() {
             if let Some(ref prev_im) = prev.image_meta {
@@ -1262,6 +1399,7 @@ pub fn get_app_state(
             is_minimized: win.is_minimized,
             is_maximized: win.is_maximized,
             is_popup: !win.owner.0.is_null(),
+            is_elevated: win.is_elevated,
             display_id: win.display_id,
             scale_factor: win.scale_factor,
         },
@@ -1288,6 +1426,8 @@ pub fn get_app_state(
         cursor_pos,
         cursor_shape: None,
         caret_rect,
+        diff_only_rendered,
+        delimit_untrusted: cfg.delimit_untrusted_content,
     })
 }
 

@@ -3,7 +3,16 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::model::{ImageMeta, Rect};
+use crate::model::{is_interactive_or_stateful, ElementRecord, ImageMeta, Rect};
+
+/// Context for optional Set-of-Mark (SoM) visual badges rendered onto screenshots.
+#[derive(Debug, Clone, Copy)]
+pub struct SomOverlayContext<'a> {
+    pub elements: &'a [ElementRecord],
+    pub window_bounds: Rect,
+    pub extra_offset_x: f64,
+    pub extra_offset_y: f64,
+}
 
 static NEXT_SCREENSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -118,6 +127,187 @@ pub fn mask_password_rects(rgba: &mut [u8], w: u32, h: u32, rects: &[Rect]) {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect_rgba(rgba: &mut [u8], w: u32, h: u32, x: i32, y: i32, rw: i32, rh: i32, color: [u8; 4]) {
+    if rw <= 0 || rh <= 0 || w == 0 || h == 0 {
+        return;
+    }
+    let x0 = x.max(0).min(w as i32) as usize;
+    let y0 = y.max(0).min(h as i32) as usize;
+    let x1 = x.saturating_add(rw).max(0).min(w as i32) as usize;
+    let y1 = y.saturating_add(rh).max(0).min(h as i32) as usize;
+    let sa = color[3] as u32;
+    let inv = 255 - sa;
+    for py in y0..y1 {
+        let row = py * (w as usize);
+        for px in x0..x1 {
+            let off = (row + px) * 4;
+            if sa == 255 {
+                rgba[off] = color[0];
+                rgba[off + 1] = color[1];
+                rgba[off + 2] = color[2];
+                rgba[off + 3] = 255;
+            } else {
+                rgba[off] = ((color[0] as u32 * sa + rgba[off] as u32 * inv + 127) / 255) as u8;
+                rgba[off + 1] =
+                    ((color[1] as u32 * sa + rgba[off + 1] as u32 * inv + 127) / 255) as u8;
+                rgba[off + 2] =
+                    ((color[2] as u32 * sa + rgba[off + 2] as u32 * inv + 127) / 255) as u8;
+                rgba[off + 3] = 255;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rect_rgba(rgba: &mut [u8], w: u32, h: u32, x: i32, y: i32, rw: i32, rh: i32, color: [u8; 4]) {
+    if rw <= 1 || rh <= 1 {
+        return;
+    }
+    fill_rect_rgba(rgba, w, h, x, y, rw, 1, color);
+    fill_rect_rgba(rgba, w, h, x, y + rh - 1, rw, 1, color);
+    fill_rect_rgba(rgba, w, h, x, y + 1, 1, rh - 2, color);
+    fill_rect_rgba(rgba, w, h, x + rw - 1, y + 1, 1, rh - 2, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_rgba(rgba: &mut [u8], w: u32, h: u32, mut x: i32, y: i32, text: &str, scale: i32, color: [u8; 4]) {
+    let s = scale.max(1);
+    for ch in text.chars() {
+        let glyph = crate::overlay_render::glyph_5x7(ch);
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if (bits >> (4 - col)) & 1 != 0 {
+                    fill_rect_rgba(rgba, w, h, x + col * s, y + (row as i32) * s, s, s, color);
+                }
+            }
+        }
+        x += 6 * s;
+    }
+}
+
+/// Renders crisp, non-overlapping Set-of-Mark (SoM) numbered badges (`1`, `2`, ...) matching
+/// `element_index` onto an encoded-resolution RGBA screenshot for interactive/OCR elements.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_som_overlay_rgba(
+    rgba: &mut [u8],
+    img_w: u32,
+    img_h: u32,
+    elements: &[ElementRecord],
+    window_bounds: Rect,
+    offset_x: f64,
+    offset_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+) -> usize {
+    if img_w < 32
+        || img_h < 32
+        || checked_rgba_len(img_w, img_h).is_none_or(|need| rgba.len() < need)
+    {
+        return 0;
+    }
+    const PALETTE: [[u8; 4]; 6] = [
+        [245, 158, 11, 235], // amber
+        [34, 197, 94, 235],  // green
+        [59, 130, 246, 235], // blue
+        [236, 72, 153, 235], // pink
+        [6, 182, 212, 235],  // cyan
+        [239, 68, 68, 235],  // red
+    ];
+    let sx = scale_x.max(0.01);
+    let sy = scale_y.max(0.01);
+    let iw = img_w as i32;
+    let ih = img_h as i32;
+    let font_scale = if img_w >= 1100 { 2 } else { 1 };
+    let pad_x = if font_scale >= 2 { 4 } else { 2 };
+    let pad_y = if font_scale >= 2 { 3 } else { 2 };
+    let mut placed_badges: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut drawn = 0usize;
+
+    for el in elements {
+        if drawn >= 120 {
+            break;
+        }
+        if el.is_password || el.is_offscreen || !el.is_enabled {
+            continue;
+        }
+        let include = el.role == "OcrText"
+            || is_interactive_or_stateful(&el.role, &el.actions, el.value.as_deref(), el.is_focused);
+        if !include {
+            continue;
+        }
+        let Some(b) = el.bounds else {
+            continue;
+        };
+        if !b.is_non_empty() {
+            continue;
+        }
+        // Convert screen-space element bounds into output-image pixel coords
+        let lx0 = ((b.x - window_bounds.x - offset_x) / sx).round() as i32;
+        let ly0 = ((b.y - window_bounds.y - offset_y) / sy).round() as i32;
+        let lw = (b.width / sx).round() as i32;
+        let lh = (b.height / sy).round() as i32;
+        if lw < 4 || lh < 4 || lx0 + lw <= 0 || ly0 + lh <= 0 || lx0 >= iw || ly0 >= ih {
+            continue;
+        }
+        let accent = PALETTE[el.index % PALETTE.len()];
+        let box_color = [accent[0], accent[1], accent[2], 160];
+        let cx0 = lx0.clamp(0, iw - 1);
+        let cy0 = ly0.clamp(0, ih - 1);
+        let cx1 = (lx0 + lw).clamp(cx0 + 1, iw);
+        let cy1 = (ly0 + lh).clamp(cy0 + 1, ih);
+        stroke_rect_rgba(rgba, img_w, img_h, cx0, cy0, cx1 - cx0, cy1 - cy0, box_color);
+
+        let label = el.index.to_string();
+        let text_w = (label.len() as i32) * 6 * font_scale - font_scale;
+        let badge_w = text_w + pad_x * 2;
+        let badge_h = 7 * font_scale + pad_y * 2;
+
+        // Candidate anchor positions around the element to avoid overlapping prior badges.
+        let candidates = [
+            (cx0, cy0.saturating_sub(badge_h)),
+            (cx0, cy0),
+            ((cx1 - badge_w).max(0), cy0.saturating_sub(badge_h)),
+            ((cx1 - badge_w).max(0), cy0),
+            (cx0, cy1.min(ih - badge_h)),
+            (cx0 + (cx1 - cx0 - badge_w) / 2, cy0 + (cy1 - cy0 - badge_h) / 2),
+        ];
+        let mut chosen: Option<(i32, i32)> = None;
+        for (cand_x, cand_y) in candidates {
+            let bx = cand_x.clamp(0, (iw - badge_w).max(0));
+            let by = cand_y.clamp(0, (ih - badge_h).max(0));
+            let overlaps = placed_badges.iter().any(|&(px, py, pw, ph)| {
+                bx < px + pw && bx + badge_w > px && by < py + ph && by + badge_h > py
+            });
+            if !overlaps {
+                chosen = Some((bx, by));
+                break;
+            }
+        }
+        let (bx, by) = chosen.unwrap_or_else(|| {
+            (
+                cx0.clamp(0, (iw - badge_w).max(0)),
+                cy0.clamp(0, (ih - badge_h).max(0)),
+            )
+        });
+        placed_badges.push((bx, by, badge_w, badge_h));
+        fill_rect_rgba(rgba, img_w, img_h, bx, by, badge_w, badge_h, [18, 18, 22, 230]);
+        stroke_rect_rgba(rgba, img_w, img_h, bx, by, badge_w, badge_h, accent);
+        draw_text_rgba(
+            rgba,
+            img_w,
+            img_h,
+            bx + pad_x,
+            by + pad_y,
+            &label,
+            font_scale,
+            [255, 255, 255, 255],
+        );
+        drawn += 1;
+    }
+    drawn
 }
 
 /// Computes a window-local bounding box covering `changed_regions` (with margin) suitable for `diff_crop`.
@@ -515,6 +705,33 @@ pub fn capture_slice_to_encoded_image(
     region: Option<Rect>,
     is_bgra: bool,
 ) -> Result<(String, ImageMeta)> {
+    capture_slice_to_encoded_image_with_som(
+        pixels,
+        src_w,
+        src_h,
+        max_edge,
+        format,
+        max_bytes,
+        region,
+        is_bgra,
+        None,
+    )
+}
+
+/// Zero-copy entry point with optional Set-of-Mark (SoM) numbered element overlay rendered
+/// after downscaling (while computing perceptual dHash and TOCTOU luma grids on clean pixels).
+#[allow(clippy::too_many_arguments)]
+pub fn capture_slice_to_encoded_image_with_som(
+    pixels: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+    format: ImageFormat,
+    max_bytes: usize,
+    region: Option<Rect>,
+    is_bgra: bool,
+    som: Option<&SomOverlayContext<'_>>,
+) -> Result<(String, ImageMeta)> {
     let area = (src_w as u64) * (src_h as u64);
     if src_w < MIN_SCREENSHOT_DIM || src_h < MIN_SCREENSHOT_DIM || area < MIN_SCREENSHOT_AREA {
         bail!("Screenshot or crop region is too small ({src_w}x{src_h}; minimum {MIN_SCREENSHOT_DIM}x{MIN_SCREENSHOT_DIM} and area >= {MIN_SCREENSHOT_AREA} px)");
@@ -573,15 +790,36 @@ pub fn capture_slice_to_encoded_image(
             Some((prev, pw, ph)) => downscale_rgba(prev, pw, ph, cur_edge),
         };
 
+        let encode_buf = if let Some(som_ctx) = som {
+            let mut annotated = rgba.clone();
+            let sx = crop_w as f64 / out_w as f64;
+            let sy = crop_h as f64 / out_h as f64;
+            draw_som_overlay_rgba(
+                &mut annotated,
+                out_w,
+                out_h,
+                som_ctx.elements,
+                som_ctx.window_bounds,
+                offset_x + som_ctx.extra_offset_x,
+                offset_y + som_ctx.extra_offset_y,
+                sx,
+                sy,
+            );
+            Some(annotated)
+        } else {
+            None
+        };
+        let encode_slice: &[u8] = encode_buf.as_deref().unwrap_or(&rgba);
+
         let encoded = match format {
             ImageFormat::Jpeg => {
-                let mut best = encode_jpeg_bytes(&rgba, out_w, out_h, 80)?;
+                let mut best = encode_jpeg_bytes(encode_slice, out_w, out_h, 80)?;
                 if best.len() > budget {
-                    best = encode_jpeg_bytes(&rgba, out_w, out_h, 50)?;
+                    best = encode_jpeg_bytes(encode_slice, out_w, out_h, 50)?;
                 }
                 best
             }
-            ImageFormat::Png => encode_png_bytes(&rgba, out_w, out_h)?,
+            ImageFormat::Png => encode_png_bytes(encode_slice, out_w, out_h)?,
         };
 
         if encoded.len() <= budget || cur_edge <= MIN_ADAPTIVE_EDGE || out_w.max(out_h) <= MIN_ADAPTIVE_EDGE {

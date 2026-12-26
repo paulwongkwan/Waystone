@@ -2,12 +2,75 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use crate::backend::{self, AnnotateAction, AnnotateParams, AnnotationItem, CaptureScreenParams, ClickParams, ClipboardParams, DesktopConfig, DragParams, FocusWindowParams, GetStateParams, HoverParams, ManageWindowParams, MoveWindowParams, PressKeyParams, QueryParams, ScrollParams, SecondaryActionParams, SetValueParams, TypeTextParams};
+use crate::backend::{self, AnnotateAction, AnnotateParams, AnnotationItem, CaptureScreenParams, ClickParams, ClipboardParams, DesktopConfig, DragParams, ElementAtPointParams, FocusWindowParams, FocusedElementParams, GetStateParams, HoverParams, ManageWindowParams, MoveWindowParams, PressKeyParams, QueryParams, ScrollParams, SecondaryActionParams, SetValueParams, TypeTextParams};
 use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_BYTES};
-use crate::model::{format_snapshot_header, ActionReceipt, CoordSpace, DeliveryStatus, DesktopContent, DesktopError, DesktopToolResult, Rect, ReturnStateMode, TextLimit};
+use crate::model::{format_snapshot_header, ActionReceipt, CoordSpace, DeliveryStatus, DesktopContent, DesktopError, DesktopToolResult, Rect, RegionSpec, ReturnStateMode, TextLimit};
 use crate::overlay_render::AnnotationShape;
+use crate::safety;
 use crate::session::SessionStore;
 use super::{parse::*, trace, worker::run_desktop_blocking, batch::execute_batch_actions};
+
+fn parse_region_arg(args: &Value) -> Result<(Option<Rect>, Option<RegionSpec>), DesktopError> {
+    let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) else {
+        return Ok((None, None));
+    };
+    let Some(obj) = reg_val.as_object() else {
+        return Err(DesktopError::invalid_args(
+            "`region` must be an object with x, y, width, height",
+        ));
+    };
+    let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
+        obj.get("x").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
+        obj.get("y").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
+        obj.get("width").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
+        obj.get("height").and_then(|v| v.as_f64()).filter(|v| v.is_finite()),
+    ) else {
+        return Err(DesktopError::invalid_args(
+            "`region` requires finite numeric `x`, `y`, `width`, and `height`",
+        ));
+    };
+    let coord_space = CoordSpace::parse(opt_str(reg_val, "coord_space").as_deref())?;
+    let screenshot_id = opt_str(reg_val, "screenshot_id");
+    if rw <= 0.0 || rh <= 0.0 {
+        return Err(DesktopError::invalid_args(
+            "`region` width and height must be > 0",
+        ));
+    }
+    if coord_space == CoordSpace::Window {
+        if rx < 0.0 || ry < 0.0 {
+            return Err(DesktopError::invalid_args(
+                "`region` x and y must be >= 0 (relative to the captured origin)",
+            ));
+        }
+        if rw < 24.0 || rh < 24.0 {
+            return Err(DesktopError::invalid_args(
+                "`region` width and height must be >= 24",
+            ));
+        }
+        return Ok((
+            Some(Rect {
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+            }),
+            None,
+        ));
+    }
+    Ok((
+        None,
+        Some(RegionSpec {
+            rect: Rect {
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+            },
+            coord_space,
+            screenshot_id,
+        }),
+    ))
+}
 pub(super) fn snapshot_to_result(
     snap: crate::model::AppSnapshot,
     extra_prefix: Option<&ActionReceipt>,
@@ -88,6 +151,7 @@ pub(super) async fn finish_action(
         image_format: ImageFormat::Jpeg,
         max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
         region: None,
+        region_spec: None,
         since_tree_hash: None,
         since_image_hash: None,
         only_if_changed: false,
@@ -95,6 +159,8 @@ pub(super) async fn finish_action(
         interactive_only: false,
         include_ocr: false,
         diff_crop: false,
+        som_overlay: false,
+        diff_only: false,
     };
 
     let finalize_outcome = |receipt: &mut ActionReceipt| {
@@ -304,6 +370,11 @@ async fn execute_tool_inner(
     session: Arc<SessionStore>,
     kill_latched: Arc<AtomicBool>,
 ) -> DesktopToolResult {
+    if cfg.read_only && safety::is_mutating_tool(tool_name, &args) {
+        return DesktopToolResult::from_error(&DesktopError::perm_denied(format!(
+            "[ReadOnlyMode] Mutating tool `{tool_name}` is blocked while WAYSTONE_DESKTOP_READ_ONLY=1."
+        )));
+    }
     match tool_name {
         "list_displays" => {
             let res = run_desktop_blocking(backend::list_displays).await;
@@ -336,30 +407,9 @@ async fn execute_tool_inner(
                 Ok(v) => v.map(|n| n as usize).unwrap_or(DEFAULT_MAX_IMAGE_BYTES),
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let region = if let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) {
-                let (Some(x), Some(y), Some(w), Some(h)) = (
-                    reg_val.get("x").and_then(|v| v.as_f64()),
-                    reg_val.get("y").and_then(|v| v.as_f64()),
-                    reg_val.get("width").and_then(|v| v.as_f64()),
-                    reg_val.get("height").and_then(|v| v.as_f64()),
-                ) else {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "`region` requires finite numeric `x`, `y`, `width`, and `height`",
-                    ));
-                };
-                if x < 0.0 || y < 0.0 {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "`region` x and y must be >= 0 (relative to the captured origin)",
-                    ));
-                }
-                if w < 24.0 || h < 24.0 {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "`region` width and height must be >= 24",
-                    ));
-                }
-                Some(Rect { x, y, width: w, height: h })
-            } else {
-                None
+            let (region, region_spec) = match parse_region_arg(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
             };
             let since_image_hash = opt_str(&args, "since_image_hash");
             let only_if_changed = args
@@ -373,11 +423,13 @@ async fn execute_tool_inner(
                 image_format,
                 max_image_bytes,
                 region,
+                region_spec,
                 since_image_hash,
                 only_if_changed,
                 private_app,
             };
-            match run_desktop_blocking(move || backend::capture_screen(&params)).await {
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::capture_screen(&params, &s2)).await {
                 Ok(Ok(cap)) => {
                     let meta_text = serde_json::to_string_pretty(&json!({
                         "display_id": cap.display_id,
@@ -505,40 +557,9 @@ async fn execute_tool_inner(
                 Ok(v) => v.map(|n| n as usize).unwrap_or(DEFAULT_MAX_IMAGE_BYTES),
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let region = if let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) {
-                let Some(obj) = reg_val.as_object() else {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "`region` must be an object with x, y, width, height",
-                    ));
-                };
-                let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
-                    obj.get("x").and_then(|v| v.as_f64()),
-                    obj.get("y").and_then(|v| v.as_f64()),
-                    obj.get("width").and_then(|v| v.as_f64()),
-                    obj.get("height").and_then(|v| v.as_f64()),
-                ) else {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "`region` requires finite numeric x, y, width, height",
-                    ));
-                };
-                if rx < 0.0 || ry < 0.0 {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "`region` x and y must be >= 0 (relative to the captured origin)",
-                    ));
-                }
-                if rw < 24.0 || rh < 24.0 {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "`region` width and height must be >= 24",
-                    ));
-                }
-                Some(Rect {
-                    x: rx,
-                    y: ry,
-                    width: rw,
-                    height: rh,
-                })
-            } else {
-                None
+            let (region, region_spec) = match parse_region_arg(&args) {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
             };
 
             let since_tree_hash = match parse_u64_hash(&args, "since_tree_hash") {
@@ -562,6 +583,14 @@ async fn execute_tool_inner(
                 .get("diff_crop")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let som_overlay = args
+                .get("som_overlay")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let diff_only = args
+                .get("diff_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let params = GetStateParams {
                 app,
@@ -575,6 +604,7 @@ async fn execute_tool_inner(
                 image_format,
                 max_image_bytes,
                 region,
+                region_spec,
                 since_tree_hash,
                 since_image_hash,
                 only_if_changed,
@@ -582,6 +612,8 @@ async fn execute_tool_inner(
                 interactive_only,
                 include_ocr,
                 diff_crop,
+                som_overlay,
+                diff_only,
             };
             let cfg2 = cfg.clone();
             let s2 = Arc::clone(&session);
@@ -707,6 +739,7 @@ async fn execute_tool_inner(
                     image_format: ImageFormat::Jpeg,
                     max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
                     region: None,
+                    region_spec: None,
                     since_tree_hash: None,
                     since_image_hash: None,
                     only_if_changed: false,
@@ -714,6 +747,8 @@ async fn execute_tool_inner(
                     interactive_only: false,
                     include_ocr: false,
                     diff_crop: false,
+                    som_overlay: false,
+                    diff_only: false,
                 };
                 let cfg_p = cfg.clone();
                 let s2 = Arc::clone(&session);
@@ -811,6 +846,7 @@ async fn execute_tool_inner(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let ocr_text = opt_str(&args, "ocr_text");
             let x = match opt_f64(&args, "x") {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
@@ -819,9 +855,12 @@ async fn execute_tool_inner(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+            let mode_count = u8::from(element_index.is_some() || element_id.is_some())
+                + u8::from(ocr_text.is_some())
+                + u8::from(x.is_some() || y.is_some());
+            if mode_count > 1 {
                 return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                    "Provide only one target mode: element (`element_id`/`element_index`), `ocr_text`, or coordinates (`x`/`y`).",
                 ));
             }
             let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
@@ -889,6 +928,7 @@ async fn execute_tool_inner(
                 window_id,
                 element_index,
                 element_id,
+                ocr_text,
                 x,
                 y,
                 coord_space,
@@ -919,6 +959,7 @@ async fn execute_tool_inner(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let ocr_text = opt_str(&args, "ocr_text");
             let x = match opt_f64(&args, "x") {
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
@@ -927,14 +968,21 @@ async fn execute_tool_inner(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            if (element_index.is_some() || element_id.is_some()) && (x.is_some() || y.is_some()) {
+            let mode_count = u8::from(element_index.is_some() || element_id.is_some())
+                + u8::from(ocr_text.is_some())
+                + u8::from(x.is_some() || y.is_some());
+            if mode_count > 1 {
                 return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                    "Provide either an element target (`element_id`/`element_index`) or coordinates (`x`/`y`), not both.",
+                    "Provide only one target mode: element (`element_id`/`element_index`), `ocr_text`, or coordinates (`x`/`y`).",
                 ));
             }
-            if element_index.is_none() && element_id.is_none() && (x.is_none() || y.is_none()) {
+            if element_index.is_none()
+                && element_id.is_none()
+                && ocr_text.is_none()
+                && (x.is_none() || y.is_none())
+            {
                 return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                    "Provide `element_id`/`element_index` or both `x` and `y`",
+                    "Provide `element_id`/`element_index`, `ocr_text`, or both `x` and `y`",
                 ));
             }
             let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
@@ -974,6 +1022,7 @@ async fn execute_tool_inner(
                 window_id,
                 element_index,
                 element_id,
+                ocr_text,
                 x,
                 y,
                 coord_space,
@@ -1124,16 +1173,43 @@ async fn execute_tool_inner(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let (Some(from_x), Some(from_y), Some(to_x), Some(to_y)) = (
-                opt_f64(&args, "from_x").ok().flatten(),
-                opt_f64(&args, "from_y").ok().flatten(),
-                opt_f64(&args, "to_x").ok().flatten(),
-                opt_f64(&args, "to_y").ok().flatten(),
-            ) else {
-                return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                    "Missing required numeric coordinates `from_x`, `from_y`, `to_x`, `to_y`",
-                ));
+            let from_element_id = opt_str(&args, "from_element_id");
+            let from_element_index = match opt_usize(&args, "from_element_index") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
             };
+            let to_element_id = opt_str(&args, "to_element_id");
+            let to_element_index = match opt_usize(&args, "to_element_index") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let from_x = match opt_f64(&args, "from_x") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let from_y = match opt_f64(&args, "from_y") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let to_x = match opt_f64(&args, "to_x") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let to_y = match opt_f64(&args, "to_y") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let has_from = from_element_id.is_some()
+                || from_element_index.is_some()
+                || (from_x.is_some() && from_y.is_some());
+            let has_to = to_element_id.is_some()
+                || to_element_index.is_some()
+                || (to_x.is_some() && to_y.is_some());
+            if !has_from || !has_to {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide both source (`from_element_id`/`from_element_index` or `from_x`+`from_y`) and destination (`to_element_id`/`to_element_index` or `to_x`+`to_y`).",
+                ));
+            }
             let coord_space = match CoordSpace::parse(opt_str(&args, "coord_space").as_deref()) {
                 Ok(cs) => cs,
                 Err(e) => return DesktopToolResult::from_error(&e),
@@ -1167,17 +1243,21 @@ async fn execute_tool_inner(
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
             let sig = format!(
-                "drag:{}:{}:{}:{}:{}:{}",
+                "drag:{}:{:?}:{:?}:{:?}:{:?}:{}",
                 app,
-                from_x.round() as i64,
-                from_y.round() as i64,
-                to_x.round() as i64,
-                to_y.round() as i64,
+                from_x.map(|v| v.round() as i64),
+                from_y.map(|v| v.round() as i64),
+                to_x.map(|v| v.round() as i64),
+                to_y.map(|v| v.round() as i64),
                 mouse_button
             );
             let params = DragParams {
                 app: app.clone(),
                 window_id,
+                from_element_index,
+                from_element_id,
+                to_element_index,
+                to_element_id,
                 from_x,
                 from_y,
                 to_x,
@@ -1227,6 +1307,22 @@ async fn execute_tool_inner(
                     "`key_method` must be `auto` or `global` (got `{key_method}`)"
                 )));
             }
+            let input_mode = opt_str(&args, "input_mode")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(input_mode.as_str(), "auto" | "keys" | "paste") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`input_mode` must be `auto`, `keys`, or `paste` (got `{input_mode}`)"
+                )));
+            }
+            let clear_first = args
+                .get("clear_first")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let return_state = match ReturnStateMode::parse(
                 opt_str(&args, "return_state").as_deref(),
                 cfg.default_return_state,
@@ -1251,6 +1347,9 @@ async fn execute_tool_inner(
                 element_index,
                 element_id,
                 key_method,
+                input_mode,
+                clear_first,
+                submit,
                 confirm,
             };
             let mut cfg2 = cfg.clone();
@@ -1678,6 +1777,77 @@ async fn execute_tool_inner(
         "reset_kill_switch" => {
             kill_latched.store(false, Ordering::Release);
             DesktopToolResult::ok_text("Kill switch reset.")
+        }
+        "element_at_point" => {
+            let app = opt_str(&args, "app");
+            let window_id = match opt_i64(&args, "window_id") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let (Some(x), Some(y)) = (
+                match opt_f64(&args, "x") {
+                    Ok(v) => v,
+                    Err(e) => return DesktopToolResult::from_error(&e),
+                },
+                match opt_f64(&args, "y") {
+                    Ok(v) => v,
+                    Err(e) => return DesktopToolResult::from_error(&e),
+                },
+            ) else {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Missing required numeric coordinates `x` and `y`",
+                ));
+            };
+            let default_cs = if app.is_some() || window_id.is_some() {
+                "window"
+            } else {
+                "screen"
+            };
+            let coord_space = match CoordSpace::parse(
+                opt_str(&args, "coord_space").as_deref().or(Some(default_cs)),
+            ) {
+                Ok(cs) => cs,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let screenshot_id = opt_str(&args, "screenshot_id");
+            let params = ElementAtPointParams {
+                app,
+                window_id,
+                x,
+                y,
+                coord_space,
+                screenshot_id,
+            };
+            let cfg2 = cfg.clone();
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::element_at_point(&params, &cfg2, &s2)).await {
+                Ok(Ok(hit)) => {
+                    let body = serde_json::to_string_pretty(&hit).unwrap_or_else(|_| "{}".into());
+                    DesktopToolResult::ok_text(body)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
+        }
+        "get_focused_element" => {
+            let app = opt_str(&args, "app");
+            let window_id = match opt_i64(&args, "window_id") {
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let params = FocusedElementParams { app, window_id };
+            let cfg2 = cfg.clone();
+            let s2 = Arc::clone(&session);
+            match run_desktop_blocking(move || backend::get_focused_element(&params, &cfg2, &s2))
+                .await
+            {
+                Ok(Ok(res)) => {
+                    let body = serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into());
+                    DesktopToolResult::ok_text(body)
+                }
+                Ok(Err(e)) => DesktopToolResult::from_error(&e),
+                Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+            }
         }
         "batch_actions" => execute_batch_actions(args, cfg, session, kill_latched).await,
         other => DesktopToolResult::from_error(&DesktopError::not_supported(format!("Unknown Desktop Pilot tool `{other}`"))),
