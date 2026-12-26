@@ -9,9 +9,8 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.25-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25)
+[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.26-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.26)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP 伺服器](https://img.shields.io/badge/MCP%20目錄-28%20個伺服器-10B981?style=for-the-badge)](#-28-個官方及內置-mcp-伺服器目錄官方圖示總覽)
@@ -22,7 +21,7 @@
 
 </div>
 
-Waystone 為 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon）** 與 **Linux（`x86_64` 與 `aarch64` ARM64）** 的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具**、**原生桌面電腦操作（Desktop Pilot）** 及 **Agent Skills (`SKILL.md`)** 統一閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。
+Waystone 為 **Windows（`x64` 與 `ARM64`）** 與 **Linux（`x86_64` 與 `aarch64` ARM64）** 的 AI 編程助手提供單一、超輕量的 **Model Context Protocol (MCP) 工具**、**原生桌面電腦操作（Desktop Pilot）** 及 **Agent Skills (`SKILL.md`)** 統一閘道，避免一次載入過多工具 schema 撐爆 context window，亦毋須長期在背景執行大量閒置的 Node.js / Python 程序。*（預先編譯發行版提供 Windows 與 Linux；macOS 仍可從原始碼自行建置。）*
 
 ---
 
@@ -101,7 +100,7 @@ flowchart LR
 ## ✨ 核心特色
 
 - 🖥️ **自適應原生跨平台桌面介面與系統匣／選單列** *（Slint 軟件渲染）*：
-  - 同一套 Rust 程式碼編譯原生支援 **Windows（`x64` 與 `ARM64`）**、**macOS（Apple Silicon `arm64`）** 及 **Linux（`x86_64` 與 `aarch64` ARM64）**（開啟視窗約 15–28 MB RAM；縮小待機約 4–8 MB）。
+  - 同一套 Rust 程式碼編譯，預先編譯發行版原生支援 **Windows（`x64` 與 `ARM64`）** 及 **Linux（`x86_64` 與 `aarch64` ARM64）**（macOS 支援從原始碼建置；開啟視窗約 15–28 MB RAM，縮小待機約 4–8 MB）。
   - 全面適配精簡（`800×600`）、預設與寬螢幕視窗（檢查器抽屜自動貼合內容高度、卡片／標籤自動換行、「我的目錄」一鍵 `×` 移除）、**繁體中文（香港）** 與 **English**、**深色／淺色主題**、**最小化至系統匣／選單列**及 **開機自動啟動**。
 - 🖱️ **內置 Desktop Pilot（原生 Computer Use 電腦操作，23 項工具，零額外記憶體）**：
   - 直接在 Waystone 處理程序內原生執行，毋須額外啟動 Node.js／Python 子程序（含 `clipboard`、`manage_window`、`get_action_log`、`reset_kill_switch` 等全部 23 項工具）。
@@ -114,7 +113,7 @@ flowchart LR
   - 必須先完成登入／設定才會正式啟用需認證的伺服器，支援多帳戶標籤切換與一鍵重新連線。
   - 所有 Token 與金鑰均以 **Windows DPAPI**（`CryptProtectData`）、**macOS 鑰匙圈（AES-256-GCM）** 或 **Linux 密鑰服務 + AES-256-GCM** 加密儲存於 `secrets.bin`。
 - 🔄 **內建 SHA-256 驗證自動更新器**：
-  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（Windows `-x64-setup.exe` / `-arm64-setup.exe`、macOS `-macos-arm64.dmg`，或 Linux `-linux-x86_64.AppImage` / `-linux-aarch64.AppImage` / `.deb`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝（Windows 安裝程式升級時會自動強制結束背景執行中的 `waystone.exe`）。
+  - 自動或手動檢查 GitHub Releases，下載對應平台安裝包（Windows `-x64-setup.exe` / `-arm64-setup.exe`，或 Linux `-linux-x86_64.AppImage` / `-linux-aarch64.AppImage` / `.deb`），並與 `SHA256SUMS.txt` 雜湊比對驗證無誤後才啟動安裝（Windows 安裝程式升級時會自動強制結束背景執行中的 `waystone.exe`）。
 - 📚 **36 項已驗證外部官方技能（全代理自動投影）**：
   - 內建來自官方上游儲存庫的 **36 項 `SKILL.md`**（完整收錄全部 **15 項官方 Firebase Agent Skills**），並支援 `owner/repo`、GitHub / GitLab、Raw `SKILL.md` 或 JSON 目錄連結匯入（附即時進度條）。
   - 透過 MCP `prompts/*`、`resources/*`、`io.modelcontextprotocol/skills` 與 REST API（`/api/skills/...`）暴露技能，切換 **已啟用／已停用** 時會自動投影或移除至電腦上所有支援的 AI 代理技能目錄。
@@ -189,7 +188,7 @@ flowchart LR
 
 | 圖示 | 伺服器名稱 | 執行方式 | 說明 |
 | :---: | :--- | :--- | :--- |
-| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | 內置 Rust（`waystone-desktop`） | 19 項跨平台電腦操作工具：支援 Windows／macOS／Linux 多螢幕 `list_displays`、`capture_screen`、`move_window`、`annotate_screen` 導引覆蓋層、`batch_actions`、無障礙樹檢視、點擊、懸停、拖曳、捲動、輸入及快捷鍵 |
+| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | 內置 Rust（`waystone-desktop`） | 23 項跨平台電腦操作工具：支援 Windows／macOS／Linux 多螢幕 `list_displays`、`capture_screen`、`move_window`、`manage_window`、`clipboard`、`get_action_log`、`reset_kill_switch`、`annotate_screen` 導引覆蓋層、`batch_actions`、無障礙樹檢視、點擊、懸停、拖曳、捲動、輸入及快捷鍵 |
 
 ### 本機 `npx` / `uvx` / CLI Stdio 伺服器（6 個）— 按需啟動、閒置自動回收
 
@@ -246,36 +245,26 @@ flowchart LR
 
 ### Windows 10 / 11（`x64` 與 `ARM64`）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25) 下載 **`Waystone-0.1.0-beta.25-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.25-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.25-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
-
-### macOS（Apple Silicon `arm64`，macOS 13+）
-
-1. 前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25) 下載 **`Waystone-0.1.0-beta.25-macos-arm64.dmg`**。
-2. 開啟 `.dmg` 並將 **`Waystone.app`** 拖曳至 **應用程式（Applications）** 資料夾。
-3. **首次啟動 Gatekeeper 說明 *（Ad-hoc 簽章版本）***：由於此開源版本採用 Ad-hoc 簽章（無付費 Apple Developer ID 憑證），首次開啟若遭 macOS 攔截，請於終端機執行一次：
-   ```bash
-   xattr -cr /Applications/Waystone.app
-   ```
-   *（或在 `Waystone.app` 上按 **右鍵 → 打開（Open）**。）*
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.26) 下載 **`Waystone-0.1.0-beta.26-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.26-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.26-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
-1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25) 下載 **`Waystone-0.1.0-beta.25-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.26) 下載 **`Waystone-0.1.0-beta.26-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
    ```bash
-   chmod +x Waystone-0.1.0-beta.25-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.25-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.26-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.26-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.25-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.26-linux-amd64.deb
    ```
-3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.25-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.26-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
-### 從原始碼建置（Windows、macOS 與 Linux）
+### 從原始碼建置（Windows 與 Linux；macOS 可自行從原始碼建置）
 
 **建置需求**：
-- Rust 工具鏈（`rustup` / `cargo` 1.80+）— Windows 須安裝 MSVC 建置工具；macOS 須安裝 Xcode Command Line Tools；Debian/Ubuntu Linux 須安裝 `pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev`
+- Rust 工具鏈（`rustup` / `cargo` 1.80+）— Windows 須安裝 MSVC 建置工具；Debian/Ubuntu Linux 須安裝 `pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev`（於 macOS 本地建置則須 Xcode Command Line Tools）
 - 選用（編譯 Windows `.exe` 安裝檔）：[Inno Setup 6](https://jrsoftware.org/isinfo.php)（`ISCC.exe`）
 
 ```powershell
@@ -283,20 +272,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.25" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.25" -Arch arm64
-```
-
-```bash
-# macOS (Apple Silicon)
-cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.25
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.26" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.26" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 或 aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.25
+bash scripts/build-linux.sh 0.1.0-beta.26
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*

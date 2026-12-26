@@ -9,9 +9,8 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v0.1.0--beta.25-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25)
+[![Release](https://img.shields.io/badge/release-v0.1.0--beta.26-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.26)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20arm64-111827?style=for-the-badge&logo=apple)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
 [![MCP Servers](https://img.shields.io/badge/MCP%20Catalog-28%20Servers-10B981?style=for-the-badge)](#-28-official--built-in-mcp-servers-with-official-icons)
@@ -22,7 +21,7 @@
 
 </div>
 
-Waystone gives **Windows (`x64` & `ARM64`)**, **macOS (Apple Silicon)**, and **Linux (`x86_64` & `aarch64` ARM64)** AI coding agents a single, lightweight control plane for **Model Context Protocol (MCP) tools**, **Native Computer Use (Desktop Pilot)**, and **Agent Skills (`SKILL.md`)** without flooding your agent's context window or keeping dozens of idle background processes running.
+Waystone gives **Windows (`x64` & `ARM64`)** and **Linux (`x86_64` & `aarch64` ARM64)** AI coding agents a single, lightweight control plane for **Model Context Protocol (MCP) tools**, **Native Computer Use (Desktop Pilot)**, and **Agent Skills (`SKILL.md`)** without flooding your agent's context window or keeping dozens of idle background processes running. *(Prebuilt releases target Windows and Linux; macOS source builds remain supported.)*
 
 ---
 
@@ -101,7 +100,7 @@ flowchart LR
 ## ✨ Highlights
 
 - 🖥️ **Adaptive Native Cross-Platform Desktop UI & Tray / Menu Bar** *(Slint Software Renderer)*:
-  - Pure Rust native binary for **Windows (`x64` & `ARM64`)**, **macOS (Apple Silicon `arm64`)**, and **Linux (`x86_64` & `aarch64` ARM64)** — ~15–28 MB RAM with window open, ~4–8 MB minimized.
+  - Pure Rust native binary with prebuilt releases for **Windows (`x64` & `ARM64`)** and **Linux (`x86_64` & `aarch64` ARM64)** (macOS supported via build-from-source) — ~15–28 MB RAM with window open, ~4–8 MB minimized.
   - Fully adaptive layouts across compact (`800×600`), default, and wide windows with shrink-to-fit Inspector drawers, responsive server cards/badges, quick dismiss (`×`) on **My Catalog**, bilingual UI (**English** & **繁體中文（香港）**), **Dark / Light** themes, **Minimize to System Tray / Menu Bar**, and **Start on Login**.
 - 🖱️ **Built-In Desktop Pilot (Native Computer Use, 23 Tools, Zero Extra RAM)**:
   - Runs in-process inside Waystone with zero child processes across **Windows, macOS & Linux** (23 tools including `clipboard`, `manage_window`, `get_action_log`, and `reset_kill_switch`).
@@ -114,7 +113,7 @@ flowchart LR
   - Prevents enabling unauthenticated OAuth or secret-required servers until signed in or configured.
   - Supports multi-account Chrome OAuth 2.1 + PKCE `S256` switching and encrypts all tokens/secrets in `secrets.bin` via **Windows DPAPI** on Windows or **macOS Keychain + AES-256-GCM** on macOS.
 - 🔄 **SHA-256 Verified In-App Auto-Updater**:
-  - Checks GitHub Releases (auto or manual), downloads the platform installer (`-x64-setup.exe` / `-arm64-setup.exe` on Windows, `-macos-arm64.dmg` on Apple Silicon macOS, `-linux-x86_64.AppImage` / `-linux-aarch64.AppImage` / `.deb` on Linux), and verifies it against `SHA256SUMS.txt` before launching (Windows installer cleanly stops any running tray-minimized `waystone.exe` before upgrading).
+  - Checks GitHub Releases (auto or manual), downloads the platform installer (`-x64-setup.exe` / `-arm64-setup.exe` on Windows, `-linux-x86_64.AppImage` / `-linux-aarch64.AppImage` / `.deb` on Linux), and verifies it against `SHA256SUMS.txt` before launching (Windows installer cleanly stops any running tray-minimized `waystone.exe` before upgrading).
 - 📚 **36 Verified External Skills (Automatic Multi-Agent Projection)**:
   - Ships **36 verified upstream `SKILL.md` playbooks** (including all **15 official Firebase Agent Skills**) and imports custom skills (`owner/repo`, GitHub/GitLab URL, raw `SKILL.md`, or JSON catalog) with live sync progress.
   - Exposes skills via MCP `prompts/*`, `resources/*`, `io.modelcontextprotocol/skills`, REST API (`/api/skills/...`), and automatically projects enabled skills across all present AI agent directories (removing them cleanly when disabled).
@@ -189,7 +188,7 @@ flowchart LR
 
 | Icon | Server | Runtime | Notes |
 | :---: | :--- | :--- | :--- |
-| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | Built-in Rust (`waystone-desktop`) | 19 Computer Use tools across Windows/macOS/Linux: multi-monitor `list_displays`, `capture_screen`, `move_window`, `annotate_screen` Guide Mode, `batch_actions`, UI tree inspection, clicks, hover, drag, scroll, typing, and shortcuts |
+| <img src="assets/plugin-icons/desktop-pilot.svg" width="22" height="22" alt="Desktop Pilot" /> | **Desktop Pilot** (`desktop-pilot`) | Built-in Rust (`waystone-desktop`) | 23 Computer Use tools across Windows/macOS/Linux: multi-monitor `list_displays`, `capture_screen`, `move_window`, `manage_window`, `clipboard`, `get_action_log`, `reset_kill_switch`, `annotate_screen` Guide Mode, `batch_actions`, UI tree inspection, clicks, hover, drag, scroll, typing, and shortcuts |
 
 ### Local `npx` / `uvx` / CLI Stdio Servers (6) — Lazy-Spawned & Idle-Reaped
 
@@ -246,36 +245,26 @@ flowchart LR
 
 ### Windows 10 / 11 (`x64` & `ARM64`)
 
-1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.25-x64-setup.exe`** (or **`Waystone-0.1.0-beta.25-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
-2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.25-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
-
-### macOS (Apple Silicon `arm64`, macOS 13+)
-
-1. Download **`Waystone-0.1.0-beta.25-macos-arm64.dmg`** from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25).
-2. Open the `.dmg` and drag **`Waystone.app`** into **Applications**.
-3. **First-launch Gatekeeper note *(ad-hoc signed build)***: Because this open-source build is ad-hoc signed without a paid Apple Developer ID certificate, macOS Gatekeeper may quarantine the downloaded app on first launch. Run in Terminal:
-   ```bash
-   xattr -cr /Applications/Waystone.app
-   ```
-   *(Or **Right-click → Open** on `Waystone.app`.)*
+1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.26-x64-setup.exe`** (or **`Waystone-0.1.0-beta.26-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.26). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.26-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
-1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.25-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.25), then run:
+1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.26-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.26), then run:
    ```bash
-   chmod +x Waystone-0.1.0-beta.25-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.25-linux-x86_64.AppImage
+   chmod +x Waystone-0.1.0-beta.26-linux-x86_64.AppImage
+   ./Waystone-0.1.0-beta.26-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.25-linux-amd64.deb
+   sudo apt install ./Waystone-0.1.0-beta.26-linux-amd64.deb
    ```
-3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.25-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.26-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
-### Build from Source (Windows, macOS & Linux)
+### Build from Source (Windows & Linux; macOS community build)
 
 **Build requirements**:
-- Rust toolchain (`rustup` / `cargo` 1.80+) — MSVC build tools on Windows, Xcode Command Line Tools on macOS, or `pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev` on Debian/Ubuntu Linux
+- Rust toolchain (`rustup` / `cargo` 1.80+) — MSVC build tools on Windows, `pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev` on Debian/Ubuntu Linux (or Xcode Command Line Tools if building locally on macOS)
 - Optional Windows installer packaging: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`)
 
 ```powershell
@@ -283,20 +272,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.25" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.25" -Arch arm64
-```
-
-```bash
-# macOS (Apple Silicon)
-cargo test --workspace
-./scripts/build-macos-dmg.sh 0.1.0-beta.25
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.26" -Arch x64
+.\scripts\build-installer.ps1 -Version "0.1.0-beta.26" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 or aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.25
+bash scripts/build-linux.sh 0.1.0-beta.26
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*

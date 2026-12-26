@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm, macos-15-intel, ubuntu-latest]
+        os: [windows-latest, windows-11-arm, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
 
