@@ -145,11 +145,40 @@ pub fn parse_skill_markdown(
     })
 }
 
+pub(crate) const MAX_SKILL_MD_BYTES: u64 = 2 * 1024 * 1024;
+
+pub(crate) fn read_file_to_string_capped(path: &Path, max_bytes: u64) -> Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_bytes {
+            anyhow::bail!(
+                "File {} ({} bytes) exceeds maximum size of {} bytes",
+                path.display(),
+                meta.len(),
+                max_bytes
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "File {} exceeds maximum size of {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("File {} is not valid UTF-8", path.display()))
+}
+
 /// Parses a skill folder containing `SKILL.md` and hashes sibling resource manifests.
 pub fn parse_skill_dir(dir: &Path, default_owner: &str, source: &str) -> Result<SkillIndexEntry> {
     let skill_md = dir.join("SKILL.md");
-    let content = std::fs::read_to_string(&skill_md)
-        .with_context(|| format!("Failed to read {}", skill_md.display()))?;
+    let content = read_file_to_string_capped(&skill_md, MAX_SKILL_MD_BYTES)?;
     let default_name = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -169,8 +198,10 @@ pub fn parse_skill_dir(dir: &Path, default_owner: &str, source: &str) -> Result<
     let mut files = Vec::new();
     for sub in ["references", "scripts", "assets"] {
         let sub_dir = dir.join(sub);
-        if sub_dir.is_dir() {
-            collect_files_manifest(dir, &sub_dir, &mut files)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&sub_dir) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                collect_files_manifest(dir, &sub_dir, &mut files, 0)?;
+            }
         }
     }
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -182,9 +213,14 @@ fn collect_files_manifest(
     root: &Path,
     current: &Path,
     out: &mut Vec<SkillFileEntry>,
+    depth: usize,
 ) -> Result<()> {
     const MAX_SIBLING_FILES: usize = 200;
     const MAX_SIBLING_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_MANIFEST_DEPTH: usize = 16;
+    if depth > MAX_MANIFEST_DEPTH {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(current)? {
         if out.len() >= MAX_SIBLING_FILES {
             break;
@@ -196,7 +232,7 @@ fn collect_files_manifest(
             continue;
         }
         if meta.is_dir() {
-            collect_files_manifest(root, &path, out)?;
+            collect_files_manifest(root, &path, out, depth + 1)?;
         } else if meta.is_file() {
             if meta.len() > MAX_SIBLING_BYTES {
                 continue;
@@ -227,28 +263,39 @@ fn collect_files_manifest(
     Ok(())
 }
 
-fn extract_frontmatter(content: &str) -> Result<Option<RawFrontmatter>> {
+fn split_frontmatter(content: &str) -> Result<Option<(&str, &str)>> {
     let trimmed = content.trim_start_matches('\u{feff}');
-    let Some(rest) = trimmed.strip_prefix("---\r\n").or_else(|| trimmed.strip_prefix("---\n")) else {
+    let Some(rest) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+    else {
         return Ok(None);
     };
-    let end = rest
-        .find("\n---\r\n")
-        .or_else(|| rest.find("\n---\n"))
-        .or_else(|| rest.find("\r\n---\r\n"))
-        .or_else(|| rest.find("\r\n---\n"))
-        .or_else(|| {
-            let trimmed_end = rest.trim_end();
-            if trimmed_end.ends_with("\n---") {
-                Some(trimmed_end.len() - 4)
-            } else {
-                None
-            }
-        });
-    let Some(end_idx) = end else {
-        anyhow::bail!("Unterminated YAML frontmatter block");
+    let mut offset = 0usize;
+    while offset < rest.len() {
+        let remaining = &rest[offset..];
+        let (line, line_len) = match remaining.find('\n') {
+            Some(nl) => (&remaining[..nl], nl + 1),
+            None => (remaining, remaining.len()),
+        };
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        if line_no_cr == "---" {
+            let yaml_block = &rest[..offset];
+            let body = &rest[offset + line_len..];
+            return Ok(Some((yaml_block, body)));
+        }
+        offset += line_len;
+    }
+    anyhow::bail!("Unterminated YAML frontmatter block");
+}
+
+fn extract_frontmatter(content: &str) -> Result<Option<RawFrontmatter>> {
+    let Some((yaml_block, _)) = split_frontmatter(content)? else {
+        return Ok(None);
     };
-    let yaml_block = &rest[..end_idx];
+    if yaml_block.trim().is_empty() {
+        return Ok(Some(RawFrontmatter::default()));
+    }
     let parsed = serde_yaml::from_str::<RawFrontmatter>(yaml_block)
         .context("Invalid YAML frontmatter")?;
     Ok(Some(parsed))
@@ -276,19 +323,11 @@ pub fn lint_skill_markdown(content: &str) -> Vec<String> {
 }
 
 fn extract_first_paragraph(content: &str) -> String {
-    let body = if let Some(rest) = content
-        .trim_start_matches('\u{feff}')
-        .strip_prefix("---\n")
-        .or_else(|| content.trim_start_matches('\u{feff}').strip_prefix("---\r\n"))
-    {
-        if let Some(end) = rest.find("\n---") {
-            &rest[end + 4..]
-        } else {
-            content
-        }
-    } else {
-        content
-    };
+    let body = split_frontmatter(content)
+        .ok()
+        .flatten()
+        .map(|(_, b)| b)
+        .unwrap_or(content);
 
     for line in body.lines() {
         let l = line.trim();
@@ -322,5 +361,48 @@ version: "1.0"
         assert_eq!(entry.owner, "acme");
         assert_eq!(entry.category, None);
         assert_eq!(entry.tags, vec!["git", "review"]);
+    }
+
+    #[test]
+    fn parses_empty_frontmatter_and_lf_with_crlf_rule_in_body() {
+        let empty_fm = "---\n---\nFirst paragraph summary.\n";
+        let entry = parse_skill_markdown(
+            empty_fm,
+            "empty-demo",
+            "local",
+            "local",
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(entry.name, "empty-demo");
+        assert_eq!(entry.description, "First paragraph summary.");
+
+        // LF frontmatter followed by a body containing `\n---\r\n` horizontal rule
+        let mixed_eol = "---\nname: mixed-eol\ndescription: Mixed EOL test\n---\n# Heading\nSection 1\n---\r\nSection 2\n";
+        let entry2 = parse_skill_markdown(
+            mixed_eol,
+            "fallback",
+            "local",
+            "local",
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(entry2.name, "mixed-eol");
+        assert_eq!(entry2.description, "Mixed EOL test");
+    }
+
+    #[test]
+    fn parse_skill_dir_rejects_oversized_skill_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "a".repeat((MAX_SKILL_MD_BYTES as usize) + 128);
+        std::fs::write(dir.path().join("SKILL.md"), big).unwrap();
+        let err = parse_skill_dir(dir.path(), "owner", "local").unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"));
     }
 }

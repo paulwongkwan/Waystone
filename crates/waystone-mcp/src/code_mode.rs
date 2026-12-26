@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
 use crate::gateway::McpGateway;
 use crate::protocol::McpCallToolResult;
@@ -24,6 +24,7 @@ pub struct CodeExecLimits {
     pub timeout: Duration,
     pub max_tool_calls: usize,
     pub max_write_calls: usize,
+    pub max_host_ops: usize,
     pub max_return_chars: usize,
     pub max_console_chars: usize,
 }
@@ -41,6 +42,7 @@ impl Default for CodeExecLimits {
             timeout: Duration::from_millis(timeout_ms),
             max_tool_calls: 25,
             max_write_calls: 5,
+            max_host_ops: 100,
             max_return_chars: LARGE_RESULT_THRESHOLD_CHARS,
             max_console_chars: 8_000,
         }
@@ -238,17 +240,24 @@ const JS_PRELUDE: &str = r#"
     if (typeof name !== "string" || !name.trim()) {
       throw new Error("call(name, args): `name` must be a non-empty string");
     }
-    const raw = await __wsCall(name, __stringify(args ?? {}));
+    const serialized = __stringify(args ?? {});
+    if (typeof serialized !== "string") {
+      throw new Error("call(name, args): `args` must be JSON-serializable");
+    }
+    const raw = await __wsCall(name, serialized);
     return __unwrap(raw);
   };
 
   globalThis.search = async (query = "", opts = {}) => {
     const o = opts && typeof opts === "object" ? opts : {};
+    const limit = typeof o.limit === "number" && Number.isFinite(o.limit)
+      ? Math.max(1, Math.min(50, Math.trunc(o.limit)))
+      : 10;
     const raw = await __wsSearch(
       String(query ?? ""),
       typeof o.plugin === "string" ? o.plugin : "",
       typeof o.kind === "string" ? o.kind : "all",
-      typeof o.limit === "number" ? Math.trunc(o.limit) : 10
+      limit
     );
     return __unwrap(raw);
   };
@@ -273,7 +282,18 @@ const JS_PRELUDE: &str = r#"
     if (typeof key !== "string" || !key.trim()) {
       throw new Error("saveVar(key, value): `key` must be a non-empty string");
     }
-    const raw = await __wsSaveVar(key, __stringify(value === undefined ? null : value));
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new Error("saveVar(key, value): `value` must be a finite JSON value (NaN/Infinity are not allowed)");
+    }
+    if (value === undefined) {
+      const raw = await __wsSaveVar(key, "null");
+      return __unwrap(raw);
+    }
+    const serialized = __stringify(value);
+    if (typeof serialized !== "string") {
+      throw new Error("saveVar(key, value): `value` must be JSON-serializable");
+    }
+    const raw = await __wsSaveVar(key, serialized);
     return __unwrap(raw);
   };
 
@@ -342,6 +362,9 @@ impl McpGateway {
         if code.trim().is_empty() {
             return McpCallToolResult::error("Missing `code` for Code Mode execution.");
         }
+        self.metrics()
+            .code_mode_runs
+            .fetch_add(1, Ordering::Relaxed);
 
         let Ok(_permit) = CODE_MODE_SEM.acquire().await else {
             return McpCallToolResult::error("Code Mode isolate semaphore closed.");
@@ -354,6 +377,22 @@ impl McpGateway {
         let limits_for_js = limits.clone();
         let cancel_flag = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let cancel_for_js = Arc::clone(&cancel_flag);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        struct IsolateCancelGuard {
+            flag: Arc<AtomicBool>,
+            tx: watch::Sender<bool>,
+        }
+        impl Drop for IsolateCancelGuard {
+            fn drop(&mut self) {
+                self.flag.store(true, Ordering::Relaxed);
+                let _ = self.tx.send(true);
+            }
+        }
+        let _cancel_guard = IsolateCancelGuard {
+            flag: Arc::clone(&cancel_flag),
+            tx: cancel_tx.clone(),
+        };
 
         let (done_tx, done_rx) = oneshot::channel::<std::result::Result<String, String>>();
         if let Err(e) = std::thread::Builder::new()
@@ -372,6 +411,7 @@ impl McpGateway {
                     req_tx,
                     logs_for_js,
                     cancel_for_js,
+                    cancel_rx,
                 ));
                 let _ = done_tx.send(res);
             })
@@ -390,6 +430,7 @@ impl McpGateway {
                 FuturesUnordered::new();
             let mut tool_calls_used = 0usize;
             let mut write_calls_used = 0usize;
+            let mut host_ops_used = 0usize;
             let mut rx_open = true;
 
             while rx_open || !in_flight.is_empty() {
@@ -401,12 +442,37 @@ impl McpGateway {
                             rx_open = false;
                             continue;
                         };
+                        if host_ops_used >= limits.max_host_ops {
+                            let msg = format!(
+                                "Code Mode exceeded max host operations limit ({}).",
+                                limits.max_host_ops
+                            );
+                            match op {
+                                HostOp::CallTool { reply, .. }
+                                | HostOp::SearchTools { reply, .. }
+                                | HostOp::LoadSkill { reply, .. }
+                                | HostOp::ReadResult { reply, .. }
+                                | HostOp::SaveVar { reply, .. }
+                                | HostOp::GetVar { reply, .. }
+                                | HostOp::DeleteVar { reply, .. }
+                                | HostOp::ListVars { reply } => {
+                                    let _ = reply.send(Err(msg));
+                                }
+                            }
+                            continue;
+                        }
+                        host_ops_used += 1;
+
                         match op {
                             HostOp::CallTool { name, arguments, reply } => {
                                 if is_blocked_in_code_mode(&name) {
                                     let _ = reply.send(Err(format!(
                                         "Tool `{name}` cannot be invoked inside Code Mode scripts. Call it directly via call_tool({{ name: \"{name}\", arguments: ... }})."
                                     )));
+                                    continue;
+                                }
+                                if let Err(msg) = self.preflight_validate_tool_call(&name, &arguments) {
+                                    let _ = reply.send(Err(msg));
                                     continue;
                                 }
                                 if tool_calls_used >= limits.max_tool_calls {
@@ -437,10 +503,22 @@ impl McpGateway {
                                 let clamped = limit.clamp(1, 50);
                                 let plugin_opt = plugin.filter(|s| !s.trim().is_empty());
                                 let res = match kind.as_str() {
-                                    "skills" => self
-                                        .handle_skill_search(&json!({ "query": query, "plugin": plugin_opt }), clamped),
+                                    "skills" => {
+                                        self.metrics()
+                                            .search_queries
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        self.handle_skill_search(
+                                            &json!({ "query": query, "plugin": plugin_opt }),
+                                            clamped,
+                                        )
+                                    }
                                     "tools" => self
-                                        .search_tools_with_format(&query, plugin_opt.as_deref(), clamped, SchemaFormat::Ts)
+                                        .search_tools_with_format(
+                                            &query,
+                                            plugin_opt.as_deref(),
+                                            clamped,
+                                            SchemaFormat::Ts,
+                                        )
                                         .map_err(|e| e.to_string()),
                                     _ => {
                                         let tools_res = self.search_tools_with_format(
@@ -521,12 +599,17 @@ impl McpGateway {
 
         let hard_timeout = limits.timeout + Duration::from_millis(500);
         let outcome = tokio::time::timeout(hard_timeout, async move {
-            let (js_res, ()) = tokio::join!(js_fut, host_fut);
-            js_res
+            tokio::pin!(js_fut);
+            tokio::pin!(host_fut);
+            tokio::select! {
+                res = &mut js_fut => res,
+                () = &mut host_fut => js_fut.await,
+            }
         })
         .await;
         if outcome.is_err() {
             cancel_flag.store(true, Ordering::Relaxed);
+            let _ = cancel_tx.send(true);
         }
 
         let ms = start.elapsed().as_millis() as i64;
@@ -579,8 +662,12 @@ impl McpGateway {
                     }))
                 };
 
-                self.scratchpad()
-                    .guard_result_with_threshold("code_mode", final_res, limits.max_return_chars)
+                self.scratchpad().guard_result_for_session(
+                    session_id,
+                    "code_mode",
+                    final_res,
+                    limits.max_return_chars,
+                )
             }
         }
     }
@@ -615,12 +702,18 @@ async fn run_js_isolate(
     req_tx: mpsc::Sender<HostOp>,
     logs: Arc<Mutex<LogBuffer>>,
     cancel_flag: Arc<AtomicBool>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> std::result::Result<String, String> {
     let rt = AsyncRuntime::new().map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
     rt.set_memory_limit(limits.memory_limit_bytes).await;
     rt.set_max_stack_size(limits.max_stack_size_bytes).await;
 
     let deadline = Instant::now() + limits.timeout;
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let timed_out_msg = format!(
+        "Code Mode execution timed out after {}ms.",
+        limits.timeout.as_millis()
+    );
     let cancel_check = Arc::clone(&cancel_flag);
     rt.set_interrupt_handler(Some(Box::new(move || {
         cancel_check.load(Ordering::Relaxed) || Instant::now() >= deadline
@@ -787,7 +880,14 @@ async fn run_js_isolate(
                 Async(move |key: String, val_json: String| {
                     let tx = tx_save_var.clone();
                     async move {
-                        let value: Value = serde_json::from_str(&val_json).unwrap_or(Value::Null);
+                        let value: Value = match serde_json::from_str(&val_json) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return Ok::<_, rquickjs::Error>(encode_tagged_result(Err(
+                                    format!("Invalid JSON value for saveVar(`{key}`): {e}"),
+                                )));
+                            }
+                        };
                         let (reply_tx, reply_rx) = oneshot::channel();
                         if tx
                             .send(HostOp::SaveVar {
@@ -925,18 +1025,33 @@ async fn run_js_isolate(
                 .map_err(format_caught_error)?;
 
             drop(req_tx);
-            promise
-                .into_future::<String>()
-                .await
-                .catch(&ctx)
-                .map_err(format_caught_error)
+            let cancel_flag_poll = Arc::clone(&cancel_flag);
+            let poll_external_cancel = async move {
+                loop {
+                    if cancel_flag_poll.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                res = promise.into_future::<String>() => {
+                    res.catch(&ctx).map_err(format_caught_error)
+                }
+                _ = tokio::time::sleep_until(tokio_deadline) => {
+                    Err(timed_out_msg.clone())
+                }
+                _ = cancel_rx.wait_for(|&v| v) => {
+                    Err(timed_out_msg.clone())
+                }
+                _ = poll_external_cancel => {
+                    Err("Code Mode execution cancelled.".to_string())
+                }
+            }
         })
         .await;
 
-    let timed_out_msg = format!(
-        "Code Mode execution timed out after {}ms.",
-        limits.timeout.as_millis()
-    );
     match eval_res {
         Ok(Ok(s)) => Ok(s),
         Ok(Err(e)) => {

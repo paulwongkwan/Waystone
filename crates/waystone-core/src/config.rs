@@ -21,6 +21,11 @@ pub fn unique_tmp_path(target: &Path, label: &str) -> PathBuf {
     target.with_file_name(format!(".{name}.{label}.{pid}.{seq}.tmp"))
 }
 
+fn is_retryable_windows_rename_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 /// Atomically renames `src` to `dst`, retrying transient Windows sharing/AV locks.
 pub fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     let delays = [15u64, 30, 60, 120];
@@ -30,7 +35,7 @@ pub fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
             Ok(()) => return Ok(()),
             Err(err)
                 if cfg!(windows)
-                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_retryable_windows_rename_error(&err)
                     && attempt < delays.len() =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(delays[attempt]));
@@ -390,14 +395,27 @@ impl AppConfig {
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config at {}", path.display()))?;
-        let cfg: Self = toml::from_str(&text)
+        let mut cfg: Self = toml::from_str(&text)
             .with_context(|| format!("Failed to parse config TOML at {}", path.display()))?;
+        if cfg.port == 0 {
+            tracing::warn!(
+                "config at {} specified port = 0; falling back to default port {}",
+                path.display(),
+                DEFAULT_PORT
+            );
+            cfg.port = DEFAULT_PORT;
+        }
         Ok(cfg)
     }
 
     /// Port the gateway actually listens on (honours the runtime-only `--port` override).
     pub fn effective_port(&self) -> u16 {
-        self.runtime_port_override.unwrap_or(self.port)
+        let port = self.runtime_port_override.unwrap_or(self.port);
+        if port == 0 {
+            DEFAULT_PORT
+        } else {
+            port
+        }
     }
     pub fn save(&self) -> Result<()> {
         self.save_to_path(&Self::config_path())
@@ -410,8 +428,28 @@ impl AppConfig {
         let content = toml::to_string_pretty(self)?;
         let tmp = unique_tmp_path(path, "config");
         if path.is_file() {
-            // Keep the previous good config so it can be restored after a bad write.
-            let _ = std::fs::copy(path, path.with_extension("toml.bak"));
+            // Only refresh `.bak` when the existing primary file parses cleanly as a valid
+            // `AppConfig`, so a corrupt primary never overwrites a good backup.
+            if let Ok(existing_text) = std::fs::read_to_string(path) {
+                if toml::from_str::<Self>(&existing_text).is_ok() {
+                    let bak = path.with_extension("toml.bak");
+                    let bak_tmp = unique_tmp_path(&bak, "config-bak");
+                    let bak_write = (|| -> Result<()> {
+                        use std::io::Write;
+                        let mut f = std::fs::File::create(&bak_tmp)?;
+                        f.write_all(existing_text.as_bytes())?;
+                        f.sync_all()?;
+                        Ok(())
+                    })();
+                    if bak_write.is_ok() {
+                        if rename_with_retry(&bak_tmp, &bak).is_err() {
+                            let _ = std::fs::remove_file(&bak_tmp);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&bak_tmp);
+                    }
+                }
+            }
         }
         let write_res = (|| -> Result<()> {
             use std::io::Write;
@@ -673,5 +711,69 @@ install_router_skill = false
         let loaded = AppConfig::load_or_default_at(&path);
         assert!(loaded.plugins["github"].enabled);
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn save_to_path_does_not_overwrite_good_bak_with_corrupt_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let bak = path.with_extension("toml.bak");
+
+        let mut good = AppConfig::default();
+        good.plugins.entry("github".into()).or_default().enabled = true;
+        good.save_to_path(&path).unwrap();
+        // Second save refreshes `.bak` with the good primary.
+        good.save_to_path(&path).unwrap();
+        let good_bak_before = std::fs::read_to_string(&bak).unwrap();
+        assert!(AppConfig::load_from_path(&bak).unwrap().plugins["github"].enabled);
+
+        // Corrupt the primary file on disk.
+        std::fs::write(&path, "port = [corrupt").unwrap();
+
+        // Saving a new config must NOT clobber `.bak` with the corrupt primary bytes.
+        let mut updated = AppConfig::default();
+        updated.plugins.entry("linear".into()).or_default().enabled = true;
+        updated.save_to_path(&path).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), good_bak_before);
+        assert!(AppConfig::load_from_path(&path).unwrap().plugins["linear"].enabled);
+    }
+
+    #[test]
+    fn load_from_path_normalizes_zero_port_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "port = 0\n").unwrap();
+
+        let loaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded.port, DEFAULT_PORT);
+        assert_eq!(loaded.effective_port(), DEFAULT_PORT);
+
+        let zero_in_mem = AppConfig {
+            port: 0,
+            ..Default::default()
+        };
+        assert_eq!(zero_in_mem.effective_port(), DEFAULT_PORT);
+    }
+
+    #[test]
+    fn windows_retryable_rename_errors_include_sharing_and_lock_violations() {
+        assert!(is_retryable_windows_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(is_retryable_windows_rename_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(is_retryable_windows_rename_error(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(is_retryable_windows_rename_error(
+            &std::io::Error::from_raw_os_error(33)
+        ));
+        assert!(!is_retryable_windows_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )));
     }
 }

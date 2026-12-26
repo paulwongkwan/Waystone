@@ -1,3 +1,4 @@
+use anyhow::{bail, Result};
 use std::sync::OnceLock;
 
 /// Standard ITU-T.81 Annex K.1 luminance quantization table (natural 8x8 order).
@@ -171,6 +172,10 @@ impl<'a> BitWriter<'a> {
 
     #[inline]
     fn write_bits(&mut self, val: u16, len: u8) {
+        debug_assert!(len > 0 && len <= 16, "invalid Huffman/magnitude bit length {len}");
+        if len == 0 || len > 16 {
+            return;
+        }
         self.acc = (self.acc << len) | (val as u32 & ((1u32 << len) - 1));
         self.bits += len;
         while self.bits >= 8 {
@@ -306,7 +311,11 @@ fn fdct_quantize_zigzag(
     }
     let mut zz = [0i16; 64];
     for i in 0..64 {
-        zz[i] = natural[ZIGZAG[i]];
+        // ITU-T.81 baseline 8-bit Huffman tables support DC diff in -2047..=2047 (cat 0..=11)
+        // and AC values in -1023..=1023 (cat 1..=10). Clamping DC & AC to -1023..=1023 keeps
+        // both DC diffs (<= 2046) and AC magnitudes strictly within baseline Huffman bounds
+        // even at quality=100 (qt=1).
+        zz[i] = natural[ZIGZAG[i]].clamp(-1023, 1023);
     }
     zz
 }
@@ -318,8 +327,8 @@ fn encode_block(
     dc_tbl: &[HuffCode; 256],
     ac_tbl: &[HuffCode; 256],
 ) {
-    let diff = zz[0] - *prev_dc;
-    *prev_dc = zz[0];
+    let diff = (zz[0] as i32 - *prev_dc as i32).clamp(-2047, 2047) as i16;
+    *prev_dc = prev_dc.wrapping_add(diff);
     let (cat, mag) = encode_category(diff);
     let h = dc_tbl[cat as usize];
     bw.write_bits(h.code, h.len);
@@ -335,7 +344,8 @@ fn encode_block(
         }
     }
     let mut zero_run = 0u8;
-    for &coef in &zz[1..=last_nz] {
+    for &raw_coef in &zz[1..=last_nz] {
+        let coef = raw_coef.clamp(-1023, 1023);
         if coef == 0 {
             zero_run += 1;
             if zero_run == 16 {
@@ -360,9 +370,22 @@ fn encode_block(
 
 /// Encodes an RGBA8 pixel slice directly to a baseline JFIF JPEG buffer (4:2:0 YCbCr)
 /// with zero intermediate RGB allocations.
-pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Vec<u8> {
-    assert!(width > 0 && height > 0 && width <= 65535 && height <= 65535);
-    assert!(rgba.len() >= (width as usize) * (height as usize) * 4);
+pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        bail!("Invalid JPEG dimensions ({width}x{height}; must be 1..=65535)");
+    }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow::anyhow!("JPEG dimensions overflow ({width}x{height})"))?;
+    let expected = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("JPEG buffer size overflow ({width}x{height})"))?;
+    if rgba.len() < expected {
+        bail!(
+            "RGBA buffer too small for {width}x{height} JPEG: got {} bytes, need {expected}",
+            rgba.len()
+        );
+    }
 
     let tbl = tables();
     let qt_lum = scale_qtable(&STD_LUM_QT, quality);
@@ -429,7 +452,7 @@ pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) ->
                         let g = rgba[off + 1] as i32;
                         let b = rgba[off + 2] as i32;
                         y_blk[dy * 8 + dx] =
-                            (((77 * r + 150 * g + 29 * b + 128) >> 8) - 128) as f32;
+                            ((((77 * r + 150 * g + 29 * b + 128) >> 8) - 128).clamp(-128, 127)) as f32;
                     }
                 }
                 let zz_y = fdct_quantize_zigzag(&y_blk, &qt_lum, &tbl.dct_cos);
@@ -451,8 +474,8 @@ pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) ->
                     let g = (rgba[o00 + 1] as i32 + rgba[o10 + 1] as i32 + rgba[o01 + 1] as i32 + rgba[o11 + 1] as i32 + 2) >> 2;
                     let b = (rgba[o00 + 2] as i32 + rgba[o10 + 2] as i32 + rgba[o01 + 2] as i32 + rgba[o11 + 2] as i32 + 2) >> 2;
                     let idx = cy * 8 + cx;
-                    cb_blk[idx] = ((-43 * r - 85 * g + 128 * b + 128) >> 8) as f32;
-                    cr_blk[idx] = ((128 * r - 107 * g - 21 * b + 128) >> 8) as f32;
+                    cb_blk[idx] = (((-43 * r - 85 * g + 128 * b + 128) >> 8).clamp(-128, 127)) as f32;
+                    cr_blk[idx] = (((128 * r - 107 * g - 21 * b + 128) >> 8).clamp(-128, 127)) as f32;
                 }
             }
             let zz_cb = fdct_quantize_zigzag(&cb_blk, &qt_chr, &tbl.dct_cos);
@@ -464,7 +487,7 @@ pub fn encode_rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) ->
 
     bw.flush();
     out.extend_from_slice(&[0xFF, 0xD9]);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -486,8 +509,8 @@ mod tests {
             px[2] = ((x >> 16) & 0xff) as u8;
             px[3] = 255;
         }
-        let low = encode_rgba_to_jpeg(&rgba, w, h, 40);
-        let high = encode_rgba_to_jpeg(&rgba, w, h, 85);
+        let low = encode_rgba_to_jpeg(&rgba, w, h, 40).unwrap();
+        let high = encode_rgba_to_jpeg(&rgba, w, h, 85).unwrap();
         assert_eq!(&low[..2], &[0xFF, 0xD8]);
         assert_eq!(&low[low.len() - 2..], &[0xFF, 0xD9]);
         assert_eq!(&high[..2], &[0xFF, 0xD8]);
@@ -503,5 +526,47 @@ mod tests {
         let zz = fdct_quantize_zigzag(&blk, &qt, &tbl.dct_cos);
         assert_eq!(zz[0], 800);
         assert!(zz[1..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn rejects_invalid_dimensions_and_truncated_buffers() {
+        assert!(encode_rgba_to_jpeg(&[], 0, 16, 80).is_err());
+        assert!(encode_rgba_to_jpeg(&[], 16, 0, 80).is_err());
+        assert!(encode_rgba_to_jpeg(&[], 65536, 16, 80).is_err());
+        assert!(encode_rgba_to_jpeg(&[0u8; 16], 16, 16, 80).is_err());
+    }
+
+    #[test]
+    fn quality_100_handles_solid_blue_yellow_blocks_and_checkerboard_without_huffman_overflow() {
+        // 32x16 image: left 16x16 pure blue, right 16x16 pure yellow (extreme Cb/Cr DC swing)
+        let w = 32u32;
+        let h = 16u32;
+        let mut by_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                if x < 16 {
+                    by_rgba[off..off + 4].copy_from_slice(&[0, 0, 255, 255]);
+                } else {
+                    by_rgba[off..off + 4].copy_from_slice(&[255, 255, 0, 255]);
+                }
+            }
+        }
+        let jpg_by = encode_rgba_to_jpeg(&by_rgba, w, h, 100).unwrap();
+        assert_eq!(&jpg_by[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg_by[jpg_by.len() - 2..], &[0xFF, 0xD9]);
+
+        // 16x16 high-contrast 1px checkerboard (extreme AC magnitudes at quality=100)
+        let mut chk = vec![0u8; 16 * 16 * 4];
+        for y in 0..16usize {
+            for x in 0..16usize {
+                let off = (y * 16 + x) * 4;
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                chk[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let jpg_chk = encode_rgba_to_jpeg(&chk, 16, 16, 100).unwrap();
+        assert_eq!(&jpg_chk[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg_chk[jpg_chk.len() - 2..], &[0xFF, 0xD9]);
     }
 }

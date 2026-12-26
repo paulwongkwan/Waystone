@@ -223,6 +223,7 @@ pub struct TrayHandle;
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl TrayHandle {
+    pub fn refresh(&self) {}
     pub fn remove(&self) {}
 }
 

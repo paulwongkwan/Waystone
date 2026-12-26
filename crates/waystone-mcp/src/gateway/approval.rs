@@ -118,12 +118,47 @@ impl ApprovalBroker {
                 q.push_back(req.clone());
             }
         }
+        struct PendingApprovalGuard<'a> {
+            broker: &'a ApprovalBroker,
+            id: String,
+            armed: bool,
+        }
+        impl Drop for PendingApprovalGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let removed = self
+                    .broker
+                    .pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&self.id))
+                    .is_some();
+                if let Ok(mut q) = self.broker.queue.lock() {
+                    q.retain(|r| r.id != self.id);
+                }
+                if removed {
+                    if let Some(ref events) = self.broker.events {
+                        let _ = events.send(ApprovalEvent::Expired {
+                            id: self.id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let mut guard = PendingApprovalGuard {
+            broker: self,
+            id: id.clone(),
+            armed: true,
+        };
         if let Some(ref events) = self.events {
             let _ = events.send(ApprovalEvent::Requested(req));
         }
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(decision)) => {
+                guard.armed = false;
                 if decision == ApprovalDecision::AllowSession {
                     if let Ok(mut s) = self.session_allowed.lock() {
                         s.insert(qualified);
@@ -132,16 +167,10 @@ impl ApprovalBroker {
                 Ok(decision)
             }
             _ => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&id);
-                }
-                if let Ok(mut q) = self.queue.lock() {
-                    q.retain(|r| r.id != id);
-                }
-                if let Some(ref events) = self.events {
-                    let _ = events.send(ApprovalEvent::Expired { id });
-                }
-                Err(format!("Approval request for `{qualified}` timed out or was cancelled."))
+                drop(guard);
+                Err(format!(
+                    "Approval request for `{qualified}` timed out or was cancelled."
+                ))
             }
         }
     }
@@ -290,5 +319,32 @@ mod tests {
             ApprovalEvent::Requested(_) => panic!("expected Expired event second"),
         }
         assert!(broker.next_pending().is_none());
+    }
+
+    #[tokio::test]
+    async fn dropped_approval_future_cleans_up_pending_and_emits_expired() {
+        let (broker, mut rx) = ApprovalBroker::new();
+        let broker = Arc::new(broker);
+
+        let b1 = Arc::clone(&broker);
+        let handle = tokio::spawn(async move {
+            b1.request_approval("gmail", "delete", "{}".into()).await
+        });
+
+        let req_id = match rx.recv().await.unwrap() {
+            ApprovalEvent::Requested(req) => req.id,
+            ApprovalEvent::Expired { .. } => panic!("expected Requested event"),
+        };
+        assert!(broker.next_pending().is_some());
+
+        handle.abort();
+        let _ = handle.await;
+
+        match rx.recv().await.unwrap() {
+            ApprovalEvent::Expired { id } => assert_eq!(id, req_id),
+            ApprovalEvent::Requested(_) => panic!("expected Expired event on abort"),
+        }
+        assert!(broker.next_pending().is_none());
+        assert!(!broker.resolve(&req_id, ApprovalDecision::AllowOnce));
     }
 }

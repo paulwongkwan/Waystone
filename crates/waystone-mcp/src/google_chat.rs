@@ -176,6 +176,8 @@ fn required_string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 fn valid_id(raw: &str) -> bool {
     !raw.is_empty()
+        && raw != "."
+        && raw != ".."
         && raw
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -503,13 +505,20 @@ pub async fn execute(
         .await
         .with_context(|| format!("Google Chat API request failed: {url}"))?;
     let status = response.status().as_u16();
+    let www_auth = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
     let text = read_chat_body_capped(response, 16 * 1024 * 1024).await?;
 
     if status == 401 {
-        bail!(
-            "Google Chat API 401 Unauthorized: {}",
-            truncate(&text, 2000)
-        );
+        return Err(anyhow::Error::new(
+            crate::protocol::TransportError::Unauthorized {
+                www_authenticate: www_auth,
+                message: format!("Google Chat API 401 Unauthorized: {}", truncate(&text, 2000)),
+            },
+        ));
     }
     if !(200..300).contains(&status) {
         return Ok(McpCallToolResult::error(format!(
@@ -893,5 +902,19 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("401 Unauthorized"));
+        assert!(err
+            .downcast_ref::<crate::protocol::TransportError>()
+            .is_some_and(crate::protocol::TransportError::is_unauthorized));
+    }
+
+    #[test]
+    fn valid_id_rejects_dot_path_segments() {
+        assert!(!valid_id("."));
+        assert!(!valid_id(".."));
+        assert!(normalize_space("spaces/.").is_err());
+        assert!(normalize_space("spaces/..").is_err());
+        assert!(normalize_thread("spaces/AAQ/threads/..", "spaces/AAQ").is_err());
+        assert!(normalize_thread("spaces/AAQ/threads/.", "spaces/AAQ").is_err());
+        assert!(valid_id("AAQ.123_abc-def"));
     }
 }

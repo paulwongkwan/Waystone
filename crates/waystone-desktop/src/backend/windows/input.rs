@@ -371,11 +371,50 @@ pub(super) fn verify_global_point(hwnd: HWND, expected_bounds: Rect, sx: i32, sy
     Ok(())
 }
 
+pub(super) fn check_sensitive_hwnd(
+    hwnd: HWND,
+    app_or_exe: &str,
+    cfg: &DesktopConfig,
+) -> Result<(), DesktopError> {
+    if !cfg.safety_mode.is_active() {
+        return Ok(());
+    }
+    let title = get_window_text_str(hwnd);
+    if safety::is_sensitive_app_denylist(app_or_exe, &title, &cfg.sensitive_app_denylist) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Input blocked for sensitive credential/security application.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn compute_range_step(
+    cur: f64,
+    small_change: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    increment: bool,
+) -> f64 {
+    let step = if small_change.is_finite() && small_change > 0.0 {
+        small_change
+    } else {
+        1.0
+    };
+    let mut next = if increment { cur + step } else { cur - step };
+    if let Some(lo) = min.filter(|v| v.is_finite()) {
+        next = next.max(lo);
+    }
+    if let Some(hi) = max.filter(|v| v.is_finite()) {
+        next = next.min(hi);
+    }
+    next
+}
+
 pub(super) fn map_virtual_screen_point(sx: i32, sy: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
-    let ax = (((sx - vx) as f64 + 0.5) * 65536.0 / (vw.max(1) as f64))
+    let ax = (((sx as f64 - vx as f64) + 0.5) * 65536.0 / (vw.max(1) as f64))
         .floor()
         .clamp(0.0, 65535.0) as i32;
-    let ay = (((sy - vy) as f64 + 0.5) * 65536.0 / (vh.max(1) as f64))
+    let ay = (((sy as f64 - vy as f64) + 0.5) * 65536.0 / (vh.max(1) as f64))
         .floor()
         .clamp(0.0, 65535.0) as i32;
     (ax, ay)
@@ -460,8 +499,8 @@ pub(super) fn align_cursor_before_click(sx: i32, sy: i32) -> Result<(), DesktopE
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return Ok(());
     }
-    let dx = (pt.x - sx).abs();
-    let dy = (pt.y - sy).abs();
+    let dx = (pt.x as i64 - sx as i64).abs();
+    let dy = (pt.y as i64 - sy as i64).abs();
     if dx <= 2 && dy <= 2 {
         return Ok(());
     }
@@ -776,10 +815,10 @@ pub(super) fn compensate_dwm_frame_rect(
         .round()
         .clamp(0.0, 48.0) as i32;
     (
-        tx - inset_left,
-        ty - inset_top,
-        tw + inset_left + inset_right,
-        th + inset_top + inset_bottom,
+        tx.saturating_sub(inset_left),
+        ty.saturating_sub(inset_top),
+        tw.saturating_add(inset_left).saturating_add(inset_right),
+        th.saturating_add(inset_top).saturating_add(inset_bottom),
     )
 }
 
@@ -821,8 +860,8 @@ pub fn move_window(
         };
         let d = layout.displays.iter().find(|di| di.id == did).unwrap();
         (
-            d.work_area.x.round() as i32 + params.x.unwrap_or(0),
-            d.work_area.y.round() as i32 + params.y.unwrap_or(0),
+            (d.work_area.x.round() as i32).saturating_add(params.x.unwrap_or(0)),
+            (d.work_area.y.round() as i32).saturating_add(params.y.unwrap_or(0)),
         )
     } else {
         (
@@ -832,10 +871,12 @@ pub fn move_window(
     };
 
     let vb = layout.virtual_bounds;
-    if tx < (vb.x.round() as i32 - 400)
-        || ty < (vb.y.round() as i32 - 400)
-        || tx > ((vb.x + vb.width).round() as i32 + 200)
-        || ty > ((vb.y + vb.height).round() as i32 + 200)
+    let tx64 = tx as i64;
+    let ty64 = ty as i64;
+    if tx64 < (vb.x.round() as i64 - 400)
+        || ty64 < (vb.y.round() as i64 - 400)
+        || tx64 > ((vb.x + vb.width).round() as i64 + 200)
+        || ty64 > ((vb.y + vb.height).round() as i64 + 200)
     {
         return Err(DesktopError::invalid_args(format!(
             "Target position ({tx}, {ty}) is far outside virtual desktop bounds (x:{:.0}, y:{:.0}, w:{:.0}, h:{:.0})",
@@ -934,11 +975,12 @@ pub fn click(
             params.element_index,
             params.element_id.as_deref(),
         )?;
+        let hwnd = i64_to_hwnd(cached.window_id);
+        check_sensitive_hwnd(hwnd, &cached.app_name, cfg)?;
         if cfg.safety_gate {
             safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
         }
         assert_input_allowed_for_pid(cached.pid)?;
-        let hwnd = i64_to_hwnd(cached.window_id);
         assert_window_responds(hwnd, &params.app)?;
 
         let method = params.click_method.as_str();
@@ -1158,6 +1200,13 @@ pub fn click(
     let win_hwnd = win.hwnd;
     let wid = hwnd_to_i64(win_hwnd);
     let pid = win.pid;
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&win.exe_stem, &win.title, &cfg.sensitive_app_denylist)
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Input blocked for sensitive credential/security application.",
+        ));
+    }
     let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(win_hwnd, &params.app)?;
@@ -1320,8 +1369,15 @@ pub fn hover(
     let syi = sy.round() as i32;
     let pre_hash = fast_pre_action_hash(session, wid, uia_hwnd, bounds);
 
-    let use_global = params.hover_method == "global"
-        || (params.hover_method == "auto" && cfg.allow_global_input);
+    let hover_method = params.hover_method.trim().to_ascii_lowercase();
+    if !matches!(hover_method.as_str(), "auto" | "app_post" | "global") {
+        return Err(DesktopError::invalid_args(format!(
+            "`hover_method` must be `auto`, `app_post`, or `global` (got `{}`)",
+            params.hover_method
+        )));
+    }
+    let use_global = hover_method == "global"
+        || (hover_method == "auto" && cfg.allow_global_input);
     if use_global {
         if !cfg.allow_global_input {
             return Err(DesktopError::perm_denied(
@@ -1389,9 +1445,10 @@ pub fn perform_secondary_action(
         session,
         &params.app,
         params.window_id,
-        Some(params.element_index),
+        params.element_index,
         params.element_id.as_deref(),
     )?;
+    check_sensitive_hwnd(i64_to_hwnd(cached.window_id), &cached.app_name, cfg)?;
     if cfg.safety_gate {
         safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
     }
@@ -1476,8 +1533,10 @@ pub fn perform_secondary_action(
             let p = unsafe { el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) }
                 .map_err(|_| DesktopError::not_supported("Element does not support range increment/decrement"))?;
             let cur = unsafe { p.CurrentValue() }.unwrap_or(0.0);
-            let step = unsafe { p.CurrentSmallChange() }.unwrap_or(1.0).max(1.0);
-            let next = if act == "increment" { cur + step } else { cur - step };
+            let small_change = unsafe { p.CurrentSmallChange() }.unwrap_or(1.0);
+            let min_v = unsafe { p.CurrentMinimum() }.ok();
+            let max_v = unsafe { p.CurrentMaximum() }.ok();
+            let next = compute_range_step(cur, small_change, min_v, max_v, act == "increment");
             unsafe { p.SetValue(next) }.map_err(|e| DesktopError::uncertain(format!("Range SetValue failed: {e}")))?;
         }
         other => {
@@ -1634,6 +1693,13 @@ pub fn scroll(
     let hwnd = win.hwnd;
     let wid = hwnd_to_i64(hwnd);
     let pid = win.pid;
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&win.exe_stem, &win.title, &cfg.sensitive_app_denylist)
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Input blocked for sensitive credential/security application.",
+        ));
+    }
     let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     let (sx, sy) = resolve_point_to_screen(
@@ -1767,6 +1833,13 @@ pub fn drag(
     let hwnd = win.hwnd;
     let wid = hwnd_to_i64(hwnd);
     let pid = win.pid;
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&win.exe_stem, &win.title, &cfg.sensitive_app_denylist)
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Input blocked for sensitive credential/security application.",
+        ));
+    }
     let (bounds, img_meta) = resolve_fresh_coord_context(&win, params.coord_space, session)?;
     assert_input_allowed_for_pid(pid)?;
     assert_window_responds(hwnd, &params.app)?;
@@ -1813,8 +1886,8 @@ pub fn drag(
                 Some(&mut hit_res),
             )
         };
-        let in_top_44px =
-            fyi >= before_rect.y.round() as i32 && (fyi - before_rect.y.round() as i32) <= 44;
+        let top_y = before_rect.y.round() as i64;
+        let in_top_44px = (fyi as i64) >= top_y && ((fyi as i64) - top_y) <= 44;
         let is_titlebar_drag = hit_res == 2 || in_top_44px;
 
         let (down_flag, up_flag) = match params.mouse_button.to_ascii_lowercase().as_str() {
@@ -1847,7 +1920,7 @@ pub fn drag(
             }];
             unsafe { SendInput(&inp, std::mem::size_of::<INPUT>() as i32) };
         };
-        let mut monitor = ScopedInputMonitor::start();
+        let mut monitor = ScopedInputMonitor::start_with_kill_latch(cfg.kill_latched.clone());
         if let Some(m) = monitor.as_mut() {
             m.set_expected_pointer(fxi, fyi);
         }
@@ -1863,8 +1936,8 @@ pub fn drag(
         let step_delay = (total_ms / steps as u64).max(1);
         for s in 1..=steps {
             let t = s as f64 / steps as f64;
-            let px = (fxi as f64 + (txi - fxi) as f64 * t).round() as i32;
-            let py = (fyi as f64 + (tyi - fyi) as f64 * t).round() as i32;
+            let px = (fxi as f64 + (txi as f64 - fxi as f64) * t).round() as i32;
+            let py = (fyi as f64 + (tyi as f64 - fyi as f64) * t).round() as i32;
             if let Some(m) = monitor.as_mut() {
                 if let Err(err) = m.check_user_takeover() {
                     send_mouse(0, 0, up_flag);
@@ -1872,8 +1945,8 @@ pub fn drag(
                 }
                 m.set_expected_pointer(px, py);
             }
-            let cx = (ax0 as f64 + (ax1 - ax0) as f64 * t).round() as i32;
-            let cy = (ay0 as f64 + (ay1 - ay0) as f64 * t).round() as i32;
+            let cx = (ax0 as f64 + (ax1 as f64 - ax0 as f64) * t).round() as i32;
+            let cy = (ay0 as f64 + (ay1 as f64 - ay0 as f64) * t).round() as i32;
             send_mouse(cx, cy, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
             std::thread::sleep(Duration::from_millis(step_delay));
         }
@@ -1896,8 +1969,8 @@ pub fn drag(
                     "Window drag did not move the window (no-op); retry after focusing or use `move_window` for exact placement.",
                 ));
             }
-            let exp_dx = (txi - fxi) as f64;
-            let exp_dy = (tyi - fyi) as f64;
+            let exp_dx = txi as f64 - fxi as f64;
+            let exp_dy = tyi as f64 - fyi as f64;
             let err_x = (moved_x - exp_dx).abs();
             let err_y = (moved_y - exp_dy).abs();
             if err_x > 12.0 || err_y > 12.0 {
@@ -2143,7 +2216,8 @@ pub(super) fn matches_inserted_text(before: &str, after: &str, expected: &str) -
 }
 
 pub(super) fn preview_for_error(s: &str) -> String {
-    let shown = limit_text(s, TextLimit::Chars(60));
+    let scrubbed = redact_secrets_in_text(s);
+    let shown = limit_text(&scrubbed, TextLimit::Chars(60));
     format!("{shown:?} (len={})", s.chars().count())
 }
 
@@ -2320,7 +2394,7 @@ pub fn type_text(
     }
 
     let mut monitor = if params.text.chars().count() > 40 {
-        ScopedInputMonitor::start()
+        ScopedInputMonitor::start_with_kill_latch(cfg.kill_latched.clone())
     } else {
         None
     };
@@ -2415,8 +2489,8 @@ pub fn press_key(
     ensure_per_monitor_dpi_aware();
     let _com = ComGuard::init()?;
     let parsed = parse_key_spec(&params.key)?;
-    let (vk, vk_needs_shift) = if let Some(v) = to_windows_vk(parsed.key) {
-        (v, false)
+    let (vk, vk_needs_shift) = if let Some((v, needs_shift)) = to_windows_vk(parsed.key) {
+        (v, needs_shift)
     } else if let KeyCode::Char(c) = parsed.key {
         let mut buf = [0u16; 2];
         let units = c.encode_utf16(&mut buf);
@@ -2480,8 +2554,13 @@ pub fn press_key(
     assert_window_responds(hwnd, &params.app)?;
     let pre_hash = fast_pre_action_hash(session, hwnd_to_i64(hwnd), hwnd, win_bounds);
 
+    let needs_auto_shift = vk_needs_shift
+        && (parsed.modifiers.is_empty()
+            || !matches!(parsed.key, KeyCode::Char(c) if c.is_ascii_uppercase()));
     let use_global = params.key_method == "global"
-        || (params.key_method == "auto" && !parsed.modifiers.is_empty() && cfg.allow_global_input);
+        || (params.key_method == "auto"
+            && (!parsed.modifiers.is_empty() || needs_auto_shift)
+            && cfg.allow_global_input);
     if use_global {
         if !cfg.allow_global_input {
             return Err(DesktopError::perm_denied(
@@ -2495,7 +2574,7 @@ pub fn press_key(
             ));
         }
         let mut chord_mods = parsed.modifiers.clone();
-        if vk_needs_shift && !chord_mods.contains(&Modifier::Shift) {
+        if needs_auto_shift && !chord_mods.contains(&Modifier::Shift) {
             chord_mods.push(Modifier::Shift);
         }
         let _mod_guard = HeldModifiersGuard::press(&chord_mods)?;
@@ -2594,14 +2673,17 @@ pub fn set_value(
         session,
         &params.app,
         params.window_id,
-        Some(params.element_index),
+        params.element_index,
         params.element_id.as_deref(),
     )?;
-    if cfg.safety_gate {
-        safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+    check_sensitive_hwnd(i64_to_hwnd(cached.window_id), &cached.app_name, cfg)?;
+    if cfg.safety_mode.is_active() {
         if !params.value.is_empty() {
             let is_term = safety::is_terminal_context(&rec.role, &rec.class_name, &cached.app_name);
             safety::check_type_text(&params.value, is_term, params.confirm)?;
+        }
+        if cfg.safety_mode.is_strict() {
+            safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
         }
     }
     assert_input_allowed_for_pid(cached.pid)?;
@@ -2621,6 +2703,21 @@ pub fn set_value(
         let bstr = BSTR::from(params.value.as_str());
         unsafe { vp.SetValue(&bstr) }
             .map_err(|e| DesktopError::uncertain(format!("ValuePattern.SetValue failed: {e}")))?;
+
+        if rec.is_password {
+            return Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredUnverified,
+                via: "uia_value".into(),
+                message: format!(
+                    "Set value on password field [{}] {} (read-back skipped).",
+                    rec.index, rec.role
+                ),
+                window_id: cached.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            });
+        }
 
         let deadline = Instant::now() + Duration::from_millis(600);
         loop {
@@ -2648,12 +2745,18 @@ pub fn set_value(
     }
 
     if let Ok(rp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) } {
-        let num = params.value.trim().parse::<f64>().map_err(|_| {
-            DesktopError::invalid_args(format!(
-                "Element [{}] expects a numeric value for RangeValuePattern",
-                rec.index
-            ))
-        })?;
+        let num = params
+            .value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| {
+                DesktopError::invalid_args(format!(
+                    "Element [{}] expects a finite numeric value for RangeValuePattern",
+                    rec.index
+                ))
+            })?;
         unsafe { rp.SetValue(num) }
             .map_err(|e| DesktopError::uncertain(format!("RangeValuePattern.SetValue failed: {e}")))?;
         let actual = unsafe { rp.CurrentValue() }.unwrap_or(f64::NAN);
@@ -2814,15 +2917,17 @@ pub fn clipboard_op(
                 Err(_) => return Ok(String::new()),
             };
             let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let max_u16 = (GlobalSize(hmem) / std::mem::size_of::<u16>()).min(131_072);
             let ptr = GlobalLock(hmem) as *const u16;
-            if ptr.is_null() {
+            if ptr.is_null() || max_u16 == 0 {
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(hmem);
+                }
                 return Ok(String::new());
             }
-            let mut len = 0usize;
-            while len < 131_072 && *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let len = slice.iter().position(|&u| u == 0).unwrap_or(max_u16);
+            let text = String::from_utf16_lossy(&slice[..len]);
             let _ = GlobalUnlock(hmem);
             if cfg.safety_mode.is_active() {
                 Ok(redact_secrets_in_text(&text).into_owned())

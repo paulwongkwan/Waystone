@@ -630,9 +630,14 @@ pub(super) fn inspect_single_hwnd(hwnd: HWND) -> Option<RawWindow> {
     let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
     let is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
     let is_focused = hwnd == unsafe { GetForegroundWindow() };
-    let mut scale_factor = None;
+    let displays = enum_displays_raw();
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if !hmon.0.is_null() {
+    let (display_id, mut scale_factor) = displays
+        .iter()
+        .find(|(m, _)| *m == hmon.0 as isize)
+        .map(|(_, d)| (Some(d.id.clone()), Some(d.scale_factor)))
+        .unwrap_or((None, None));
+    if scale_factor.is_none() && !hmon.0.is_null() {
         let mut dpi_x: u32 = 0;
         let mut dpi_y: u32 = 0;
         if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
@@ -661,7 +666,7 @@ pub(super) fn inspect_single_hwnd(hwnd: HWND) -> Option<RawWindow> {
         owner,
         is_taskbar,
         taskbar_label: is_taskbar.then(|| "Taskbar".to_string()),
-        display_id: None,
+        display_id,
         scale_factor,
     })
 }
@@ -706,11 +711,28 @@ pub(super) fn enum_process_popups(target_pid: u32, main_hwnd: HWND) -> Vec<(HWND
 pub(super) fn resolve_target_window(query: &str, window_id: Option<i64>) -> Result<RawWindow, DesktopError> {
     if let Some(wid) = window_id {
         if let Some(win) = inspect_single_hwnd(i64_to_hwnd(wid)) {
-            return Ok(win);
+            let q = query.trim();
+            if q.is_empty() || match_app_tier(&win, q).is_some() {
+                return Ok(win);
+            }
+            if q.parse::<u32>().ok().is_some_and(|p| p != win.pid) {
+                return Err(DesktopError::stale(format!(
+                    "Window ID {wid} belongs to `{}` (\"{}\"), not `{q}`",
+                    win.exe_stem, win.title
+                )));
+            }
+            // Fall through to full enumeration so explicit other-app names are rejected
+            // while stale window titles on the same HWND still resolve.
         }
     }
     let all = enum_visible_windows();
     resolve_target_window_in(all, query, window_id)
+}
+
+/// Lightweight window liveness check that does not walk UIA or mutate `SessionStore`.
+pub fn check_window_alive(app: &str, window_id: i64) -> Result<(), DesktopError> {
+    let win = resolve_target_window(app, Some(window_id))?;
+    assert_window_responds(win.hwnd, app)
 }
 
 pub(super) fn is_normal_app_window(w: &RawWindow) -> bool {

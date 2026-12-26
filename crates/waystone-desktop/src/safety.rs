@@ -163,9 +163,11 @@ impl InputArbiter {
                     ArbiterDecision::Ignore
                 }
                 Some((ax, ay)) => {
-                    let dx = (x - ax) as i64;
-                    let dy = (y - ay) as i64;
-                    if dx * dx + dy * dy >= self.threshold_sq {
+                    let dx = x as i64 - ax as i64;
+                    let dy = y as i64 - ay as i64;
+                    if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+                        >= self.threshold_sq
+                    {
                         ArbiterDecision::Interrupt
                     } else {
                         ArbiterDecision::Ignore
@@ -278,7 +280,8 @@ fn has_word(haystack: &str, word: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = pos + 1;
+        let ch_len = haystack[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        start = pos + ch_len;
     }
     false
 }
@@ -654,12 +657,45 @@ pub fn check_shortcut_exfiltration(
     }
     let has_ctrl = parsed.modifiers.contains(&Modifier::Ctrl);
     let has_alt = parsed.modifiers.contains(&Modifier::Alt);
+    let has_shift = parsed.modifiers.contains(&Modifier::Shift);
     let has_super = parsed.modifiers.contains(&Modifier::Super);
 
     // Win+R (Windows Run dialog)
     if has_super && matches!(parsed.key, KeyCode::Char('r') | KeyCode::Char('R')) {
         return Err(DesktopError::perm_denied(
             "[SafetyGate] Confirmation required (retry with `confirm: true`): Win+R opens system Run dialog.",
+        ));
+    }
+    // Win+L (Lock screen) / Win+X (Power User menu)
+    if has_super && matches!(parsed.key, KeyCode::Char('l') | KeyCode::Char('L')) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): Win+L locks the workstation.",
+        ));
+    }
+    if has_super && matches!(parsed.key, KeyCode::Char('x') | KeyCode::Char('X')) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): Win+X opens system administration menu.",
+        ));
+    }
+    // Ctrl+Alt+Delete / Ctrl+Shift+Esc / Cmd+Option+Esc / Ctrl+Alt+Backspace
+    if has_ctrl && has_alt && matches!(parsed.key, KeyCode::Delete) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): Ctrl+Alt+Delete is a system security shortcut.",
+        ));
+    }
+    if has_ctrl && has_shift && matches!(parsed.key, KeyCode::Escape) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): Ctrl+Shift+Esc opens Task Manager.",
+        ));
+    }
+    if has_super && has_alt && matches!(parsed.key, KeyCode::Escape) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): Cmd+Option+Esc opens Force Quit dialog.",
+        ));
+    }
+    if has_ctrl && has_alt && matches!(parsed.key, KeyCode::Backspace) {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Confirmation required (retry with `confirm: true`): Ctrl+Alt+Backspace terminates the X11 session.",
         ));
     }
     // Alt+F4 / Cmd+Q
@@ -887,5 +923,54 @@ mod tests {
             ArbiterDecision::KillAll
         );
         assert!(arb.kill.stopped());
+    }
+
+    #[test]
+    fn shortcut_exfiltration_gates_system_shortcuts_and_utf8_and_overflow_safe() {
+        for combo in [
+            "Ctrl+Alt+Delete",
+            "Win+L",
+            "Ctrl+Shift+Escape",
+            "Win+X",
+            "Cmd+Option+Escape",
+            "Ctrl+Alt+Backspace",
+        ] {
+            let parsed = parse_key_spec(combo).unwrap();
+            assert!(
+                check_shortcut_exfiltration(&parsed, false, SafetyMode::Standard, false).is_err(),
+                "{combo} should be gated in Standard mode"
+            );
+            assert!(
+                check_shortcut_exfiltration(&parsed, false, SafetyMode::Standard, true).is_ok(),
+                "{combo} should pass with confirm=true"
+            );
+            assert!(
+                check_shortcut_exfiltration(&parsed, false, SafetyMode::Off, false).is_ok(),
+                "{combo} should pass in SafetyMode::Off"
+            );
+        }
+
+        // UTF-8 multi-byte chars around partial word match must not panic in has_word.
+        assert!(!has_word("aéa", "é"));
+        assert!(!is_risky_label("🎉senders"));
+        assert!(is_risky_label("café — send now"));
+
+        // Extreme pointer coords must not overflow i32 subtraction in InputArbiter.
+        let mut arb = InputArbiter::new();
+        arb.set_expected_pointer(i32::MIN, i32::MIN);
+        assert_eq!(
+            arb.observe(
+                UserEvent {
+                    kind: UserEventKind::MouseMove {
+                        x: i32::MAX,
+                        y: i32::MAX,
+                    },
+                    tag: 0,
+                    t_ms: 10,
+                },
+                true,
+            ),
+            ArbiterDecision::Interrupt
+        );
     }
 }

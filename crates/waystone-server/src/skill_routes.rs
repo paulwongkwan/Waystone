@@ -101,34 +101,13 @@ async fn list_skills_handler(
     }
 }
 
-fn percent_decode_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 async fn get_skill_handler(
     State(state): State<AppState>,
     Path(raw_qname): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let (_, include_content) = parse_filter_and_query(raw.as_deref());
-    let decoded = percent_decode_path(&raw_qname);
-    let qname = decoded.trim_start_matches('/').to_string();
+    let qname = raw_qname.trim_start_matches('/').to_string();
 
     match state.gateway.skills().get_skill(&qname, include_content, false) {
         Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
@@ -334,8 +313,7 @@ async fn delete_skill_handler(
     if !crate::mcp_routes::is_allowed_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
     }
-    let decoded = percent_decode_path(&raw_qname);
-    let qname = decoded.trim_start_matches('/').to_string();
+    let qname = raw_qname.trim_start_matches('/').to_string();
 
     let detail = match state.gateway.skills().get_skill(&qname, false, false) {
         Ok(Some(d)) => d,
@@ -655,5 +633,46 @@ mod tests {
             .get_skill("acme/temp-skill", false, false)
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn get_skill_does_not_double_percent_decode_path() {
+        let (app, gw, _dir) = test_router_with_gw();
+        gw.db()
+            .upsert_skill(&waystone_core::SkillIndexEntry {
+                qualified_name: "acme/literal%20name".into(),
+                name: "literal%20name".into(),
+                owner: "acme".into(),
+                description: "Literal percent skill".into(),
+                category: None,
+                tags: vec![],
+                version: None,
+                license: None,
+                plugin_id: None,
+                source: "local".into(),
+                source_url: None,
+                etag: None,
+                skill_path: None,
+                inline_content: Some("# Percent".into()),
+                available: true,
+                files: vec![],
+                requires_plugins: vec![],
+                requires_tools: vec![],
+                homepage_url: None,
+                pinned_commit: None,
+            })
+            .unwrap();
+
+        // Single-encoded %2520 decodes via Axum Path<String> to literal "%20" (not double-decoded to " ")
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/acme/literal%2520name")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

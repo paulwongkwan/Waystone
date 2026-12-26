@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_EDGE};
 use crate::keys::Modifier;
@@ -28,6 +30,7 @@ pub struct DesktopConfig {
     pub verify_visual_patch: bool,
     pub skip_post_sleep: bool,
     pub sensitive_app_denylist: Vec<String>,
+    pub kill_latched: Option<Arc<AtomicBool>>,
 }
 
 impl Default for DesktopConfig {
@@ -79,6 +82,7 @@ impl DesktopConfig {
             verify_visual_patch,
             skip_post_sleep: false,
             sensitive_app_denylist,
+            kill_latched: None,
         }
     }
 }
@@ -238,7 +242,7 @@ pub struct HoverParams {
 pub struct SecondaryActionParams {
     pub app: String,
     pub window_id: Option<i64>,
-    pub element_index: usize,
+    pub element_index: Option<usize>,
     pub element_id: Option<String>,
     pub action: String,
     pub confirm: bool,
@@ -299,7 +303,7 @@ pub struct PressKeyParams {
 pub struct SetValueParams {
     pub app: String,
     pub window_id: Option<i64>,
-    pub element_index: usize,
+    pub element_index: Option<usize>,
     pub element_id: Option<String>,
     pub value: String,
     pub confirm: bool,
@@ -389,19 +393,36 @@ pub fn clear_overlays() {
     linux::clear_overlays();
 }
 
+pub fn check_window_alive(app: &str, window_id: i64) -> Result<(), DesktopError> {
+    #[cfg(target_os = "windows")]
+    return windows::check_window_alive(app, window_id);
+    #[cfg(target_os = "macos")]
+    return macos::check_window_alive(app, window_id);
+    #[cfg(target_os = "linux")]
+    return linux::check_window_alive(app, window_id);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (app, window_id);
+        Err(DesktopError::not_supported(
+            "Desktop Pilot is not supported on this OS",
+        ))
+    }
+}
+
 pub fn get_app_state(
     params: &GetStateParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<AppSnapshot, DesktopError> {
     #[cfg(target_os = "windows")]
-    return windows::get_app_state(params, session);
+    return windows::get_app_state(params, cfg, session);
     #[cfg(target_os = "macos")]
-    return macos::get_app_state(params, session);
+    return macos::get_app_state(params, cfg, session);
     #[cfg(target_os = "linux")]
-    return linux::get_app_state(params, session);
+    return linux::get_app_state(params, cfg, session);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (params, session);
+        let _ = (params, cfg, session);
         Err(DesktopError::not_supported(
             "Desktop Pilot is not supported on this OS",
         ))
@@ -410,17 +431,18 @@ pub fn get_app_state(
 
 pub fn query_elements(
     params: &QueryParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<QueryResult, DesktopError> {
     #[cfg(target_os = "windows")]
-    return windows::query_elements(params, session);
+    return windows::query_elements(params, cfg, session);
     #[cfg(target_os = "macos")]
-    return macos::query_elements(params, session);
+    return macos::query_elements(params, cfg, session);
     #[cfg(target_os = "linux")]
-    return linux::query_elements(params, session);
+    return linux::query_elements(params, cfg, session);
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (params, session);
+        let _ = (params, cfg, session);
         Err(DesktopError::not_supported(
             "Desktop Pilot is not supported on this OS",
         ))

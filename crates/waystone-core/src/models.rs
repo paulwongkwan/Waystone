@@ -319,6 +319,35 @@ impl AgentKind {
         }
     }
 
+    /// Parses an agent identifier string matching all [`AgentKind::as_str`] hyphenated IDs
+    /// plus legacy underscored / compact aliases.
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude_code" => Some(Self::ClaudeCode),
+            "claude-desktop" | "claude_desktop" => Some(Self::ClaudeDesktop),
+            "vs-code" | "vs_code" | "vscode" => Some(Self::VsCode),
+            "cursor" => Some(Self::Cursor),
+            "windsurf" => Some(Self::Windsurf),
+            "gemini-cli" | "gemini_cli" => Some(Self::GeminiCli),
+            "antigravity" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            "cline" => Some(Self::Cline),
+            "zed" => Some(Self::Zed),
+            "opencode" | "open-code" | "open_code" => Some(Self::OpenCode),
+            "qwen-code" | "qwen_code" => Some(Self::QwenCode),
+            "copilot-cli" | "copilot_cli" => Some(Self::CopilotCli),
+            "roo-code" | "roo_code" => Some(Self::RooCode),
+            "kiro" => Some(Self::Kiro),
+            "amp" => Some(Self::Amp),
+            "lm-studio" | "lm_studio" | "lmstudio" => Some(Self::LmStudio),
+            "freebuff-cli" | "freebuff_cli" => Some(Self::FreebuffCli),
+            "freebuff-desktop" | "freebuff_desktop" => Some(Self::FreebuffDesktop),
+            "hermes" => Some(Self::Hermes),
+            "pi-agent" | "pi_agent" => Some(Self::PiAgent),
+            _ => None,
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude Code (CLI)",
@@ -410,4 +439,49 @@ pub struct AgentStatus {
     pub guidance_mode: AgentGuidanceMode,
     pub detection_reason: String,
     pub extra: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_kind_from_str_id_matches_all_canonical_and_underscored_aliases() {
+        let all = [
+            AgentKind::ClaudeCode,
+            AgentKind::ClaudeDesktop,
+            AgentKind::VsCode,
+            AgentKind::Cursor,
+            AgentKind::Windsurf,
+            AgentKind::GeminiCli,
+            AgentKind::Antigravity,
+            AgentKind::Codex,
+            AgentKind::Cline,
+            AgentKind::Zed,
+            AgentKind::OpenCode,
+            AgentKind::QwenCode,
+            AgentKind::CopilotCli,
+            AgentKind::RooCode,
+            AgentKind::Kiro,
+            AgentKind::Amp,
+            AgentKind::LmStudio,
+            AgentKind::FreebuffCli,
+            AgentKind::FreebuffDesktop,
+            AgentKind::Hermes,
+            AgentKind::PiAgent,
+        ];
+        for kind in all {
+            assert_eq!(AgentKind::from_str_id(kind.as_str()), Some(kind));
+            let underscored = kind.as_str().replace('-', "_");
+            assert_eq!(AgentKind::from_str_id(&underscored), Some(kind));
+            assert_eq!(
+                AgentKind::from_str_id(&format!("  {}  ", kind.as_str().to_uppercase())),
+                Some(kind)
+            );
+        }
+        assert_eq!(AgentKind::from_str_id("vscode"), Some(AgentKind::VsCode));
+        assert_eq!(AgentKind::from_str_id("open-code"), Some(AgentKind::OpenCode));
+        assert_eq!(AgentKind::from_str_id("lmstudio"), Some(AgentKind::LmStudio));
+        assert_eq!(AgentKind::from_str_id("unknown-agent"), None);
+    }
 }

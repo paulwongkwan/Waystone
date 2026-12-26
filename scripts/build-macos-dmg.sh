@@ -2,7 +2,27 @@
 set -euo pipefail
 
 VERSION="${1:-0.1.0-beta.25}"
-BUNDLE_NUM="${VERSION%%-*}"
+BASE_VER="${VERSION%%[-+]*}"
+if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+) ]]; then
+  BUNDLE_NUM="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+elif [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-rc\.([0-9]+) ]]; then
+  BUNDLE_NUM="${BASH_REMATCH[1]}.$((1000 + 10#${BASH_REMATCH[2]}))"
+elif [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-[^0-9]*([0-9]+) ]]; then
+  BUNDLE_NUM="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+else
+  BUNDLE_NUM="${BASE_VER}.9999"
+fi
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  printf '%s' "$s"
+}
+VERSION_XML="$(xml_escape "$VERSION")"
+BUNDLE_NUM_XML="$(xml_escape "$BUNDLE_NUM")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
@@ -69,9 +89,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>$VERSION</string>
+    <string>$VERSION_XML</string>
     <key>CFBundleVersion</key>
-    <string>$BUNDLE_NUM</string>
+    <string>$BUNDLE_NUM_XML</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

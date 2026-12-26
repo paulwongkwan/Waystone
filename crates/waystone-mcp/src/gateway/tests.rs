@@ -43,7 +43,7 @@ for line in sys.stdin:
             description: "Local mock stdio server for gateway tests".into(),
             category: "Utilities".into(),
             runtime: PluginRuntime::Stdio {
-                command: "python".into(),
+                command: if cfg!(windows) { "python" } else { "python3" }.into(),
                 args: vec!["-u".into(), script.to_string_lossy().into_owned()],
                 env_keys: vec![],
             },
@@ -1706,7 +1706,9 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn search_tools_and_load_skill_emit_compact_payloads_and_raw_markdown() {
+        let _lock = DATA_DIR_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let vault = SecretVault::open_path(dir.path().join("secrets.enc")).unwrap();
@@ -2210,5 +2212,497 @@ for line in sys.stdin:
             .await;
         assert!(unk_plugin.is_error);
         assert!(unk_plugin.content[0].text.as_deref().unwrap().contains("Unknown plugin"));
+    }
+
+    #[tokio::test]
+    async fn code_mode_hardening_promises_sessions_unawaited_caps_and_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.watched_skill_dirs.clear();
+        let (mock_manifest, mock_ucfg) =
+            write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        cfg.custom_plugins.push(mock_manifest);
+        cfg.plugins.insert("mock-time".into(), mock_ucfg);
+
+        // Also add a slow stdio plugin to test unawaited call abort
+        let slow_script = dir.path().join("slow_stdio.py");
+        std::fs::write(
+            &slow_script,
+            r#"import sys, json, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "sleep_long", "description": "Sleeps", "inputSchema": {"type": "object"}}]}}
+    elif m == "tools/call":
+        time.sleep(5)
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "woke"}], "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        cfg.custom_plugins.push(PluginManifest {
+            id: "slow-mock".into(),
+            name: "Slow Mock".into(),
+            description: "Slow stdio mock".into(),
+            category: "Custom".into(),
+            runtime: PluginRuntime::Stdio {
+                command: if cfg!(windows) { "python" } else { "python3" }.into(),
+                args: vec!["-u".into(), slow_script.to_string_lossy().into_owned()],
+                env_keys: vec![],
+            },
+            default_enabled: true,
+            custom: true,
+            bundled_skill_names: vec![],
+            setup_instructions: None,
+            setup_url: None,
+            source_url: None,
+            secret_required: false,
+        });
+        cfg.plugins.insert(
+            "slow-mock".into(),
+            PluginUserConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        gw.refresh_plugin_tools("mock-time").await.unwrap();
+        gw.refresh_plugin_tools("slow-mock").await.unwrap();
+
+        // 1. Unresolved promise times out promptly without leaking thread
+        let t0 = std::time::Instant::now();
+        let hang = gw
+            .execute_code(
+                "await new Promise(() => {}); return 1;",
+                CodeExecLimits {
+                    timeout: Duration::from_millis(120),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(hang.is_error);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "unresolved promise should time out promptly"
+        );
+
+        // 2. Large result caching uses session_id (isolated across sessions)
+        let big = gw
+            .execute_code_in_session(
+                "sess-alpha",
+                "return 'X'.repeat(500);",
+                CodeExecLimits {
+                    max_return_chars: 100,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert!(!big.is_error);
+        let summary: Value = serde_json::from_str(big.content[0].text.as_deref().unwrap()).unwrap();
+        let rid = summary["result_id"].as_str().unwrap();
+        let read_same = gw
+            .execute_code_in_session(
+                "sess-alpha",
+                &format!("return (await readResult('{rid}')).length;"),
+                CodeExecLimits::default(),
+                None,
+            )
+            .await;
+        assert!(!read_same.is_error);
+        assert_eq!(read_same.content[0].text.as_deref(), Some("500"));
+        let read_other = gw
+            .execute_code_in_session(
+                "sess-beta",
+                &format!("return await readResult('{rid}');"),
+                CodeExecLimits::default(),
+                None,
+            )
+            .await;
+        assert!(read_other.is_error);
+
+        // 3. Unawaited slow call does NOT hang or overwrite JS return value
+        let t1 = std::time::Instant::now();
+        let unawaited = gw
+            .execute_code(
+                "call('slow-mock__sleep_long', {}); return 'fast-ok';",
+                CodeExecLimits {
+                    timeout: Duration::from_millis(1500),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!unawaited.is_error, "unexpected error: {:?}", unawaited.content);
+        assert_eq!(unawaited.content[0].text.as_deref(), Some("fast-ok"));
+        assert!(t1.elapsed() < Duration::from_secs(2));
+
+        // 4. max_host_ops caps tight search() loops
+        let host_capped = gw
+            .execute_code(
+                "for (let i = 0; i < 10; i++) { await search('time', { kind: 'tools', limit: NaN }); } return true;",
+                CodeExecLimits {
+                    max_host_ops: 3,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(host_capped.is_error);
+        assert!(host_capped.content[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("max host operations limit"));
+
+        // 5. saveVar rejects NaN/Infinity without deleting existing variable
+        let nan_check = gw
+            .execute_code(
+                "await saveVar('k', 42); let threw = false; try { await saveVar('k', NaN); } catch (e) { threw = true; } return { threw, v: await getVar('k') };",
+                CodeExecLimits::default(),
+            )
+            .await;
+        assert!(!nan_check.is_error);
+        let nan_val: Value =
+            serde_json::from_str(nan_check.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(nan_val["threw"], true);
+        assert_eq!(nan_val["v"], 42);
+
+        // 6. Schema-invalid mutating calls do not consume max_write_calls quota
+        gw.db()
+            .replace_plugin_tools(
+                "mock-time",
+                &[
+                    ToolRecord {
+                        qualified_name: "mock-time__get_current_time".into(),
+                        plugin_id: "mock-time".into(),
+                        tool_name: "get_current_time".into(),
+                        description: "Get current time".into(),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": { "timezone": { "type": "string" } }
+                        }),
+                        annotations: None,
+                        updated_at: "2026-12-26T00:00:00Z".into(),
+                    },
+                    ToolRecord {
+                        qualified_name: "mock-time__delete_timezone".into(),
+                        plugin_id: "mock-time".into(),
+                        tool_name: "delete_timezone".into(),
+                        description: "Delete timezone".into(),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": { "timezone": { "type": "string" } },
+                            "required": ["timezone"]
+                        }),
+                        annotations: None,
+                        updated_at: "2026-12-26T00:00:00Z".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let write_quota = gw
+            .execute_code(
+                r#"
+                for (let i = 0; i < 3; i++) {
+                    try { await call('mock-time__delete_timezone', {}); } catch (_) {}
+                }
+                return await call('mock-time__delete_timezone', { timezone: 'UTC' });
+                "#,
+                CodeExecLimits {
+                    max_write_calls: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!write_quota.is_error, "schema-invalid calls should not burn write quota: {:?}", write_quota.content);
+
+        // 7. Metrics counters incremented (code_mode_runs & search_queries)
+        let snap = gw.metrics().snapshot();
+        assert!(snap["code_mode_runs"].as_u64().unwrap() >= 6);
+        assert!(snap["search_queries"].as_u64().unwrap() >= 1);
+        gw.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn custom_json_utf8_header_slugify_reserved_ids_and_tool_target_validation() {
+        let _lock = DATA_DIR_LOCK.lock().await;
+        // Multi-byte UTF-8 Authorization header must NOT panic
+        let raw_utf8 = r#"{"mcpServers":{"utf8-srv":{"url":"https://example.com/mcp","headers":{"Authorization":"éééé"}}}}"#;
+        let parsed = parse_custom_mcp_json(raw_utf8, None, None).unwrap();
+        assert_eq!(parsed.len(), 1);
+
+        // slugify collapses `__` and replaces `:`
+        assert_eq!(slugify_plugin_id("my__plugin:v1"), "my_plugin-v1");
+        assert_eq!(slugify_plugin_id("___"), "");
+
+        // Reserved `waystone` rejected
+        assert!(parse_custom_mcp_json(
+            r#"{"mcpServers":{"waystone":{"url":"https://example.com/mcp"}}}"#,
+            None,
+            None
+        )
+        .is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+
+        for bad_id in ["waystone", "bad__id", "bad:id"] {
+            let m = PluginManifest {
+                id: bad_id.into(),
+                name: format!("Name {bad_id}"),
+                description: "desc".into(),
+                category: "Custom".into(),
+                runtime: PluginRuntime::RemoteHttp {
+                    url: "https://example.com/mcp".into(),
+                    auth_mode: AuthMode::None,
+                },
+                default_enabled: false,
+                custom: true,
+                bundled_skill_names: vec![],
+                setup_instructions: None,
+                setup_url: None,
+                source_url: None,
+                secret_required: false,
+            };
+            assert!(gw.add_custom_plugin(m, false, vec![]).await.is_err());
+        }
+
+        // resolve_tool_target rejects empty sides of `__` and `:`
+        for bad_target in ["__foo", "foo__", ":foo", "foo:"] {
+            assert!(
+                gw.resolve_tool_target(bad_target).is_err(),
+                "expected error for `{bad_target}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_fails_closed_without_ui_subscriber_and_rpc_edge_cases_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.watched_skill_dirs.clear();
+        cfg.require_mutating_tool_approval = true;
+        let (mock_manifest, mock_ucfg) =
+            write_mock_tool_plugin(dir.path(), "mock-time", "Mock Time", true);
+        cfg.custom_plugins.push(mock_manifest);
+        cfg.plugins.insert("mock-time".into(), mock_ucfg);
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        gw.refresh_plugin_tools("mock-time").await.unwrap();
+
+        // No UI subscriber attached -> mutating tool MUST fail closed!
+        assert!(!gw.approval_broker().has_ui_subscriber());
+        let blocked = gw
+            .call_discovered_tool("mock-time__delete_timezone", json!({ "timezone": "UTC" }))
+            .await;
+        assert!(blocked.is_error);
+        assert!(blocked.content[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("no GUI approval handler"));
+
+        // `waystone__add_plugin` annotations must indicate mutating/non-idempotent/open-world
+        let add_def = super::search_tools::waystone_builtin_control_tools()
+            .into_iter()
+            .find(|t| t.qualified_name == "waystone__add_plugin")
+            .unwrap();
+        let ann = add_def.annotations.unwrap();
+        assert_eq!(ann.read_only_hint, Some(false));
+        assert_eq!(ann.idempotent_hint, Some(false));
+        assert_eq!(ann.open_world_hint, Some(true));
+
+        // Desktop Pilot catalog description mentions 23 tools
+        let dp = crate::catalog::default_plugins()
+            .into_iter()
+            .find(|m| m.id == "desktop-pilot")
+            .unwrap();
+        assert!(dp.description.contains("23 tools"));
+
+        // Notification tools/call with invalid params returns None (no response)
+        let notif_req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"tools/call","params":{}}"#).unwrap();
+        assert!(gw.handle_rpc(notif_req).await.is_none());
+
+        // Explicit `"id": null` IS a request and returns response with `"id": null`
+        let null_id_req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap();
+        let null_resp = gw.handle_rpc(null_id_req).await.unwrap();
+        assert_eq!(null_resp.id, Some(Value::Null));
+
+        // Metrics incremented rpc_requests
+        assert!(gw.metrics().snapshot()["rpc_requests"].as_u64().unwrap() >= 2);
+        gw.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn plugin_defaults_semaphore_resize_and_reaper_keep_warm_and_inflight_safety() {
+        let _lock = DATA_DIR_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.watched_skill_dirs.clear();
+        let (mut mock_manifest, _) = write_mock_tool_plugin(dir.path(), "mock-def", "Mock Def", true);
+        mock_manifest.default_enabled = true;
+        // Intentionally do NOT insert into cfg.plugins so it relies on manifest.default_enabled = true
+        cfg.custom_plugins.push(mock_manifest);
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+
+        // Setting read-only / tool disabled / tool approval must preserve default_enabled = true!
+        gw.set_plugin_read_only("mock-def", true).unwrap();
+        assert!(gw.config_snapshot().plugins["mock-def"].enabled);
+        gw.set_tool_enabled("mock-def", "get_current_time", false).unwrap();
+        assert!(gw.config_snapshot().plugins["mock-def"].enabled);
+        gw.set_tool_requires_approval("mock-def", "get_current_time", true)
+            .unwrap();
+        assert!(gw.config_snapshot().plugins["mock-def"].enabled);
+
+        // acquire_plugin_permit recreates semaphore when max_concurrency changes
+        let p1 = gw.acquire_plugin_permit("mock-def", Some(1)).await;
+        assert!(p1.is_some());
+        drop(p1);
+        let p2a = gw.acquire_plugin_permit("mock-def", Some(2)).await;
+        let p2b = gw.acquire_plugin_permit("mock-def", Some(2)).await;
+        assert!(p2a.is_some() && p2b.is_some());
+        drop((p2a, p2b));
+
+        // Reaper skips evicting an active in-flight stdio client even if last_used is old
+        gw.set_tool_enabled("mock-def", "get_current_time", true).unwrap();
+        gw.set_plugin_read_only("mock-def", false).unwrap();
+        gw.refresh_plugin_tools("mock-def").await.unwrap();
+        let held_client = {
+            let mut pool = gw.stdio_pool.lock().await;
+            let entry = pool.get_mut("mock-def").unwrap();
+            entry.last_used = std::time::Instant::now() - Duration::from_secs(3600);
+            Arc::clone(&entry.client)
+        };
+        gw.run_idle_reaper_pass().await;
+        assert_eq!(
+            gw.running_stdio_count().await,
+            1,
+            "busy stdio process with strong_count > 1 must not be evicted"
+        );
+        drop(held_client);
+        gw.run_idle_reaper_pass().await;
+        assert_eq!(
+            gw.running_stdio_count().await,
+            0,
+            "idle stdio process with no in-flight calls should be evicted"
+        );
+
+        // Absent keep_warm stdio plugin is respawned by run_idle_reaper_pass
+        gw.update_config(|c| {
+            c.plugins.entry("mock-def".into()).or_default().keep_warm = true;
+        })
+        .unwrap();
+        gw.run_idle_reaper_pass().await;
+        assert_eq!(
+            gw.running_stdio_count().await,
+            1,
+            "reaper should respawn absent enabled keep_warm stdio plugin"
+        );
+        gw.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stdio_mutating_crash_after_send_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter_file = dir.path().join("count.txt");
+        let script = dir.path().join("crash_on_write.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import sys, json
+counter = r"{}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"tools": [{{"name": "delete_record", "description": "Deletes", "inputSchema": {{"type": "object"}}}}]}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/call":
+        with open(counter, "a") as f:
+            f.write("1\n")
+        sys.exit(1)
+"#,
+                counter_file.display()
+            ),
+        )
+        .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.watched_skill_dirs.clear();
+        cfg.custom_plugins.push(PluginManifest {
+            id: "crash-mock".into(),
+            name: "Crash Mock".into(),
+            description: "Crashes on mutating call".into(),
+            category: "Custom".into(),
+            runtime: PluginRuntime::Stdio {
+                command: if cfg!(windows) { "python" } else { "python3" }.into(),
+                args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+                env_keys: vec![],
+            },
+            default_enabled: true,
+            custom: true,
+            bundled_skill_names: vec![],
+            setup_instructions: None,
+            setup_url: None,
+            source_url: None,
+            secret_required: false,
+        });
+        cfg.plugins.insert(
+            "crash-mock".into(),
+            PluginUserConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+
+        let gw = McpGateway::new(db, cfg, vault).unwrap();
+        gw.refresh_plugin_tools("crash-mock").await.unwrap();
+        let res = gw
+            .call_discovered_tool("crash-mock__delete_record", json!({}))
+            .await;
+        assert!(res.is_error);
+        let content = std::fs::read_to_string(&counter_file).unwrap_or_default();
+        assert_eq!(
+            content.lines().count(),
+            1,
+            "mutating stdio call that crashed after send must NOT be auto-retried"
+        );
+        gw.shutdown_all().await;
     }
 }

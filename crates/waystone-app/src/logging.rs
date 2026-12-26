@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing_subscriber::fmt::MakeWriter;
 
 /// Returns the daily log filename for `date`, e.g. `2026_12_10.log`.
@@ -37,6 +38,164 @@ pub fn crash_log_path() -> PathBuf {
 
 const MAX_DAILY_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_CRASH_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const ROTATION_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_token_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'_')
+}
+
+fn is_url_scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn is_authority_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'/' | b'?' | b'#' | b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b']' | b'}' | b',' | b';'
+        )
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"://" {
+            // Confirm a valid scheme precedes "://"
+            let has_scheme = i > 0 && is_url_scheme_char(bytes[i - 1]);
+            if has_scheme {
+                let auth_start = i + 3;
+                let mut auth_end = auth_start;
+                let mut at_pos = None;
+                while auth_end < bytes.len() && !is_authority_terminator(bytes[auth_end]) {
+                    if bytes[auth_end] == b'@' {
+                        at_pos = Some(auth_end);
+                    }
+                    auth_end += 1;
+                }
+                if let Some(at) = at_pos {
+                    if at > auth_start {
+                        out.push_str("://[REDACTED]@");
+                        i = at + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Redacts obvious inline secrets (Bearer headers, URL credentials, common API/OAuth/JWT tokens).
+pub fn redact_inline_secrets(input: &str) -> String {
+    let stage1 = redact_url_credentials(input);
+    let bytes = stage1.as_bytes();
+    let mut out = String::with_capacity(stage1.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // 1. Case-insensitive "Bearer <token>"
+        if i + 7 <= bytes.len()
+            && is_token_boundary_before(bytes, i)
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ")
+        {
+            let tok_start = i + 7;
+            let mut tok_end = tok_start;
+            while tok_end < bytes.len()
+                && !bytes[tok_end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[tok_end],
+                    b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
+                )
+            {
+                tok_end += 1;
+            }
+            if tok_end > tok_start {
+                out.push_str(&stage1[i..tok_start]);
+                out.push_str("[REDACTED]");
+                i = tok_end;
+                continue;
+            }
+        }
+
+        // 2. Known raw token prefixes
+        if is_token_boundary_before(bytes, i) {
+            let rest = &stage1[i..];
+            let matched_prefix: Option<(&str, usize)> = if rest.starts_with("github_pat_") {
+                Some(("github_pat_", 6))
+            } else if rest.starts_with("ghp_")
+                || rest.starts_with("gho_")
+                || rest.starts_with("ghu_")
+                || rest.starts_with("ghs_")
+                || rest.starts_with("ghr_")
+            {
+                Some((&rest[..4], 6))
+            } else if rest.starts_with("xoxb-")
+                || rest.starts_with("xoxp-")
+                || rest.starts_with("xoxa-")
+                || rest.starts_with("xoxs-")
+            {
+                Some((&rest[..5], 6))
+            } else if rest.starts_with("ya29.") {
+                Some(("ya29.", 6))
+            } else if rest.starts_with("sk-") {
+                Some(("sk-", 6))
+            } else {
+                None
+            };
+
+            if let Some((prefix, min_suffix)) = matched_prefix {
+                let mut end = i + prefix.len();
+                while end < bytes.len() && is_token_char(bytes[end]) {
+                    end += 1;
+                }
+                if end - (i + prefix.len()) >= min_suffix {
+                    out.push_str("[REDACTED]");
+                    i = end;
+                    continue;
+                }
+            }
+
+            // 3. JWT tokens: eyJ<b64>.<b64>.<b64>
+            if rest.starts_with("eyJ") {
+                let mut end = i + 3;
+                let mut dots = 0usize;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'_' | b'-' | b'.'))
+                {
+                    if bytes[end] == b'.' {
+                        dots += 1;
+                    }
+                    end += 1;
+                }
+                if dots >= 2 && (end - i) >= 16 {
+                    out.push_str("[REDACTED]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = stage1[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
 
 pub fn append_crash_log(entry: &str) {
     let path = crash_log_path();
@@ -50,16 +209,49 @@ pub fn append_crash_log(entry: &str) {
             let _ = fs::rename(&path, &rotated);
         }
     }
+    let sanitized = redact_inline_secrets(entry);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "{entry}");
+        let _ = writeln!(file, "{sanitized}");
         let _ = file.flush();
     }
 }
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> String {
-    let Ok(raw) = fs::read_to_string(path) else {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let Ok(mut file) = File::open(path) else {
         return String::new();
     };
+    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+        return String::new();
+    };
+    if file_len == 0 {
+        return String::new();
+    }
+    let tail_window = ((max_lines as u64).saturating_mul(512)).clamp(64 * 1024, 512 * 1024);
+    let truncated_head = file_len > tail_window;
+    let start_pos = if truncated_head {
+        file_len - tail_window
+    } else {
+        0
+    };
+    if file.seek(SeekFrom::Start(start_pos)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((file_len - start_pos) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let slice = if truncated_head {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    let raw = String::from_utf8_lossy(slice);
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
@@ -75,9 +267,16 @@ pub fn read_recent_crash_logs(max_lines: usize) -> String {
 }
 
 pub fn clear_crash_log() -> Result<()> {
-    let path = crash_log_path();
+    clear_crash_log_at(&crash_log_path())
+}
+
+fn clear_crash_log_at(path: &Path) -> Result<()> {
     if path.exists() {
-        fs::remove_file(&path)?;
+        fs::remove_file(path)?;
+    }
+    let prev = path.with_extension("log.prev");
+    if prev.exists() {
+        fs::remove_file(&prev)?;
     }
     Ok(())
 }
@@ -86,41 +285,90 @@ struct DailyLogState {
     dir: PathBuf,
     current_date: NaiveDate,
     file: Option<File>,
+    bytes_written: u64,
+    rotation_backoff_until: Option<Instant>,
 }
 
 impl DailyLogState {
-    fn open_for_date(dir: &Path, date: NaiveDate) -> Result<File> {
+    fn open_for_date(dir: &Path, date: NaiveDate) -> Result<(File, u64)> {
         let path = dir.join(log_file_name(date));
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .with_context(|| format!("Failed to open daily log {}", path.display()))
+            .with_context(|| format!("Failed to open daily log {}", path.display()))?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok((file, len))
     }
 
     fn rotate_to(&mut self, date: NaiveDate) {
         if self.current_date == date && self.file.is_some() {
-            let path = self.dir.join(log_file_name(date));
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.len() >= MAX_DAILY_LOG_BYTES {
-                    self.file = None;
-                    let overflow = self.dir.join(format!("{}.prev", log_file_name(date)));
-                    let _ = fs::remove_file(&overflow);
-                    let _ = fs::rename(&path, &overflow);
-                    self.file = Self::open_for_date(&self.dir, date).ok();
+            if self.bytes_written >= MAX_DAILY_LOG_BYTES {
+                if self
+                    .rotation_backoff_until
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    return;
+                }
+                let path = self.dir.join(log_file_name(date));
+                self.file = None;
+                let overflow = self.dir.join(format!("{}.prev", log_file_name(date)));
+                let _ = fs::remove_file(&overflow);
+                match fs::rename(&path, &overflow) {
+                    Ok(()) => {
+                        self.rotation_backoff_until = None;
+                        if let Ok((f, len)) = Self::open_for_date(&self.dir, date) {
+                            self.file = Some(f);
+                            self.bytes_written = len;
+                        }
+                    }
+                    Err(_) => {
+                        // Windows sharing lock or AV scan may transiently block rename;
+                        // back off before retrying so we don't thrash reopen every write.
+                        self.rotation_backoff_until = Some(Instant::now() + ROTATION_RETRY_BACKOFF);
+                        if let Ok((f, len)) = Self::open_for_date(&self.dir, date) {
+                            self.file = Some(f);
+                            self.bytes_written = len;
+                        }
+                    }
                 }
             }
             return;
         }
         // Drop the previous handle first so Windows permits removing yesterday's file.
         self.file = None;
+        self.rotation_backoff_until = None;
         cleanup_stale_logs(&self.dir, date);
         self.current_date = date;
-        self.file = Self::open_for_date(&self.dir, date).ok();
+        match Self::open_for_date(&self.dir, date) {
+            Ok((f, len)) => {
+                self.file = Some(f);
+                self.bytes_written = len;
+            }
+            Err(_) => {
+                self.file = None;
+                self.bytes_written = 0;
+            }
+        }
+    }
+
+    fn write_bytes(&mut self, date: NaiveDate, bytes: &[u8]) -> io::Result<()> {
+        self.rotate_to(date);
+        if let Some(ref mut file) = self.file {
+            file.write_all(bytes)?;
+            file.flush()?;
+            self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+        }
+        Ok(())
     }
 }
 
-/// Deletes every `YYYY_MM_DD.log` file in `dir` whose date differs from `keep_date`.
+fn parse_log_or_prev_date(file_name: &str) -> Option<NaiveDate> {
+    parse_log_file_date(file_name)
+        .or_else(|| file_name.strip_suffix(".prev").and_then(parse_log_file_date))
+}
+
+/// Deletes every `YYYY_MM_DD.log` and `YYYY_MM_DD.log.prev` file in `dir` whose date differs from `keep_date`.
 pub fn cleanup_stale_logs(dir: &Path, keep_date: NaiveDate) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -133,7 +381,7 @@ pub fn cleanup_stale_logs(dir: &Path, keep_date: NaiveDate) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if let Some(file_date) = parse_log_file_date(name) {
+        if let Some(file_date) = parse_log_or_prev_date(name) {
             if file_date != keep_date {
                 let _ = fs::remove_file(&path);
             }
@@ -155,12 +403,14 @@ impl DailyLogWriter {
         fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create logs directory {}", dir.display()))?;
         cleanup_stale_logs(&dir, date);
-        let file = DailyLogState::open_for_date(&dir, date)?;
+        let (file, bytes_written) = DailyLogState::open_for_date(&dir, date)?;
         Ok(Self {
             state: Arc::new(Mutex::new(DailyLogState {
                 dir,
                 current_date: date,
                 file: Some(file),
+                bytes_written,
+                rotation_backoff_until: None,
             })),
         })
     }
@@ -188,12 +438,9 @@ impl DailyLogWriter {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.rotate_to(date);
-        if let Some(ref mut file) = guard.file {
-            file.write_all(bytes)?;
-            file.flush()?;
-        }
-        Ok(())
+        let text = String::from_utf8_lossy(bytes);
+        let redacted = redact_inline_secrets(&text);
+        guard.write_bytes(date, redacted.as_bytes())
     }
 }
 
@@ -204,14 +451,13 @@ pub struct DailyLogHandle {
 impl Write for DailyLogHandle {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let today = Local::now().date_naive();
+        let text = String::from_utf8_lossy(buf);
+        let redacted = redact_inline_secrets(&text);
+        let out_bytes = redacted.as_bytes();
         if let Ok(mut guard) = self.state.lock() {
-            guard.rotate_to(today);
-            if let Some(ref mut file) = guard.file {
-                let _ = file.write_all(buf);
-                let _ = file.flush();
-            }
+            let _ = guard.write_bytes(today, out_bytes);
         }
-        let _ = io::stderr().write_all(buf);
+        let _ = io::stderr().write_all(out_bytes);
         Ok(buf.len())
     }
 
@@ -314,5 +560,83 @@ mod tests {
         let day2_path = dir.path().join("2026_12_11.log");
         assert!(day2_path.exists());
         assert_eq!(fs::read_to_string(&day2_path).unwrap(), "day2 line\n");
+    }
+
+    #[test]
+    fn cleanup_stale_logs_also_prunes_prev_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_prev = dir.path().join("2026_12_09.log.prev");
+        let today_prev = dir.path().join("2026_12_10.log.prev");
+        let crash_prev = dir.path().join("crash.log.prev");
+        fs::write(&old_prev, "old overflow").unwrap();
+        fs::write(&today_prev, "today overflow").unwrap();
+        fs::write(&crash_prev, "crash overflow").unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        cleanup_stale_logs(dir.path(), today);
+
+        assert!(!old_prev.exists());
+        assert!(today_prev.exists());
+        assert!(crash_prev.exists());
+    }
+
+    #[test]
+    fn read_tail_lines_survives_invalid_utf8_and_reads_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.log");
+        let mut content = Vec::new();
+        content.extend_from_slice(b"line1\n");
+        content.extend_from_slice(b"bad \xff\xfe bytes\n");
+        content.extend_from_slice(b"line3\nline4\n");
+        fs::write(&path, content).unwrap();
+
+        let tail = read_tail_lines(&path, 3);
+        assert!(tail.contains("bad "));
+        assert!(tail.contains("line3"));
+        assert!(tail.contains("line4"));
+        assert!(!tail.contains("line1"));
+    }
+
+    #[test]
+    fn redact_inline_secrets_masks_tokens_and_url_credentials() {
+        let raw = "Authorization: Bearer secret_jwt_val ghp_1234567890abcdef github_pat_1234567890abcdef sk-proj12345678 xoxb-123456-abcdef ya29.a0AfH6SMB123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123 https://alice:s3cr3t@example.com/repo";
+        let redacted = redact_inline_secrets(raw);
+        assert!(!redacted.contains("secret_jwt_val"));
+        assert!(!redacted.contains("ghp_1234567890abcdef"));
+        assert!(!redacted.contains("github_pat_1234567890abcdef"));
+        assert!(!redacted.contains("sk-proj12345678"));
+        assert!(!redacted.contains("xoxb-123456-abcdef"));
+        assert!(!redacted.contains("ya29.a0AfH6SMB123"));
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("alice:s3cr3t"));
+        assert!(redacted.contains("https://[REDACTED]@example.com/repo"));
+        assert!(redacted.contains("Bearer [REDACTED]"));
+    }
+
+    #[test]
+    fn daily_log_writer_redacts_secrets_and_tracks_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let writer = DailyLogWriter::new_for_date(dir.path().to_path_buf(), day).unwrap();
+        writer
+            .write_line_for_date(day, b"token=ghp_supersecret12345\n")
+            .unwrap();
+        let written = fs::read_to_string(dir.path().join("2026_12_10.log")).unwrap();
+        assert!(!written.contains("ghp_supersecret12345"));
+        assert!(written.contains("[REDACTED]"));
+        let guard = writer.state.lock().unwrap();
+        assert_eq!(guard.bytes_written, written.len() as u64);
+    }
+
+    #[test]
+    fn clear_crash_log_removes_both_active_and_prev_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let crash = dir.path().join("crash.log");
+        let prev = dir.path().join("crash.log.prev");
+        fs::write(&crash, "panic 1\n").unwrap();
+        fs::write(&prev, "panic 0\n").unwrap();
+        clear_crash_log_at(&crash).unwrap();
+        assert!(!crash.exists());
+        assert!(!prev.exists());
     }
 }

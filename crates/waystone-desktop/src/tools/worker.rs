@@ -1,8 +1,10 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 type BoxedDesktopJob = Box<dyn FnOnce() + Send + 'static>;
-static DESKTOP_WORKER: Mutex<Option<mpsc::Sender<BoxedDesktopJob>>> = Mutex::new(None);
+static NEXT_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
+static DESKTOP_WORKER: Mutex<Option<(u64, mpsc::Sender<BoxedDesktopJob>)>> = Mutex::new(None);
 const WORKER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Run blocking desktop/UIA/GDI work on a warm single worker thread that auto-exits after 30s idle.
@@ -23,7 +25,7 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut pending = Some(job);
-        if let Some(ref tx) = *guard {
+        if let Some((_, ref tx)) = *guard {
             if let Some(j) = pending.take() {
                 if let Err(mpsc::SendError(returned)) = tx.send(j) {
                     pending = Some(returned);
@@ -31,12 +33,30 @@ where
             }
         }
         if let Some(j) = pending {
+            let my_gen = NEXT_WORKER_GEN.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel::<BoxedDesktopJob>();
             std::thread::Builder::new()
                 .name("waystone-desktop-worker".into())
                 .spawn(move || {
-                    while let Ok(task) = rx.recv_timeout(Duration::from_secs(30)) {
-                        task();
+                    loop {
+                        match rx.recv_timeout(Duration::from_secs(30)) {
+                            Ok(task) => task(),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let mut wguard = DESKTOP_WORKER
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Ok(task) = rx.try_recv() {
+                                    drop(wguard);
+                                    task();
+                                    continue;
+                                }
+                                if wguard.as_ref().is_some_and(|(g, _)| *g == my_gen) {
+                                    *wguard = None;
+                                }
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
                     }
                     #[cfg(target_os = "windows")]
                     crate::backend::windows::release_worker_com();
@@ -44,7 +64,7 @@ where
                 .map_err(|e| format!("Failed to spawn desktop worker: {e}"))?;
             tx.send(j)
                 .map_err(|_| "Desktop worker channel closed immediately".to_string())?;
-            *guard = Some(tx);
+            *guard = Some((my_gen, tx));
         }
     }
 

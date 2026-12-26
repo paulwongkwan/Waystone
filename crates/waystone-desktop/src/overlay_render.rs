@@ -33,7 +33,7 @@ pub struct ResolvedAnnotation {
 pub fn parse_color_bgra(raw: Option<&str>) -> [u8; 4] {
     let s = raw.unwrap_or("amber").trim();
     if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 || hex.len() == 8 {
+        if hex.is_ascii() && (hex.len() == 6 || hex.len() == 8) {
             if let (Ok(r), Ok(g), Ok(b)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -100,10 +100,13 @@ impl OverlayCanvas {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        if w <= 0 || h <= 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
         let x0 = x.max(0);
         let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+        let x1 = x.saturating_add(w).min(self.width as i32);
+        let y1 = y.saturating_add(h).min(self.height as i32);
         for py in y0..y1 {
             for px in x0..x1 {
                 self.blend_px(px, py, c);
@@ -112,31 +115,86 @@ impl OverlayCanvas {
     }
 
     pub fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, thickness: i32, c: [u8; 4]) {
-        let t = thickness.max(1);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let t = thickness.clamp(1, 64);
+        let side_h = h.saturating_sub(t.saturating_mul(2)).max(0);
         self.fill_rect(x, y, w, t, c);
-        self.fill_rect(x, y + h - t, w, t, c);
-        self.fill_rect(x, y + t, t, (h - 2 * t).max(0), c);
-        self.fill_rect(x + w - t, y + t, t, (h - 2 * t).max(0), c);
+        self.fill_rect(x, y.saturating_add(h).saturating_sub(t), w, t, c);
+        self.fill_rect(x, y.saturating_add(t), t, side_h, c);
+        self.fill_rect(x.saturating_add(w).saturating_sub(t), y.saturating_add(t), t, side_h, c);
     }
 
     pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, c: [u8; 4]) {
-        let r2 = (r as f32) * (r as f32);
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if (dx * dx + dy * dy) as f32 <= r2 {
-                    self.blend_px(cx + dx, cy + dy, c);
+        if r <= 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let r = r.min(4096);
+        let w_max = (self.width as i32) - 1;
+        let h_max = (self.height as i32) - 1;
+        let raw_min_x = (cx as i64) - (r as i64);
+        let raw_max_x = (cx as i64) + (r as i64);
+        let raw_min_y = (cy as i64) - (r as i64);
+        let raw_max_y = (cy as i64) + (r as i64);
+        if raw_max_x < 0 || raw_min_x > w_max as i64 || raw_max_y < 0 || raw_min_y > h_max as i64 {
+            return;
+        }
+        let min_x = raw_min_x.clamp(0, w_max as i64) as i32;
+        let max_x = raw_max_x.clamp(0, w_max as i64) as i32;
+        let min_y = raw_min_y.clamp(0, h_max as i64) as i32;
+        let max_y = raw_max_y.clamp(0, h_max as i64) as i32;
+        let r2 = (r as i64) * (r as i64);
+        for py in min_y..=max_y {
+            let dy = (py as i64) - (cy as i64);
+            let dy2 = dy * dy;
+            for px in min_x..=max_x {
+                let dx = (px as i64) - (cx as i64);
+                if dx * dx + dy2 <= r2 {
+                    self.blend_px(px, py, c);
                 }
             }
         }
     }
 
     pub fn stroke_ellipse(&mut self, cx: f64, cy: f64, rx: f64, ry: f64, thickness: f64, c: [u8; 4]) {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !rx.is_finite()
+            || !ry.is_finite()
+            || !thickness.is_finite()
+            || self.width == 0
+            || self.height == 0
+        {
+            return;
+        }
         let rx = rx.max(4.0);
         let ry = ry.max(4.0);
-        let min_x = (cx - rx - thickness).floor() as i32;
-        let max_x = (cx + rx + thickness).ceil() as i32;
-        let min_y = (cy - ry - thickness).floor() as i32;
-        let max_y = (cy + ry + thickness).ceil() as i32;
+        let thickness = thickness.clamp(1.0, 64.0);
+        let raw_min_x = (cx - rx - thickness).floor();
+        let raw_max_x = (cx + rx + thickness).ceil();
+        let raw_min_y = (cy - ry - thickness).floor();
+        let raw_max_y = (cy + ry + thickness).ceil();
+        if !raw_min_x.is_finite()
+            || !raw_max_x.is_finite()
+            || !raw_min_y.is_finite()
+            || !raw_max_y.is_finite()
+        {
+            return;
+        }
+        let w_max = (self.width as i32) - 1;
+        let h_max = (self.height as i32) - 1;
+        if raw_max_x < 0.0
+            || raw_min_x > w_max as f64
+            || raw_max_y < 0.0
+            || raw_min_y > h_max as f64
+        {
+            return;
+        }
+        let min_x = (raw_min_x as i64).clamp(0, w_max as i64) as i32;
+        let max_x = (raw_max_x as i64).clamp(0, w_max as i64) as i32;
+        let min_y = (raw_min_y as i64).clamp(0, h_max as i64) as i32;
+        let max_y = (raw_max_y as i64).clamp(0, h_max as i64) as i32;
         let min_r = rx.min(ry);
         let max_err = thickness * 0.65;
         let norm_band = max_err / min_r;
@@ -159,18 +217,44 @@ impl OverlayCanvas {
     }
 
     pub fn draw_line_thick(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, radius: i32, c: [u8; 4]) {
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+        if !x0.is_finite()
+            || !y0.is_finite()
+            || !x1.is_finite()
+            || !y1.is_finite()
+            || self.width == 0
+            || self.height == 0
+        {
+            return;
+        }
+        let r = radius.clamp(1, 64);
+        let pad = r as f64 + 1.0;
+        let Some((cx0, cy0, cx1, cy1)) = clip_segment_to_rect(
+            x0,
+            y0,
+            x1,
+            y1,
+            -pad,
+            -pad,
+            (self.width as f64) + pad,
+            (self.height as f64) + pad,
+        ) else {
+            return;
+        };
+        let dx = cx1 - cx0;
+        let dy = cy1 - cy0;
+        let steps = (dx.abs().max(dy.abs()).ceil().max(1.0) as usize).min(8192);
         for i in 0..=steps {
             let t = i as f64 / steps as f64;
-            let px = (x0 + dx * t).round() as i32;
-            let py = (y0 + dy * t).round() as i32;
-            self.fill_circle(px, py, radius.max(1), c);
+            let px = (cx0 + dx * t).round() as i32;
+            let py = (cy0 + dy * t).round() as i32;
+            self.fill_circle(px, py, r, c);
         }
     }
 
     pub fn draw_arrow(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, c: [u8; 4]) {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return;
+        }
         self.draw_line_thick(x0, y0, x1, y1, 2, c);
         let angle = (y1 - y0).atan2(x1 - x0);
         let head_len = 14.0;
@@ -210,6 +294,57 @@ impl OverlayCanvas {
     }
 }
 
+/// Liang-Barsky segment clipping against `[xmin, xmax] x [ymin, ymax]`.
+#[allow(clippy::too_many_arguments)]
+fn clip_segment_to_rect(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    xmin: f64,
+    ymin: f64,
+    xmax: f64,
+    ymax: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, x0 - xmin),
+        (dx, xmax - x0),
+        (-dy, y0 - ymin),
+        (dy, ymax - y0),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
+}
+
 /// Computes the virtual-desktop bounding box and renders all annotations into a single premultiplied-BGRA canvas.
 pub fn render_annotations(items: &[ResolvedAnnotation]) -> Option<(i32, i32, OverlayCanvas)> {
     if items.is_empty() {
@@ -220,29 +355,60 @@ pub fn render_annotations(items: &[ResolvedAnnotation]) -> Option<(i32, i32, Ove
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
+    let mut any_valid = false;
     for it in items {
+        if !it.rect.x.is_finite()
+            || !it.rect.y.is_finite()
+            || !it.rect.width.is_finite()
+            || !it.rect.height.is_finite()
+        {
+            continue;
+        }
+        any_valid = true;
         min_x = min_x.min(it.rect.x);
         min_y = min_y.min(it.rect.y);
         max_x = max_x.max(it.rect.x + it.rect.width);
         max_y = max_y.max(it.rect.y + it.rect.height);
         if let Some((tx, ty)) = it.to_point {
-            min_x = min_x.min(tx);
-            min_y = min_y.min(ty);
-            max_x = max_x.max(tx);
-            max_y = max_y.max(ty);
+            if tx.is_finite() && ty.is_finite() {
+                min_x = min_x.min(tx);
+                min_y = min_y.min(ty);
+                max_x = max_x.max(tx);
+                max_y = max_y.max(ty);
+            }
         }
     }
-    let ox = (min_x - pad).floor() as i32;
-    let oy = (min_y - pad).floor() as i32;
-    let w = ((max_x - min_x + pad * 2.0 + 260.0).ceil() as i32).clamp(64, 4096) as u32;
-    let h = ((max_y - min_y + pad * 2.0 + 64.0).ceil() as i32).clamp(64, 4096) as u32;
+    if !any_valid {
+        return None;
+    }
+    let ox = ((min_x - pad).floor() as i64).clamp(i32::MIN as i64 / 2, i32::MAX as i64 / 2) as i32;
+    let oy = ((min_y - pad).floor() as i64).clamp(i32::MIN as i64 / 2, i32::MAX as i64 / 2) as i32;
+    let span_w = (max_x - min_x + pad * 2.0 + 260.0).ceil();
+    let span_h = (max_y - min_y + pad * 2.0 + 64.0).ceil();
+    let w = if span_w.is_finite() {
+        (span_w as i64).clamp(64, 4096) as u32
+    } else {
+        4096
+    };
+    let h = if span_h.is_finite() {
+        (span_h as i64).clamp(64, 4096) as u32
+    } else {
+        4096
+    };
     let mut canvas = OverlayCanvas::new(w, h);
 
     for it in items {
+        if !it.rect.x.is_finite()
+            || !it.rect.y.is_finite()
+            || !it.rect.width.is_finite()
+            || !it.rect.height.is_finite()
+        {
+            continue;
+        }
         let lx = it.rect.x - ox as f64;
         let ly = it.rect.y - oy as f64;
-        let lw = it.rect.width.max(12.0);
-        let lh = it.rect.height.max(12.0);
+        let lw = it.rect.width.clamp(12.0, 16384.0);
+        let lh = it.rect.height.clamp(12.0, 16384.0);
         let fill = [it.color[0], it.color[1], it.color[2], 42];
         match it.shape {
             AnnotationShape::Box => {
@@ -253,7 +419,10 @@ pub fn render_annotations(items: &[ResolvedAnnotation]) -> Option<(i32, i32, Ove
                 canvas.stroke_ellipse(lx + lw / 2.0, ly + lh / 2.0, lw / 2.0, lh / 2.0, 3.0, it.color);
             }
             AnnotationShape::Arrow => {
-                let (tx, ty) = it.to_point.unwrap_or((it.rect.x + lw / 2.0, it.rect.y + lh / 2.0));
+                let (tx, ty) = it
+                    .to_point
+                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                    .unwrap_or((it.rect.x + lw / 2.0, it.rect.y + lh / 2.0));
                 canvas.draw_arrow(lx, ly, tx - ox as f64, ty - oy as f64, it.color);
             }
             AnnotationShape::Badge => {
@@ -262,16 +431,16 @@ pub fn render_annotations(items: &[ResolvedAnnotation]) -> Option<(i32, i32, Ove
         }
         if let Some(step) = it.step {
             let bx = lx.round() as i32;
-            let by = (ly.round() as i32 - 10).max(14);
+            let by = (ly.round() as i32).saturating_sub(10).max(14);
             canvas.fill_circle(bx, by, 13, it.color);
             let txt = step.min(99).to_string();
-            let tx = bx - (txt.len() as i32 * 5) / 2;
-            canvas.draw_text_5x7(tx, by - 7, &txt, 2, [20, 20, 20, 255]);
+            let tx = bx.saturating_sub((txt.len() as i32 * 5) / 2);
+            canvas.draw_text_5x7(tx, by.saturating_sub(7), &txt, 2, [20, 20, 20, 255]);
         }
         if let Some(ref lbl) = it.label {
             if !lbl.trim().is_empty() {
-                let pill_x = lx.round() as i32 + if it.step.is_some() { 18 } else { 0 };
-                let pill_y = (ly.round() as i32 - 28).max(4);
+                let pill_x = (lx.round() as i32).saturating_add(if it.step.is_some() { 18 } else { 0 });
+                let pill_y = (ly.round() as i32).saturating_sub(28).max(4);
                 canvas.draw_pill_label(pill_x, pill_y, lbl, it.color);
             }
         }
@@ -363,5 +532,38 @@ mod tests {
         ];
         let (_ox, _oy, canvas) = render_annotations(&items).unwrap();
         assert!(canvas.bgra.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn parse_color_bgra_handles_non_ascii_utf8_without_panicking() {
+        let amber = parse_color_bgra(Some("amber"));
+        // 6-byte and 8-byte multi-byte UTF-8 after '#' must not slice mid-char.
+        assert_eq!(parse_color_bgra(Some("#你好")), amber);
+        assert_eq!(parse_color_bgra(Some("#🚀✨")), amber);
+        assert_eq!(parse_color_bgra(Some("#FF0044")), [0x44, 0x00, 0xFF, 235]);
+        assert_eq!(parse_color_bgra(Some("#FF004480")), [0x44, 0x00, 0xFF, 0x80]);
+    }
+
+    #[test]
+    fn extreme_and_non_finite_geometry_does_not_hang_or_overflow() {
+        let mut canvas = OverlayCanvas::new(128, 128);
+        canvas.fill_rect(i32::MAX - 5, i32::MAX - 5, 100, 100, [255, 255, 255, 255]);
+        canvas.stroke_rect(i32::MAX - 5, i32::MAX - 5, 100, 100, 3, [255, 255, 255, 255]);
+        canvas.stroke_ellipse(1e9, 1e9, 1e9, 1e9, 3.0, [0, 255, 0, 255]);
+        canvas.stroke_ellipse(64.0, 64.0, 1e9, 1e9, 3.0, [0, 255, 0, 255]);
+        canvas.draw_line_thick(10.0, 10.0, 1e12, 1e12, 2, [255, 0, 0, 255]);
+        canvas.draw_arrow(10.0, 10.0, 1e12, 1e12, [255, 0, 0, 255]);
+        canvas.draw_line_thick(f64::NAN, 0.0, f64::INFINITY, 10.0, 2, [255, 0, 0, 255]);
+
+        let items = vec![ResolvedAnnotation {
+            shape: AnnotationShape::Arrow,
+            rect: Rect { x: 10.0, y: 10.0, width: 20.0, height: 20.0 },
+            to_point: Some((1e12, 1e12)),
+            label: Some("Far".into()),
+            step: Some(1),
+            color: parse_color_bgra(Some("red")),
+        }];
+        let (_ox, _oy, rendered) = render_annotations(&items).unwrap();
+        assert!(rendered.width <= 4096 && rendered.height <= 4096);
     }
 }

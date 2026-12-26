@@ -25,6 +25,7 @@ pub trait DesktopBackend: Send + Sync {
     fn query_elements(
         &self,
         params: &QueryParams,
+        cfg: &DesktopConfig,
         session: &SessionStore,
     ) -> Result<QueryResult, DesktopError>;
     fn click(
@@ -271,40 +272,66 @@ pub fn resolve_annotation_bounds(
     }
     let raw_x = item.x.unwrap_or(0.0);
     let raw_y = item.y.unwrap_or(0.0);
-    let w = item.width.unwrap_or(40.0).max(1.0);
-    let h = item.height.unwrap_or(24.0).max(1.0);
-    let (sx, sy) = match item.coord_space {
-        CoordSpace::Screen => (raw_x, raw_y),
-        CoordSpace::Window => (window_bounds.x + raw_x, window_bounds.y + raw_y),
+    let raw_w = item.width.unwrap_or(40.0).max(1.0);
+    let raw_h = item.height.unwrap_or(24.0).max(1.0);
+    let (sx, sy, w, h) = match item.coord_space {
+        CoordSpace::Screen => (raw_x, raw_y, raw_w, raw_h),
+        CoordSpace::Window => (window_bounds.x + raw_x, window_bounds.y + raw_y, raw_w, raw_h),
         CoordSpace::Normalized => (
-            window_bounds.x + raw_x * window_bounds.width,
-            window_bounds.y + raw_y * window_bounds.height,
+            window_bounds.x + (raw_x / 1000.0) * window_bounds.width,
+            window_bounds.y + (raw_y / 1000.0) * window_bounds.height,
+            (raw_w / 1000.0) * window_bounds.width,
+            (raw_h / 1000.0) * window_bounds.height,
         ),
         CoordSpace::Screenshot => {
             if let Some(sid) = item.screenshot_id.as_deref() {
                 if let Some(ss) = session.get_screenshot(sid) {
                     if let Some(meta) = ss.image_meta.as_ref() {
+                        let scx = meta.scale_x.max(0.01);
+                        let scy = meta.scale_y.max(0.01);
                         (
-                            window_bounds.x + meta.offset_x + raw_x * meta.scale_x,
-                            window_bounds.y + meta.offset_y + raw_y * meta.scale_y,
+                            window_bounds.x + meta.offset_x + raw_x * scx,
+                            window_bounds.y + meta.offset_y + raw_y * scy,
+                            raw_w * scx,
+                            raw_h * scy,
                         )
                     } else {
-                        (window_bounds.x + raw_x, window_bounds.y + raw_y)
+                        (window_bounds.x + raw_x, window_bounds.y + raw_y, raw_w, raw_h)
                     }
                 } else {
-                    (window_bounds.x + raw_x, window_bounds.y + raw_y)
+                    (window_bounds.x + raw_x, window_bounds.y + raw_y, raw_w, raw_h)
                 }
             } else {
-                (window_bounds.x + raw_x, window_bounds.y + raw_y)
+                (window_bounds.x + raw_x, window_bounds.y + raw_y, raw_w, raw_h)
             }
         }
     };
     Ok(Rect {
         x: sx,
         y: sy,
-        width: w,
-        height: h,
+        width: w.max(1.0),
+        height: h.max(1.0),
     })
+}
+
+/// Splits `text` into UTF-16 code-unit chunks of at most `max_units` (minimum 2) without ever
+/// splitting a UTF-16 surrogate pair across chunk boundaries.
+pub fn chunk_utf16_no_surrogate_split(text: &str, max_units: usize) -> Vec<Vec<u16>> {
+    let limit = max_units.max(2);
+    let mut chunks = Vec::new();
+    let mut cur = Vec::with_capacity(limit);
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        if !cur.is_empty() && cur.len() + units.len() > limit {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.extend_from_slice(units);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
 }
 
 #[cfg(test)]
@@ -403,5 +430,103 @@ mod tests {
         assert!(x11_msg.contains("xsel"));
         let wl_msg = linux_clipboard_missing_message(true, false, &["wl-paste"]);
         assert!(wl_msg.contains("wl-clipboard"));
+    }
+
+    #[test]
+    fn resolve_annotation_bounds_scales_normalized_and_screenshot_spaces() {
+        let store = SessionStore::new();
+        let wb = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 1000.0,
+            height: 500.0,
+        };
+        let norm_item = AnnotationItem {
+            app: None,
+            window_id: None,
+            element_index: None,
+            element_id: None,
+            shape: crate::overlay_render::AnnotationShape::Box,
+            label: None,
+            color: None,
+            step: None,
+            x: Some(500.0),
+            y: Some(200.0),
+            width: Some(100.0),
+            height: Some(200.0),
+            to_x: None,
+            to_y: None,
+            coord_space: CoordSpace::Normalized,
+            screenshot_id: None,
+        };
+        let nr = resolve_annotation_bounds(&norm_item, wb, &store).unwrap();
+        assert!((nr.x - 600.0).abs() < 1e-6);
+        assert!((nr.y - 150.0).abs() < 1e-6);
+        assert!((nr.width - 100.0).abs() < 1e-6);
+        assert!((nr.height - 100.0).abs() < 1e-6);
+
+        store.put(crate::session::CachedAppState {
+            app_key: "app".into(),
+            app_name: "app".into(),
+            pid: 1,
+            window_id: 1,
+            window_bounds: wb,
+            image_meta: Some(std::sync::Arc::new(crate::model::ImageMeta {
+                width: 500,
+                height: 250,
+                scale_x: 2.0,
+                scale_y: 2.0,
+                offset_x: 10.0,
+                offset_y: 20.0,
+                raw_bytes: 100,
+                budget_scaled: false,
+                max_image_bytes: 110_000,
+                screenshot_id: "ss-scale".into(),
+                is_region: false,
+                mime_type: "image/jpeg".into(),
+                image_hash: String::new(),
+                changed_regions: vec![],
+                changed_ratio: None,
+                patch_grid: vec![],
+            })),
+            elements: std::sync::Arc::new(vec![]),
+            tree_hash: 0,
+            ax_valid: true,
+            updated_at: std::time::Instant::now(),
+            process_start_time: None,
+            last_unverified_action_sig: None,
+        });
+        let ss_item = AnnotationItem {
+            x: Some(50.0),
+            y: Some(25.0),
+            width: Some(40.0),
+            height: Some(30.0),
+            coord_space: CoordSpace::Screenshot,
+            screenshot_id: Some("ss-scale".into()),
+            ..norm_item
+        };
+        let sr = resolve_annotation_bounds(&ss_item, wb, &store).unwrap();
+        assert!((sr.x - 210.0).abs() < 1e-6);
+        assert!((sr.y - 120.0).abs() < 1e-6);
+        assert!((sr.width - 80.0).abs() < 1e-6);
+        assert!((sr.height - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chunk_utf16_never_splits_surrogate_pairs() {
+        // 19 ASCII units + 1 emoji (2 UTF-16 units) = 21 units total
+        let s = format!("{}🚀end", "a".repeat(19));
+        let chunks = chunk_utf16_no_surrogate_split(&s, 20);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 19);
+        assert_eq!(chunks[1].len(), 5);
+        for c in &chunks {
+            assert!(String::from_utf16(c).is_ok(), "surrogate pair was split!");
+        }
+        let rejoined: String = chunks
+            .iter()
+            .map(|c| String::from_utf16(c).unwrap())
+            .collect();
+        assert_eq!(rejoined, s);
     }
 }

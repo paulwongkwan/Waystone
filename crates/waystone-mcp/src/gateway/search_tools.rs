@@ -32,6 +32,9 @@ impl McpGateway {
         limit: usize,
         schema_format: SchemaFormat,
     ) -> Result<Value> {
+        self.metrics
+            .search_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let enabled = self.enabled_plugin_ids();
         if query.trim().is_empty() && plugin_filter.is_none() {
             anyhow::bail!(
@@ -287,10 +290,10 @@ pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
                 }
             }),
             annotations: Some(ToolAnnotations {
-                read_only_hint: Some(true),
+                read_only_hint: Some(false),
                 destructive_hint: Some(false),
-                idempotent_hint: Some(true),
-                open_world_hint: Some(false),
+                idempotent_hint: Some(false),
+                open_world_hint: Some(true),
             }),
             updated_at: ts.clone(),
         },

@@ -41,10 +41,16 @@ impl ImageFormat {
     }
 }
 
+fn checked_rgba_len(w: u32, h: u32) -> Option<usize> {
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+}
+
 /// Computes a 64-bit horizontal gradient perceptual dHash (16-char hex) from an RGBA buffer
 /// using area-averaged 9x8 tiles to avoid single-pixel aliasing.
 pub fn compute_dhash_hex(rgba: &[u8], w: u32, h: u32) -> String {
-    if w < 9 || h < 8 || rgba.len() < (w as usize) * (h as usize) * 4 {
+    if w < 9 || h < 8 || checked_rgba_len(w, h).is_none_or(|need| rgba.len() < need) {
         return String::new();
     }
     let mut luma = [[0u16; 9]; 8];
@@ -89,12 +95,15 @@ pub fn compute_dhash_hex(rgba: &[u8], w: u32, h: u32) -> String {
     format!("{bits:016x}")
 }
 
-/// Paints solid black rectangles over password/sensitive fields in an RGBA8 buffer.
+/// Paints solid black rectangles over password/sensitive fields in an RGBA8/BGRA8 buffer.
 pub fn mask_password_rects(rgba: &mut [u8], w: u32, h: u32, rects: &[Rect]) {
-    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+    if w == 0 || h == 0 || checked_rgba_len(w, h).is_none_or(|need| rgba.len() < need) {
         return;
     }
     for r in rects {
+        if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+            continue;
+        }
         let x0 = (r.x.floor() as i64).clamp(0, w as i64) as usize;
         let y0 = (r.y.floor() as i64).clamp(0, h as i64) as usize;
         let x1 = ((r.x + r.width).ceil() as i64).clamp(0, w as i64) as usize;
@@ -109,6 +118,45 @@ pub fn mask_password_rects(rgba: &mut [u8], w: u32, h: u32, rects: &[Rect]) {
             }
         }
     }
+}
+
+/// Computes a window-local bounding box covering `changed_regions` (with margin) suitable for `diff_crop`.
+pub fn compute_diff_crop_rect(
+    changed_regions: &[Rect],
+    meta: &ImageMeta,
+    full_w: u32,
+    full_h: u32,
+) -> Option<Rect> {
+    if changed_regions.is_empty() || full_w < MIN_SCREENSHOT_DIM || full_h < MIN_SCREENSHOT_DIM {
+        return None;
+    }
+    let sx = meta.scale_x.max(0.01);
+    let sy = meta.scale_y.max(0.01);
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for r in changed_regions {
+        let rx0 = meta.offset_x + r.x * sx;
+        let ry0 = meta.offset_y + r.y * sy;
+        let rx1 = meta.offset_x + (r.x + r.width) * sx;
+        let ry1 = meta.offset_y + (r.y + r.height) * sy;
+        min_x = min_x.min(rx0);
+        min_y = min_y.min(ry0);
+        max_x = max_x.max(rx1);
+        max_y = max_y.max(ry1);
+    }
+    let pad = 16.0;
+    let x0 = (min_x - pad).floor().clamp(0.0, full_w as f64);
+    let y0 = (min_y - pad).floor().clamp(0.0, full_h as f64);
+    let x1 = (max_x + pad).ceil().clamp(0.0, full_w as f64);
+    let y1 = (max_y + pad).ceil().clamp(0.0, full_h as f64);
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    if w < MIN_SCREENSHOT_DIM as f64 || h < MIN_SCREENSHOT_DIM as f64 {
+        return None;
+    }
+    Some(Rect { x: x0, y: y0, width: w, height: h })
 }
 
 /// Compares two 16x16 luma grids and returns `(changed_regions_in_image_coords, changed_ratio)`.
@@ -145,7 +193,7 @@ pub fn compute_changed_regions(
 
 /// Computes a 256-byte (16x16) mean-luma grid from an RGBA buffer for fast TOCTOU patch checks.
 pub fn compute_luma_grid_16x16(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
-    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+    if w == 0 || h == 0 || checked_rgba_len(w, h).is_none_or(|need| rgba.len() < need) {
         return Vec::new();
     }
     let mut grid = Vec::with_capacity(256);
@@ -326,27 +374,47 @@ fn crop_swizzle_downscale_to_rgba(
 /// Fast integer bilinear downscaler for RGBA buffers.
 /// Returns `(pixels, out_w, out_h)` without copying if no downscaling is needed.
 pub fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_edge: u32) -> (Vec<u8>, u32, u32) {
-    if max_edge == 0 || src_w.max(src_h) <= max_edge || src_w == 0 || src_h == 0 {
+    if max_edge == 0
+        || src_w.max(src_h) <= max_edge
+        || src_w == 0
+        || src_h == 0
+        || checked_rgba_len(src_w, src_h).is_none_or(|need| src.len() < need)
+    {
         return (src, src_w, src_h);
     }
     crop_swizzle_downscale_to_rgba(&src, src_w, src_h, 0, 0, src_w, src_h, max_edge, false)
 }
 
 pub fn encode_png_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        anyhow::bail!("Cannot encode empty PNG ({width}x{height})");
+    }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow::anyhow!("PNG dimensions overflow ({width}x{height})"))?;
+    let expected_rgba = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("PNG buffer size overflow ({width}x{height})"))?;
+    if rgba.len() < expected_rgba {
+        anyhow::bail!(
+            "RGBA buffer too small for {width}x{height} PNG: got {} bytes, need {expected_rgba}",
+            rgba.len()
+        );
+    }
     // Strip constant opaque alpha and encode 3-byte RGB for ~25% smaller payloads & faster deflate.
-    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in rgba.as_chunks::<4>().0 {
+    let mut rgb = Vec::with_capacity(pixel_count.saturating_mul(3));
+    for px in rgba[..expected_rgba].as_chunks::<4>().0 {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);
     }
-    let mut png_bytes = Vec::with_capacity((width as usize * height as usize) / 4);
+    let mut png_bytes = Vec::with_capacity(pixel_count / 4);
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::FilterType::Sub);
+        encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&rgb)?;
     }
@@ -358,7 +426,34 @@ pub fn encode_png_base64(rgba: &[u8], width: u32, height: u32) -> Result<String>
 }
 
 pub fn encode_jpeg_bytes(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
-    Ok(crate::jpeg_enc::encode_rgba_to_jpeg(rgba, width, height, quality))
+    crate::jpeg_enc::encode_rgba_to_jpeg(rgba, width, height, quality)
+}
+
+/// Encodes an RGBA8 buffer preserving its alpha channel (used for transparent overlays).
+#[allow(dead_code)]
+pub fn encode_rgba_png_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        anyhow::bail!("Cannot encode empty PNG ({width}x{height})");
+    }
+    let expected_rgba = checked_rgba_len(width, height)
+        .ok_or_else(|| anyhow::anyhow!("PNG dimensions overflow ({width}x{height})"))?;
+    if rgba.len() < expected_rgba {
+        anyhow::bail!(
+            "RGBA buffer too small for {width}x{height} PNG: got {} bytes, need {expected_rgba}",
+            rgba.len()
+        );
+    }
+    let mut png_bytes = Vec::with_capacity(expected_rgba / 8);
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba[..expected_rgba])?;
+    }
+    Ok(png_bytes)
 }
 
 /// Validates dimensions, optionally crops a window-local region, converts BGRA -> RGBA,
@@ -424,7 +519,8 @@ pub fn capture_slice_to_encoded_image(
     if src_w < MIN_SCREENSHOT_DIM || src_h < MIN_SCREENSHOT_DIM || area < MIN_SCREENSHOT_AREA {
         bail!("Screenshot or crop region is too small ({src_w}x{src_h}; minimum {MIN_SCREENSHOT_DIM}x{MIN_SCREENSHOT_DIM} and area >= {MIN_SCREENSHOT_AREA} px)");
     }
-    let expected = (src_w as usize) * (src_h as usize) * 4;
+    let expected = checked_rgba_len(src_w, src_h)
+        .ok_or_else(|| anyhow::anyhow!("Screenshot dimensions overflow ({src_w}x{src_h})"))?;
     if pixels.len() < expected {
         bail!(
             "Screenshot buffer too small: got {} bytes, expected {expected}",
@@ -660,5 +756,52 @@ mod tests {
         let grid = compute_luma_grid_16x16(&a, 64, 64);
         assert!(patch_cell_matches(&grid, 0.25, 0.25, 22, 24));
         assert!(!patch_cell_matches(&grid, 0.25, 0.25, 240, 24));
+    }
+
+    #[test]
+    fn mask_password_rects_and_diff_crop_work_safely() {
+        let mut buf = vec![200u8; 32 * 32 * 4];
+        mask_password_rects(
+            &mut buf,
+            32,
+            32,
+            &[
+                Rect { x: 4.0, y: 4.0, width: 8.0, height: 8.0 },
+                Rect { x: f64::NAN, y: 0.0, width: 10.0, height: 10.0 },
+            ],
+        );
+        let inside = (6 * 32 + 6) * 4;
+        assert_eq!(&buf[inside..inside + 4], &[0, 0, 0, 255]);
+        let outside = (2 * 32 + 2) * 4;
+        assert_eq!(buf[outside], 200);
+
+        let meta = ImageMeta {
+            width: 640,
+            height: 360,
+            scale_x: 2.0,
+            scale_y: 2.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            raw_bytes: 0,
+            budget_scaled: false,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            screenshot_id: "ss-1".into(),
+            is_region: false,
+            mime_type: "image/jpeg".into(),
+            image_hash: String::new(),
+            changed_regions: vec![],
+            changed_ratio: None,
+            patch_grid: vec![],
+        };
+        let crop = compute_diff_crop_rect(
+            &[Rect { x: 40.0, y: 20.0, width: 40.0, height: 22.0 }],
+            &meta,
+            1280,
+            720,
+        )
+        .unwrap();
+        assert_eq!(crop.x, 64.0);
+        assert_eq!(crop.y, 24.0);
+        assert!(crop.width >= 80.0 && crop.height >= 44.0);
     }
 }

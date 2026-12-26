@@ -27,19 +27,27 @@ fn main() -> Result<()> {
         );
     }
     let args: Vec<String> = std::env::args().collect();
-    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("gui");
-    let port_override = args
-        .iter()
-        .position(|a| a == "--port")
-        .and_then(|pos| args.get(pos + 1))
-        .and_then(|s| s.parse::<u16>().ok());
-
-    if matches!(
-        mode,
-        "--help" | "-h" | "help" | "--version" | "-V" | "version" | "status" | "doctor" | "export-diagnostics" | "sync-routers"
-    ) {
+    if args.get(1).is_some_and(|m| {
+        matches!(
+            m.as_str(),
+            "--help"
+                | "-h"
+                | "help"
+                | "--version"
+                | "-V"
+                | "version"
+                | "status"
+                | "doctor"
+                | "export-diagnostics"
+                | "sync-routers"
+        )
+    }) {
         attach_parent_console();
     }
+
+    let cli = parse_cli_args(&args)?;
+    let mode = cli.mode.as_str();
+    let port_override = cli.port_override;
 
     if matches!(mode, "--help" | "-h" | "help") {
         print_cli_help();
@@ -56,8 +64,7 @@ fn main() -> Result<()> {
         return gui::doctor::run_cli_doctor(port_override);
     }
     if mode == "export-diagnostics" {
-        let out_arg = args.get(2).map(std::path::PathBuf::from);
-        return gui::doctor::run_cli_export_diagnostics(out_arg);
+        return gui::doctor::run_cli_export_diagnostics(cli.export_out, port_override);
     }
 
     if mode == "stdio" {
@@ -105,11 +112,17 @@ fn main() -> Result<()> {
     let db = Database::open_default()?;
     let vault = SecretVault::open_default()?;
     let _ = sync_skill_directories(&db, &config.watched_skill_dirs);
-    let _ = db.apply_skill_overrides(&config.skill_overrides);
     let startup_links = config.linked_skill_urls.clone();
 
     let watched_dirs = config.watched_skill_dirs.clone();
     let gateway = McpGateway::new(db, config, vault)?;
+    {
+        let cfg = gateway.config_snapshot();
+        let enabled_ids = gateway.enabled_plugin_ids();
+        let _ = gateway
+            .db()
+            .apply_skill_overrides_for_enabled_plugins(&cfg.skill_overrides, &enabled_ids);
+    }
 
     // One-time migration: nothing is enabled unless the user enabled it.
     {
@@ -269,12 +282,15 @@ fn main() -> Result<()> {
     let handles = match handles {
         Ok(h) => h,
         Err(err) => {
-            platform::show_fatal_error(
-                "Waystone could not start",
-                &format!(
-                    "Waystone could not listen on 127.0.0.1:{port}.\n\n{err}\n\nAnother program is probably using this port. Close it, or start Waystone with --port <number> / change the port in config.toml."
-                ),
+            let msg = format!(
+                "Waystone could not listen on 127.0.0.1:{port}.\n\n{err}\n\nAnother program is probably using this port. Close it, or start Waystone with --port <number> / change the port in config.toml."
             );
+            if mode == "daemon" {
+                tracing::error!("{msg}");
+                eprintln!("{msg}");
+            } else {
+                platform::show_fatal_error("Waystone could not start", &msg);
+            }
             return Err(err);
         }
     };
@@ -312,7 +328,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let start_minimized = cli.start_minimized;
     let show_rx = handles.show_events.subscribe();
     let oauth_rx = handles.oauth_events.subscribe();
     let res = gui::run_gui(
@@ -379,6 +395,68 @@ fn run_cli_status(port_override: Option<u16>) -> Result<()> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedCliArgs {
+    mode: String,
+    port_override: Option<u16>,
+    export_out: Option<std::path::PathBuf>,
+    start_minimized: bool,
+}
+
+fn parse_port_value(raw: &str) -> Result<u16> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u16>() {
+        Ok(p) if p >= 1 => Ok(p),
+        _ => anyhow::bail!("Invalid --port value '{raw}': expected an integer between 1 and 65535"),
+    }
+}
+
+fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs> {
+    let mut mode: Option<String> = None;
+    let mut port_override: Option<u16> = None;
+    let mut export_out: Option<std::path::PathBuf> = None;
+    let mut start_minimized = false;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--port" {
+            let Some(val) = args.get(i + 1) else {
+                anyhow::bail!("Missing value for --port (expected an integer between 1 and 65535)");
+            };
+            port_override = Some(parse_port_value(val)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--port=") {
+            port_override = Some(parse_port_value(val)?);
+            i += 1;
+            continue;
+        }
+        if arg == "--minimized" {
+            start_minimized = true;
+            i += 1;
+            continue;
+        }
+        if mode.is_none() {
+            mode = Some(arg.clone());
+        } else if mode.as_deref() == Some("export-diagnostics")
+            && export_out.is_none()
+            && !arg.starts_with('-')
+        {
+            export_out = Some(std::path::PathBuf::from(arg));
+        }
+        i += 1;
+    }
+
+    Ok(ParsedCliArgs {
+        mode: mode.unwrap_or_else(|| "gui".to_string()),
+        port_override,
+        export_out,
+        start_minimized,
+    })
+}
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -388,35 +466,69 @@ fn install_panic_hook() {
             let name = thread.name().unwrap_or("unnamed");
             let line = format!("[{ts}] thread={name} {info}");
             logging::append_crash_log(&line);
-
-            let log_path = waystone_core::waystone_data_dir().join("crash.log");
-            if let Ok(meta) = std::fs::metadata(&log_path) {
-                if meta.len() > 64 * 1024 {
-                    let _ = std::fs::write(&log_path, "");
-                }
-            }
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "{line}");
-            }
-            let daily_dir = logging::logs_dir();
-            let _ = std::fs::create_dir_all(&daily_dir);
-            let daily_path = daily_dir.join(logging::log_file_name(chrono::Local::now().date_naive()));
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&daily_path)
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "[{ts}] PANIC thread={name} {info}");
-            }
         }
         default_hook(info);
     }));
+}
+
+async fn try_activate_existing_instance_async(port: u16, auth_token: Option<&str>) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(600))
+        .build()
+    else {
+        return false;
+    };
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let Ok(resp) = client.get(&health_url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(health_json) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    if health_json.get("name").and_then(|v| v.as_str()) != Some("Waystone") {
+        return false;
+    }
+
+    let show_url = format!("http://127.0.0.1:{port}/app/show");
+    let mut show_req = client.post(&show_url);
+    if let Some(tok) = auth_token {
+        show_req = show_req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let Ok(resp) = show_req.send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    let headless = body
+        .get("headless")
+        .and_then(|h| h.as_bool())
+        .unwrap_or(false);
+    if headless {
+        // A windowless daemon owns the port: stop it and start the real app.
+        let down = format!("http://127.0.0.1:{port}/app/shutdown");
+        let mut down_req = client.post(&down);
+        if let Some(tok) = auth_token {
+            down_req = down_req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let _ = down_req.send().await;
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if client.get(&health_url).send().await.is_err() {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn try_activate_existing_instance(port: u16) -> bool {
@@ -427,43 +539,129 @@ fn try_activate_existing_instance(port: u16) -> bool {
         Ok(r) => r,
         Err(_) => return false,
     };
-    rt.block_on(async move {
-        let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_millis(400))
-            .build()
-        else {
-            return false;
-        };
-        let health_url = format!("http://127.0.0.1:{port}/health");
-        let Ok(resp) = client.get(&health_url).send().await else {
-            return false;
-        };
-        if !resp.status().is_success() {
-            return false;
-        }
-        let show_url = format!("http://127.0.0.1:{port}/app/show");
-        match client.post(&show_url).send().await {
-            Ok(resp) => {
-                let headless = resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("headless").and_then(|h| h.as_bool()))
-                    .unwrap_or(false);
-                if headless {
-                    // A windowless daemon owns the port: stop it and start the real app.
-                    let down = format!("http://127.0.0.1:{port}/app/shutdown");
-                    let _ = client.post(&down).send().await;
-                    for _ in 0..25 {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        if client.get(&health_url).send().await.is_err() {
-                            return false;
-                        }
-                    }
-                }
-                true
+    let auth_token = std::env::var("WAYSTONE_LOCAL_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    rt.block_on(try_activate_existing_instance_async(
+        port,
+        auth_token.as_deref(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_validates_port_and_export_diagnostics_flags() {
+        let p = parse_cli_args(&svec(&["waystone", "export-diagnostics", "--port", "19000"])).unwrap();
+        assert_eq!(p.mode, "export-diagnostics");
+        assert_eq!(p.port_override, Some(19000));
+        assert_eq!(p.export_out, None);
+
+        let p2 = parse_cli_args(&svec(&[
+            "waystone",
+            "export-diagnostics",
+            "--port=19001",
+            "diag.zip",
+        ]))
+        .unwrap();
+        assert_eq!(p2.port_override, Some(19001));
+        assert_eq!(p2.export_out, Some(std::path::PathBuf::from("diag.zip")));
+
+        let p3 = parse_cli_args(&svec(&["waystone", "--minimized", "--port=18999"])).unwrap();
+        assert_eq!(p3.mode, "gui");
+        assert_eq!(p3.port_override, Some(18999));
+        assert!(p3.start_minimized);
+
+        assert!(parse_cli_args(&svec(&["waystone", "--port", "0"])).is_err());
+        assert!(parse_cli_args(&svec(&["waystone", "--port", "abc"])).is_err());
+        assert!(parse_cli_args(&svec(&["waystone", "--port"])).is_err());
+        assert!(parse_cli_args(&svec(&["waystone", "--port=99999"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn try_activate_existing_instance_verifies_waystone_health_and_show_ok() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Non-Waystone /health -> returns false
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = l1.local_addr().unwrap().port();
+        let t1 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = l1.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"name":"OtherApp"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
             }
-            Err(_) => true,
-        }
-    })
+        });
+        assert!(!try_activate_existing_instance_async(port1, None).await);
+        t1.await.unwrap();
+
+        // 2. Waystone /health OK, but /app/show returns 401 -> returns false (never silently exits 0!)
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        let t2 = tokio::spawn(async move {
+            for (status, body) in [
+                ("200 OK", r#"{"status":"ok","name":"Waystone"}"#),
+                ("401 Unauthorized", "Unauthorized"),
+            ] {
+                if let Ok((mut s, _)) = l2.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        assert!(!try_activate_existing_instance_async(port2, None).await);
+        t2.await.unwrap();
+
+        // 3. Waystone /health OK + /app/show checks Bearer token and returns {"ok": true} -> returns true
+        let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port3 = l3.local_addr().unwrap().port();
+        let t3 = tokio::spawn(async move {
+            let mut saw_auth = false;
+            for step in 0..2 {
+                if let Ok((mut s, _)) = l3.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if step == 1 && req.contains("Bearer tok123") {
+                        saw_auth = true;
+                    }
+                    let body = if step == 0 {
+                        r#"{"status":"ok","name":"Waystone"}"#
+                    } else if saw_auth {
+                        r#"{"ok":true}"#
+                    } else {
+                        r#"{"ok":false}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            }
+            saw_auth
+        });
+        assert!(try_activate_existing_instance_async(port3, Some("tok123")).await);
+        assert!(t3.await.unwrap());
+    }
 }

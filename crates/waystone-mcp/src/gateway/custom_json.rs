@@ -29,6 +29,7 @@ impl McpGateway {
         if id.is_empty() || name.is_empty() {
             anyhow::bail!("Custom MCP plugin `id` and `name` cannot be empty");
         }
+        validate_custom_plugin_id(&id)?;
 
         match &manifest.runtime {
             PluginRuntime::Stdio { command, .. } if command.trim().is_empty() => {
@@ -41,34 +42,34 @@ impl McpGateway {
             _ => {}
         }
 
-        if let Some(existing) = self.all_manifests().into_iter().find(|m| {
-            m.id.eq_ignore_ascii_case(&id)
-                || m.name.eq_ignore_ascii_case(&name)
-                || m.id.eq_ignore_ascii_case(&name)
-                || m.name.eq_ignore_ascii_case(&id)
-        }) {
-            anyhow::bail!(
-                "Plugin `{}` (id: `{}`) already exists in Waystone; refusing to add duplicate custom MCP. To attach the existing plugin, call `add_tool` with only `name`, or remove a custom plugin first with `remove_tool` (`delete_custom: true`).",
-                existing.name,
-                existing.id
-            );
-        }
+        let mut normalized = manifest;
+        normalized.id = id.clone();
+        normalized.name = name.clone();
+        normalized.custom = true;
+
+        self.try_update_config(|cfg| {
+            if let Some(existing) = self.all_manifests_from_cfg(cfg).into_iter().find(|m| {
+                m.id.eq_ignore_ascii_case(&id)
+                    || m.name.eq_ignore_ascii_case(&name)
+                    || m.id.eq_ignore_ascii_case(&name)
+                    || m.name.eq_ignore_ascii_case(&id)
+            }) {
+                anyhow::bail!(
+                    "Plugin `{}` (id: `{}`) already exists in Waystone; refusing to add duplicate custom MCP. To attach the existing plugin, call `add_tool` with only `name`, or remove a custom plugin first with `remove_tool` (`delete_custom: true`).",
+                    existing.name,
+                    existing.id
+                );
+            }
+            cfg.custom_plugins.push(normalized);
+            cfg.plugins.entry(id.clone()).or_default().enabled = attach;
+            Ok(())
+        })?;
 
         for (vault_key, val) in secrets {
             if !val.trim().is_empty() {
                 self.vault.set(vault_key, val.trim())?;
             }
         }
-
-        let mut normalized = manifest;
-        normalized.id = id.clone();
-        normalized.name = name.clone();
-        normalized.custom = true;
-
-        self.update_config(|cfg| {
-            cfg.custom_plugins.push(normalized);
-            cfg.plugins.entry(id.clone()).or_default().enabled = attach;
-        })?;
 
         let mut warning: Option<String> = None;
         let mut indexed_tools = 0usize;
@@ -465,6 +466,27 @@ impl McpGateway {
     }
 }
 
+fn validate_custom_plugin_id(id: &str) -> Result<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Plugin ID cannot be empty");
+    }
+    if trimmed.eq_ignore_ascii_case("waystone") {
+        anyhow::bail!("Plugin ID `waystone` is reserved for built-in gateway control tools");
+    }
+    if trimmed.contains("__") || trimmed.contains(':') {
+        anyhow::bail!(
+            "Invalid plugin ID `{trimmed}`: `__` and `:` are reserved tool-name delimiters"
+        );
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        anyhow::bail!(
+            "Invalid plugin ID `{trimmed}`: path separators and `..` are not allowed"
+        );
+    }
+    Ok(())
+}
+
 fn reject_path_like_plugin_name(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
@@ -477,17 +499,22 @@ fn reject_path_like_plugin_name(raw: &str) -> Result<()> {
 
 pub(super) fn slugify_plugin_id(raw: &str) -> String {
     let mut out = String::new();
-    let mut prev_dash = true;
+    let mut prev_sep = true;
     for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
+        if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
+            prev_sep = false;
+        } else if ch == '_' {
+            // Allow single underscore between alphanumerics, never `__` (tool delimiter).
+            if !prev_sep && !out.ends_with('_') {
+                out.push('_');
+            }
+        } else if !prev_sep {
             out.push('-');
-            prev_dash = true;
+            prev_sep = true;
         }
     }
-    while out.ends_with('-') {
+    while out.ends_with('-') || out.ends_with('_') {
         out.pop();
     }
     out
@@ -588,6 +615,7 @@ fn parse_single_json_server(
     if id.is_empty() {
         anyhow::bail!("Could not derive a valid server ID from `{raw_id}`");
     }
+    validate_custom_plugin_id(&id)?;
 
     let name = obj
         .get("name")
@@ -692,7 +720,10 @@ fn parse_single_json_server(
             })
             .and_then(|raw| {
                 let t = raw.trim();
-                if t.len() >= 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+                if t.as_bytes()
+                    .get(..7)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"bearer "))
+                {
                     Some(t[7..].trim().to_string())
                 } else {
                     None

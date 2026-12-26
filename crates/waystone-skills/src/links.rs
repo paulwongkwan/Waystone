@@ -194,22 +194,31 @@ fn is_insecure_skill_urls_allowed() -> bool {
 fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64
+                || v4.is_multicast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
         }
         std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local()
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
         }
     }
 }
 
-pub(crate) fn validate_remote_skill_url(raw: &str) -> Result<Url> {
+fn validate_remote_skill_url_with_policy(raw: &str, allow_insecure: bool) -> Result<Url> {
     let parsed = Url::parse(raw).context("Invalid skill URL")?;
-    let allow_insecure = is_insecure_skill_urls_allowed();
     if !allow_insecure && parsed.scheme() != "https" {
         anyhow::bail!("Skill URL must use https:// (got `{}`)", parsed.scheme());
     }
@@ -220,10 +229,15 @@ pub(crate) fn validate_remote_skill_url(raw: &str) -> Result<Url> {
         anyhow::bail!("Skill URL missing host");
     };
     if !allow_insecure {
-        if host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
+        if norm_host == "localhost"
+            || norm_host.ends_with(".localhost")
+            || norm_host.ends_with(".local")
+            || norm_host.ends_with(".internal")
+        {
             anyhow::bail!("Skill URL host `{host}` is blocked by SSRF policy");
         }
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        if let Ok(ip) = norm_host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
             if is_disallowed_ip(ip) {
                 anyhow::bail!("Skill URL IP `{ip}` is blocked by SSRF policy");
             }
@@ -232,9 +246,13 @@ pub(crate) fn validate_remote_skill_url(raw: &str) -> Result<Url> {
     Ok(parsed)
 }
 
+pub(crate) fn validate_remote_skill_url(raw: &str) -> Result<Url> {
+    validate_remote_skill_url_with_policy(raw, is_insecure_skill_urls_allowed())
+}
+
 async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     if let Some(cl) = resp.content_length() {
-        if cl as usize > max_bytes {
+        if cl > max_bytes as u64 {
             anyhow::bail!("Response size ({cl} bytes) exceeds limit of {max_bytes} bytes");
         }
     }
@@ -248,12 +266,55 @@ async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Resu
     Ok(out)
 }
 
+struct SsrfSafeDnsResolver {
+    allow_insecure: bool,
+}
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_insecure = self.allow_insecure;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS lookup returned no addresses for `{host}`"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_insecure {
+                for addr in &addrs {
+                    if is_disallowed_ip(addr.ip()) {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Resolved IP `{}` for `{host}` is blocked by SSRF policy",
+                                addr.ip()
+                            ),
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn build_http_client() -> Result<reqwest::Client> {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
+    let allow_insecure = is_insecure_skill_urls_allowed();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("Too many redirects");
         }
-        if let Err(err) = validate_remote_skill_url(attempt.url().as_str()) {
+        if let Err(err) =
+            validate_remote_skill_url_with_policy(attempt.url().as_str(), allow_insecure)
+        {
             return attempt.error(err);
         }
         attempt.follow()
@@ -261,6 +322,7 @@ fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
         .redirect(policy)
+        .dns_resolver(std::sync::Arc::new(SsrfSafeDnsResolver { allow_insecure }))
         .user_agent("Waystone/0.1 (Cross-Platform Skill Gateway)")
         .build()?)
 }
@@ -472,10 +534,11 @@ pub async fn update_single_skill_with_token(
             SkillLinkTarget::RawMarkdown { raw_url, .. } => raw_url,
             _ => url.clone(),
         };
+        validate_remote_skill_url(&fetch_url)?;
 
         let mut req = client.get(&fetch_url);
         if let Some(tok) = github_token.map(str::trim).filter(|s| !s.is_empty()) {
-            if is_github_url(&fetch_url) {
+            if fetch_url.starts_with("https://") && is_github_url(&fetch_url) {
                 req = req.bearer_auth(tok);
             }
         }
@@ -505,7 +568,8 @@ pub async fn update_single_skill_with_token(
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
-        let body = resp.text().await?;
+        let bytes = read_body_capped(resp, 1024 * 1024).await?;
+        let body = String::from_utf8(bytes).context("Skill markdown is not valid UTF-8")?;
         let existing_files = db
             .with_conn(|c| Database::get_skill_files(c, qualified_name))
             .unwrap_or_default();
@@ -519,6 +583,7 @@ pub async fn update_single_skill_with_token(
             available,
             Some(qualified_name),
             existing_files,
+            skill_path.as_deref(),
         )?;
         let freshness = db.bump_catalog_revision(None)?;
         return Ok(SkillUpdateResult {
@@ -876,6 +941,7 @@ fn save_and_upsert_markdown_with_existing_files(
     available: bool,
     force_qname: Option<&str>,
     existing_files: Vec<SkillFileEntry>,
+    old_skill_path: Option<&str>,
 ) -> Result<String> {
     let default_name = infer_name_from_url(source_url);
     let default_owner = infer_owner_from_url(source_url);
@@ -899,17 +965,66 @@ fn save_and_upsert_markdown_with_existing_files(
     entry.etag = etag;
     entry.files = existing_files;
 
+    let linked_root = waystone_data_dir().join("linked-skills");
     let safe_owner = sanitize_segment(&entry.owner);
     let safe_name = sanitize_segment(&entry.name);
-    let skill_dir = waystone_data_dir()
-        .join("linked-skills")
-        .join(safe_owner)
-        .join(safe_name);
+    let skill_dir = linked_root.join(safe_owner).join(safe_name);
     let _ = std::fs::create_dir_all(&skill_dir);
     let skill_file = skill_dir.join("SKILL.md");
     if std::fs::write(&skill_file, body).is_ok() {
         entry.skill_path = Some(skill_file.to_string_lossy().into_owned());
         entry.inline_content = None;
+
+        // If frontmatter owner/name changed the storage directory, relocate existing sibling
+        // files to the new directory and clean up the old managed directory so siblings aren't
+        // orphaned or broken.
+        if let Some(old_dir) = old_skill_path.and_then(|p| std::path::Path::new(p).parent()) {
+            let same_dir = match (std::fs::canonicalize(old_dir), std::fs::canonicalize(&skill_dir)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => old_dir == skill_dir,
+            };
+            if !same_dir && old_dir.is_dir() {
+                let mut relocated = Vec::new();
+                for f in &entry.files {
+                    let norm = f.rel_path.replace('\\', "/");
+                    let rel = std::path::Path::new(&norm);
+                    if rel.is_absolute()
+                        || rel.components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    let src = old_dir.join(rel);
+                    let dst = skill_dir.join(rel);
+                    if src.is_file() {
+                        if let Some(parent) = dst.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::copy(&src, &dst).is_ok() {
+                            relocated.push(f.clone());
+                        }
+                    } else if dst.is_file() {
+                        relocated.push(f.clone());
+                    }
+                }
+                entry.files = relocated;
+
+                if let (Ok(canon_root), Ok(canon_old)) = (
+                    std::fs::canonicalize(&linked_root),
+                    std::fs::canonicalize(old_dir),
+                ) {
+                    if canon_old.starts_with(&canon_root) && canon_old != canon_root {
+                        let _ = std::fs::remove_dir_all(&canon_old);
+                    }
+                }
+            }
+        }
     }
 
     let qname = entry.qualified_name.clone();
@@ -1002,9 +1117,10 @@ where
         }
         let resp = req.send().await?;
         if resp.status().is_success() {
-            resp.json::<GitRepoMeta>()
+            read_body_capped(resp, 1024 * 1024)
                 .await
                 .ok()
+                .and_then(|bytes| serde_json::from_slice::<GitRepoMeta>(&bytes).ok())
                 .and_then(|m| m.default_branch)
                 .filter(|b| !b.trim().is_empty())
                 .unwrap_or_else(|| "main".to_string())
@@ -1026,7 +1142,9 @@ where
     if !tree_resp.status().is_success() {
         anyhow::bail!("GitHub Git Trees API HTTP {} for {}", tree_resp.status(), tree_url);
     }
-    let tree_data: GitTreeResponse = tree_resp.json().await?;
+    let tree_bytes = read_body_capped(tree_resp, 5 * 1024 * 1024).await?;
+    let tree_data: GitTreeResponse =
+        serde_json::from_slice(&tree_bytes).context("Failed to parse GitHub Git Trees JSON")?;
     if tree_data.truncated {
         tracing::warn!(
             "GitHub Trees API response for `{owner}/{repo}` was truncated; some skills or sibling files may be omitted."
@@ -1087,7 +1205,10 @@ where
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
-        let Ok(body) = resp.text().await else {
+        let Ok(skill_bytes) = read_body_capped(resp, 1024 * 1024).await else {
+            continue;
+        };
+        let Ok(body) = String::from_utf8(skill_bytes) else {
             continue;
         };
 
@@ -1131,10 +1252,8 @@ where
             }
             if let Ok(fr) = f_req.send().await {
                 if fr.status().is_success() {
-                    if let Ok(bytes) = fr.bytes().await {
-                        if bytes.len() as u64 <= MAX_SIBLING_BYTES {
-                            sibling_files.push((rel.to_string(), bytes.to_vec()));
-                        }
+                    if let Ok(bytes) = read_body_capped(fr, MAX_SIBLING_BYTES as usize).await {
+                        sibling_files.push((rel.to_string(), bytes));
                     }
                 }
             }
@@ -1263,7 +1382,37 @@ fn import_json_str(db: &Database, raw: &str, catalog_url: &str) -> Result<Vec<St
     import_json_catalog_str(db, raw, &format!("link:{catalog_url}"))
 }
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_segment(s: &str) -> String {
+    const MAX_SEGMENT_LEN: usize = 64;
     let cleaned: String = s
         .chars()
         .map(|c| {
@@ -1274,13 +1423,33 @@ fn sanitize_segment(s: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() {
+    let short_hash = || {
         let mut h = Sha256::new();
         h.update(s.as_bytes());
-        format!("{:x}", h.finalize())[..12].to_string()
+        format!("{:x}", h.finalize())
+    };
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '_') {
+        return short_hash()[..12].to_string();
+    }
+    let reserved = is_windows_reserved_name(&cleaned) || is_windows_reserved_name(s);
+    let modified = cleaned != s;
+    let too_long = cleaned.len() > MAX_SEGMENT_LEN;
+    if !reserved && !modified && !too_long {
+        return cleaned;
+    }
+    let hash = short_hash();
+    let prefix_base = if reserved {
+        format!("seg-{cleaned}")
     } else {
         cleaned
-    }
+    };
+    let max_prefix = MAX_SEGMENT_LEN - 9;
+    let prefix = if prefix_base.len() > max_prefix {
+        &prefix_base[..max_prefix]
+    } else {
+        prefix_base.as_str()
+    };
+    format!("{prefix}-{}", &hash[..8])
 }
 
 fn infer_name_from_url(url: &str) -> String {
@@ -1546,6 +1715,135 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("## Cheatsheet\nUse search_tools first.\n")
+        );
+        std::env::remove_var("WAYSTONE_DATA_DIR");
+    }
+
+    #[test]
+    fn ssrf_policy_blocks_ipv4_mapped_ipv6_cgnat_multicast_zero_net_and_trailing_dot_hosts() {
+        // Blocked URLs under strict (non-insecure) policy
+        for bad in [
+            "http://example.com/SKILL.md",
+            "https://localhost/SKILL.md",
+            "https://localhost./SKILL.md",
+            "https://sub.localhost/SKILL.md",
+            "https://sub.localhost./SKILL.md",
+            "https://printer.local./SKILL.md",
+            "https://meta.internal./SKILL.md",
+            "https://127.0.0.1/SKILL.md",
+            "https://0.0.0.1/SKILL.md",
+            "https://0.1.2.3/SKILL.md",
+            "https://100.64.0.1/SKILL.md",
+            "https://100.127.255.254/SKILL.md",
+            "https://224.0.0.1/SKILL.md",
+            "https://[::ffff:127.0.0.1]/SKILL.md",
+            "https://[::ffff:10.0.0.1]/SKILL.md",
+            "https://[::ffff:169.254.169.254]/SKILL.md",
+            "https://[ff02::1]/SKILL.md",
+        ] {
+            assert!(
+                validate_remote_skill_url_with_policy(bad, false).is_err(),
+                "Expected SSRF policy to block {bad}"
+            );
+        }
+
+        // Allowed public HTTPS URLs
+        assert!(validate_remote_skill_url_with_policy("https://example.com/SKILL.md", false).is_ok());
+        assert!(validate_remote_skill_url_with_policy("https://8.8.8.8/SKILL.md", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ssrf_dns_resolver_blocks_localhost_resolution_when_strict() {
+        use reqwest::dns::Resolve;
+        let resolver = SsrfSafeDnsResolver {
+            allow_insecure: false,
+        };
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let res = resolver.resolve(name).await;
+        assert!(
+            res.is_err(),
+            "Expected strict DNS resolver to block localhost resolving to loopback"
+        );
+    }
+
+    #[test]
+    fn sanitize_segment_guards_windows_reserved_names_caps_len_and_avoids_collisions() {
+        assert_eq!(sanitize_segment("acme"), "acme");
+        assert_eq!(sanitize_segment("my-skill_1"), "my-skill_1");
+
+        for reserved in ["CON", "con", "NUL", "CON.txt", "nul.md", "COM1.json", "LPT9.yaml"] {
+            let s = sanitize_segment(reserved);
+            assert!(
+                !is_windows_reserved_name(&s),
+                "Sanitized segment for {reserved:?} must not be reserved: {s:?}"
+            );
+        }
+
+        // Distinct punctuation-mutated inputs must not collide
+        assert_ne!(sanitize_segment("a:b"), sanitize_segment("a?b"));
+
+        // Long names are capped and distinct
+        let long_a = format!("{}a", "x".repeat(120));
+        let long_b = format!("{}b", "x".repeat(120));
+        let sa = sanitize_segment(&long_a);
+        let sb = sanitize_segment(&long_b);
+        assert!(sa.len() <= 64);
+        assert!(sb.len() <= 64);
+        assert_ne!(sa, sb);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn update_single_skill_relocates_sibling_files_when_frontmatter_name_changes() {
+        let _guard = DATA_DIR_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WAYSTONE_DATA_DIR", dir.path());
+
+        let app = Router::new().route(
+            "/skill/SKILL.md",
+            get(|| async {
+                "---\nname: renamed-demo\nowner: new-owner\ndescription: Renamed v2\n---\n# Renamed\n"
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let url = format!("http://{addr}/skill/SKILL.md");
+        let initial_md =
+            "---\nname: orig-demo\nowner: orig-owner\nqualifiedName: orig-owner/orig-demo\ndescription: v1\n---\n# v1\n";
+        save_and_upsert_markdown_with_files(
+            &db,
+            initial_md,
+            &url,
+            None,
+            None,
+            "link",
+            true,
+            None,
+            vec![("references/guide.md".into(), b"hello sibling".to_vec())],
+        )
+        .unwrap();
+
+        let old_dir = dir.path().join("linked-skills").join("orig-owner").join("orig-demo");
+        assert!(old_dir.join("references/guide.md").is_file());
+
+        let res = update_single_skill(&db, "orig-owner/orig-demo").await.unwrap();
+        assert_eq!(res.status, "updated");
+
+        let cat = crate::SkillCatalog::new(db);
+        assert_eq!(
+            cat.read_skill_file("orig-owner/orig-demo", "references/guide.md")
+                .unwrap()
+                .as_deref(),
+            Some("hello sibling")
+        );
+        assert!(
+            !old_dir.exists(),
+            "Old linked-skills directory should be cleaned up after relocation"
         );
         std::env::remove_var("WAYSTONE_DATA_DIR");
     }

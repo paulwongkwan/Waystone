@@ -437,6 +437,25 @@ pub fn patch_jsonc_server_entry(
 
     let mut current = body.to_string();
     let root_open = skip_ws_and_comments(&current, 0);
+    if root_open >= current.len() {
+        // Comment-only JSONC file (e.g. `// Zed settings\n`) has no `{ ... }` yet.
+        let Some(val) = entry else {
+            return Ok(raw.to_string());
+        };
+        let mut root = serde_json::Map::new();
+        let mut servers = serde_json::Map::new();
+        servers.insert("waystone".to_string(), val.clone());
+        root.insert(root_key.to_string(), Value::Object(servers));
+        let obj_str = serde_json::to_string_pretty(&Value::Object(root))?;
+        let trimmed_comments = current.trim_end_matches(['\r', '\n']);
+        let rendered = format!("{trimmed_comments}{nl}{obj_str}{nl}");
+        let _ = parse_jsonc(&rendered)?;
+        return Ok(if has_bom {
+            format!("\u{feff}{rendered}")
+        } else {
+            rendered
+        });
+    }
     let (top_props, top_close) =
         scan_object_properties(&current, root_open).context("Could not scan top-level JSONC object")?;
 
@@ -473,6 +492,7 @@ pub fn patch_jsonc_server_entry(
     // Remove any stale/duplicate case-insensitive `waystone` keys first when disconnecting,
     // or remove extra duplicates when connecting.
     if entry.is_none() {
+        let mut removed_any = false;
         loop {
             let root_open_now = skip_ws_and_comments(&current, 0);
             let (top_now, _) = scan_object_properties(&current, root_open_now)
@@ -487,9 +507,13 @@ pub fn patch_jsonc_server_entry(
                 .position(|(k, _)| k.eq_ignore_ascii_case("waystone"))
             {
                 current = remove_property_from_object(&current, &srv_props, idx);
+                removed_any = true;
             } else {
                 break;
             }
+        }
+        if !removed_any {
+            return Ok(raw.to_string());
         }
     } else if let Some(val) = entry {
         let srv_open = root_prop.val_start;
@@ -507,6 +531,29 @@ pub fn patch_jsonc_server_entry(
             updated.push_str(&formatted_val);
             updated.push_str(&current[existing_ws.val_end..]);
             current = updated;
+
+            // Remove any extra duplicate case-insensitive `waystone` keys left behind.
+            loop {
+                let root_open_now = skip_ws_and_comments(&current, 0);
+                let (top_now, _) = scan_object_properties(&current, root_open_now)
+                    .context("Could not re-scan top-level JSONC object")?;
+                let Some((_, rp)) = top_now.iter().find(|(k, _)| k == root_key) else {
+                    break;
+                };
+                let (srv_now, _) = scan_object_properties(&current, rp.val_start)
+                    .context("Could not scan server map JSONC object")?;
+                let matches: Vec<usize> = srv_now
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (k, _))| k.eq_ignore_ascii_case("waystone"))
+                    .map(|(i, _)| i)
+                    .collect();
+                if matches.len() > 1 {
+                    current = remove_property_from_object(&current, &srv_now, matches[1]);
+                } else {
+                    break;
+                }
+            }
         } else {
             current = insert_property_into_object(
                 &current,
@@ -573,5 +620,46 @@ mod tests {
             parsed_removed["context_servers"]["other"]["command"]["path"],
             "npx"
         );
+    }
+
+    #[test]
+    fn jsonc_handles_comment_only_files_and_deduplicates_waystone_keys_on_connect() {
+        let entry = json!({ "url": "http://127.0.0.1:41900/mcp" });
+
+        // Comment-only JSONC file on disconnect -> untouched
+        let comment_only = "// Zed settings\n";
+        assert_eq!(
+            patch_jsonc_server_entry(comment_only, "context_servers", None).unwrap(),
+            comment_only
+        );
+
+        // Comment-only JSONC file on connect -> preserves comment and writes object
+        let connected =
+            patch_jsonc_server_entry(comment_only, "context_servers", Some(&entry)).unwrap();
+        assert!(connected.contains("// Zed settings"));
+        let parsed = parse_jsonc(&connected).unwrap();
+        assert_eq!(
+            parsed["context_servers"]["waystone"]["url"],
+            "http://127.0.0.1:41900/mcp"
+        );
+
+        // Duplicate case-insensitive keys (`Waystone` + `WAYSTONE`) -> deduplicated to single `waystone`
+        let dup_raw = r#"{
+  "mcpServers": {
+    "Waystone": { "url": "http://127.0.0.1:11111/mcp" },
+    "other": { "url": "http://example.com" },
+    "WAYSTONE": { "url": "http://127.0.0.1:22222/mcp" }
+  }
+}
+"#;
+        let deduped = patch_jsonc_server_entry(dup_raw, "mcpServers", Some(&entry)).unwrap();
+        let lower_count = deduped.to_ascii_lowercase().matches("\"waystone\"").count();
+        assert_eq!(lower_count, 1, "Expected exactly 1 waystone key, got:\n{deduped}");
+        let parsed_dedup = parse_jsonc(&deduped).unwrap();
+        assert_eq!(
+            parsed_dedup["mcpServers"]["waystone"]["url"],
+            "http://127.0.0.1:41900/mcp"
+        );
+        assert_eq!(parsed_dedup["mcpServers"]["other"]["url"], "http://example.com");
     }
 }

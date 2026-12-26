@@ -182,6 +182,12 @@ pub(crate) fn upsert_fenced_section(existing: &str, body: &str) -> String {
             }
             return out;
         }
+        // Malformed fence (start marker without a subsequent end marker): never append
+        // a second block, or a future sync/remove would span across user content.
+        tracing::warn!(
+            "Skipping Waystone rule upsert: found {WAYSTONE_RULE_START} without matching {WAYSTONE_RULE_END}"
+        );
+        return existing.to_string();
     }
 
     let trimmed = existing.trim_end_matches(['\r', '\n']);

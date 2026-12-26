@@ -525,18 +525,17 @@ pub(crate) fn detect_connected_transport(
                         .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
                         .map(|(_, v)| v)
                 })?;
-            if let Some(tbl) = ws.as_table_like() {
-                if tbl.get("disabled").and_then(|v| v.as_bool()) == Some(true)
-                    || tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-                {
-                    return None;
-                }
-                if tbl.contains_key("command") {
-                    return Some(AgentTransport::Stdio);
-                }
-                if tbl.contains_key("url") {
-                    return Some(AgentTransport::Http);
-                }
+            let tbl = ws.as_table_like()?;
+            if tbl.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+                || tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+            {
+                return None;
+            }
+            if tbl.contains_key("command") {
+                return Some(AgentTransport::Stdio);
+            }
+            if tbl.contains_key("url") {
+                return Some(AgentTransport::Http);
             }
             Some(AgentTransport::Http)
         }
@@ -550,21 +549,20 @@ pub(crate) fn detect_connected_transport(
                         .find(|(k, _)| k.eq_ignore_ascii_case("waystone"))
                         .map(|(_, v)| v)
                 })?;
-            if let Some(obj) = ws.as_object() {
-                if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true)
-                    || obj.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-                {
-                    return None;
-                }
-                if obj.contains_key("command") {
-                    return Some(AgentTransport::Stdio);
-                }
-                if obj.contains_key("url")
-                    || obj.contains_key("serverUrl")
-                    || obj.contains_key("httpUrl")
-                {
-                    return Some(AgentTransport::Http);
-                }
+            let obj = ws.as_object()?;
+            if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+                || obj.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+            {
+                return None;
+            }
+            if obj.contains_key("command") {
+                return Some(AgentTransport::Stdio);
+            }
+            if obj.contains_key("url")
+                || obj.contains_key("serverUrl")
+                || obj.contains_key("httpUrl")
+            {
+                return Some(AgentTransport::Http);
             }
             Some(AgentTransport::Http)
         }
@@ -678,5 +676,35 @@ mod tests {
         assert!(cursor.installed);
         assert!(cursor.config_exists);
         assert!(!cursor.connected);
+    }
+
+    #[test]
+    fn detect_connected_transport_returns_none_for_null_or_non_table_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("mcp.json");
+        std::fs::write(&json_path, r#"{ "mcpServers": { "waystone": null } }"#).unwrap();
+        assert_eq!(
+            detect_connected_transport(&json_path, "mcpServers", ConfigFormat::Json),
+            None
+        );
+
+        std::fs::write(&json_path, r#"{ "mcpServers": { "waystone": false } }"#).unwrap();
+        assert_eq!(
+            detect_connected_transport(&json_path, "mcpServers", ConfigFormat::Json),
+            None
+        );
+
+        let toml_path = dir.path().join("config.toml");
+        std::fs::write(&toml_path, "[mcp_servers]\nwaystone = false\n").unwrap();
+        assert_eq!(
+            detect_connected_transport(&toml_path, "mcp_servers", ConfigFormat::Toml),
+            None
+        );
+
+        std::fs::write(&toml_path, "[mcp_servers]\nwaystone = \"disabled\"\n").unwrap();
+        assert_eq!(
+            detect_connected_transport(&toml_path, "mcp_servers", ConfigFormat::Toml),
+            None
+        );
     }
 }

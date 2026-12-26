@@ -167,7 +167,37 @@ impl ProjectionTarget {
     }
 }
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_skill_dir_name(qualified_name: &str) -> String {
+    const MAX_DIR_LEN: usize = 64;
     let raw = qualified_name
         .rsplit('/')
         .next()
@@ -184,21 +214,77 @@ fn sanitize_skill_dir_name(qualified_name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_matches('.').trim();
-    let base = if trimmed.is_empty() {
+    let mut base = if trimmed.is_empty() {
         "skill".to_string()
     } else {
         trimmed.to_string()
     };
-    let upper = base.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    ) {
-        format!("skill-{base}")
-    } else {
-        base
+    if is_windows_reserved_name(&base) {
+        base = format!("skill-{base}");
+    }
+    if base.len() > MAX_DIR_LEN {
+        let mut h = Sha256::new();
+        h.update(qualified_name.as_bytes());
+        let hash = format!("{:x}", h.finalize());
+        let prefix = base[..MAX_DIR_LEN - 9].trim_end_matches('.');
+        base = format!("{prefix}-{}", &hash[..8]);
+    }
+    base
+}
+
+enum DestDirState {
+    Free,
+    OwnedBySelf,
+    OwnedByOther,
+}
+
+fn inspect_projection_dest(dest_dir: &Path, expected_qname: &str) -> Result<DestDirState> {
+    let meta = match std::fs::symlink_metadata(dest_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DestDirState::Free),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("Refusing to project into symlink `{}`", dest_dir.display());
+    }
+    if !meta.is_dir() {
+        anyhow::bail!(
+            "Refusing to overwrite non-directory path `{}`",
+            dest_dir.display()
+        );
+    }
+    let marker_path = dest_dir.join(MARKER_FILE);
+    let marker_meta = match std::fs::symlink_metadata(&marker_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "Refusing to overwrite unmanaged skill directory `{}`",
+                dest_dir.display()
+            );
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+        anyhow::bail!(
+            "Refusing to overwrite unmanaged skill directory `{}`",
+            dest_dir.display()
+        );
+    }
+    let marker_owner = std::fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("qualifiedName")
+                .and_then(|q| q.as_str())
+                .map(ToString::to_string)
+        });
+    match marker_owner {
+        Some(qn) if qn == expected_qname => Ok(DestDirState::OwnedBySelf),
+        Some(_) => Ok(DestDirState::OwnedByOther),
+        None => anyhow::bail!(
+            "Refusing to overwrite unmanaged skill directory with invalid marker `{}`",
+            dest_dir.display()
+        ),
     }
 }
 
@@ -230,33 +316,21 @@ pub fn project_skill_to_dir(
     let dir_name = sanitize_skill_dir_name(&detail.qualified_name);
     let mut dest_dir = base_dir.join(&dir_name);
     let mut marker_path = dest_dir.join(MARKER_FILE);
-    if dest_dir.exists() {
-        let meta = std::fs::symlink_metadata(&dest_dir)?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!("Refusing to project into symlink `{}`", dest_dir.display());
-        }
-        if !marker_path.exists() {
+    if matches!(
+        inspect_projection_dest(&dest_dir, &detail.qualified_name)?,
+        DestDirState::OwnedByOther
+    ) {
+        let disambig = sanitize_skill_dir_name(&detail.qualified_name.replace('/', "--"));
+        dest_dir = base_dir.join(disambig);
+        marker_path = dest_dir.join(MARKER_FILE);
+        if matches!(
+            inspect_projection_dest(&dest_dir, &detail.qualified_name)?,
+            DestDirState::OwnedByOther
+        ) {
             anyhow::bail!(
-                "Refusing to overwrite unmanaged skill directory `{}`",
+                "Refusing to overwrite disambiguated skill directory owned by another skill `{}`",
                 dest_dir.display()
             );
-        }
-        // Check if marker belongs to a different owner's colliding short name
-        let marker_owner_mismatch = std::fs::read_to_string(&marker_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v.get("qualifiedName").and_then(|q| q.as_str()).map(ToString::to_string))
-            .is_some_and(|qn| qn != detail.qualified_name);
-        if marker_owner_mismatch {
-            let disambig = sanitize_skill_dir_name(&detail.qualified_name.replace('/', "--"));
-            dest_dir = base_dir.join(disambig);
-            marker_path = dest_dir.join(MARKER_FILE);
-            if dest_dir.exists() && !marker_path.exists() {
-                anyhow::bail!(
-                    "Refusing to overwrite unmanaged skill directory `{}`",
-                    dest_dir.display()
-                );
-            }
         }
     }
 
@@ -425,15 +499,27 @@ pub fn unproject_skill_from_target(
         .find(|p| p.target == target.as_str());
     if let Some(rec) = existing {
         let dest_dir = PathBuf::from(&rec.projected_path);
-        let marker_path = dest_dir.join(MARKER_FILE);
-        if marker_path.exists() {
-            let owned = std::fs::read_to_string(&marker_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v.get("qualifiedName").and_then(|q| q.as_str()).map(ToString::to_string))
-                .is_none_or(|qn| qn == qualified_name);
-            if owned {
-                let _ = std::fs::remove_dir_all(&dest_dir);
+        let is_safe_dir = std::fs::symlink_metadata(&dest_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_safe_dir {
+            let marker_path = dest_dir.join(MARKER_FILE);
+            let marker_is_regular = std::fs::symlink_metadata(&marker_path)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if marker_is_regular {
+                let owned = std::fs::read_to_string(&marker_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| {
+                        v.get("qualifiedName")
+                            .and_then(|q| q.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .is_some_and(|qn| qn == qualified_name);
+                if owned {
+                    let _ = std::fs::remove_dir_all(&dest_dir);
+                }
             }
         }
         return db.delete_skill_projection(qualified_name, target.as_str());
@@ -537,5 +623,78 @@ mod tests {
         .unwrap();
         assert_eq!(rec1.projected_hash, rec2.projected_hash);
         assert_eq!(ProjectionTarget::all().len(), 13);
+    }
+
+    #[test]
+    fn sanitize_skill_dir_name_guards_windows_reserved_stems_and_caps_length() {
+        assert_eq!(sanitize_skill_dir_name("owner/CON"), "skill-CON");
+        assert_eq!(sanitize_skill_dir_name("owner/CON.txt"), "skill-CON.txt");
+        assert_eq!(sanitize_skill_dir_name("owner/nul.md"), "skill-nul.md");
+        assert_eq!(sanitize_skill_dir_name("owner/com1.backup"), "skill-com1.backup");
+        assert_eq!(sanitize_skill_dir_name("owner/console"), "console");
+
+        let long_a = format!("owner/{}a", "x".repeat(120));
+        let long_b = format!("owner/{}b", "x".repeat(120));
+        let sa = sanitize_skill_dir_name(&long_a);
+        let sb = sanitize_skill_dir_name(&long_b);
+        assert!(sa.len() <= 64);
+        assert!(sb.len() <= 64);
+        assert_ne!(sa, sb);
+    }
+
+    #[test]
+    fn unproject_fails_closed_on_corrupt_marker_and_project_validates_disambiguated_dir() {
+        let db = Database::open_in_memory().unwrap();
+        let catalog = SkillCatalog::new(db.clone());
+        let md_a = "---\nname: dup\nqualifiedName: alice/dup\ndescription: A\n---\n# A\n";
+        let md_b = "---\nname: dup\nqualifiedName: bob/dup\ndescription: B\n---\n# B\n";
+        db.upsert_skill(
+            &parse_skill_markdown(md_a, "dup", "alice", "link", None, None, true, Some(md_a.into()))
+                .unwrap(),
+        )
+        .unwrap();
+        db.upsert_skill(
+            &parse_skill_markdown(md_b, "dup", "bob", "link", None, None, true, Some(md_b.into()))
+                .unwrap(),
+        )
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_a = project_skill_to_dir(
+            &db,
+            &catalog,
+            "alice/dup",
+            ProjectionTarget::ClaudeCode,
+            tmp.path(),
+        )
+        .unwrap();
+        let dest_a = PathBuf::from(&rec_a.projected_path);
+
+        // Corrupt marker in dest_a -> unproject must FAIL CLOSED (preserve directory!)
+        std::fs::write(dest_a.join(MARKER_FILE), "{not valid json").unwrap();
+        assert!(unproject_skill_from_target(&db, "alice/dup", ProjectionTarget::ClaudeCode).unwrap());
+        assert!(
+            dest_a.exists(),
+            "Directory with corrupt marker must not be deleted on unproject"
+        );
+
+        // Restore valid marker for alice/dup, then create a conflicting unmanaged disambiguated dir for bob/dup
+        std::fs::write(
+            dest_a.join(MARKER_FILE),
+            serde_json::json!({"qualifiedName": "alice/dup"}).to_string(),
+        )
+        .unwrap();
+        let disambig_dir = tmp.path().join("bob--dup");
+        std::fs::create_dir_all(&disambig_dir).unwrap();
+        std::fs::write(disambig_dir.join(MARKER_FILE), "{corrupt").unwrap();
+        let err = project_skill_to_dir(
+            &db,
+            &catalog,
+            "bob/dup",
+            ProjectionTarget::ClaudeCode,
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unmanaged"));
     }
 }

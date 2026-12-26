@@ -9,11 +9,14 @@ use crate::protocol::McpCallToolResult;
 /// Threshold above which single-call text/JSON outputs are stored in the ephemeral scratchpad.
 pub const LARGE_RESULT_THRESHOLD_CHARS: usize = 12_000;
 const PREVIEW_CHARS: usize = 1_000;
-const MAX_ENTRIES: usize = 32;
-const MAX_VARS: usize = 32;
+const MAX_ENTRIES_PER_SESSION: usize = 32;
+const MAX_ENTRIES: usize = 128;
+const MAX_VARS_PER_SESSION: usize = 32;
+const MAX_VARS: usize = 128;
 const MAX_VAR_KEY_CHARS: usize = 64;
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BYTES_PER_SESSION: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const ENTRY_TTL: Duration = Duration::from_secs(1800);
 
 /// Validates a Code Mode session variable key, rejecting empty, oversized, and prototype-polluting keys.
@@ -104,6 +107,32 @@ impl ResultScratchpad {
         prune_expired(&mut guard);
         guard.push_back(entry);
 
+        // Enforce per-session quotas first so one session cannot evict another session's results.
+        let mut session_count = guard.iter().filter(|e| e.session_id == session_id).count();
+        while session_count > MAX_ENTRIES_PER_SESSION {
+            if let Some(idx) = guard.iter().position(|e| e.session_id == session_id) {
+                guard.remove(idx);
+                session_count -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut session_bytes: usize = guard
+            .iter()
+            .filter(|e| e.session_id == session_id)
+            .map(|e| e.byte_len)
+            .sum();
+        while session_bytes > MAX_BYTES_PER_SESSION && session_count > 1 {
+            if let Some(idx) = guard.iter().position(|e| e.session_id == session_id) {
+                if let Some(evicted) = guard.remove(idx) {
+                    session_bytes = session_bytes.saturating_sub(evicted.byte_len);
+                    session_count -= 1;
+                }
+            } else {
+                break;
+            }
+        }
+
         while guard.len() > MAX_ENTRIES {
             guard.pop_front();
         }
@@ -175,6 +204,42 @@ impl ResultScratchpad {
                 updated_at: Instant::now(),
             },
         );
+
+        // Enforce per-session quotas first so one session cannot evict another session's variables.
+        let mut session_count = guard.keys().filter(|(sid, _)| sid == session_id).count();
+        while session_count > MAX_VARS_PER_SESSION {
+            if let Some(oldest) = guard
+                .iter()
+                .filter(|((sid, _), _)| sid == session_id)
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+                session_count -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut session_bytes: usize = guard
+            .iter()
+            .filter(|((sid, _), _)| sid == session_id)
+            .map(|(_, v)| v.byte_len)
+            .sum();
+        while session_bytes > MAX_BYTES_PER_SESSION && session_count > 1 {
+            if let Some(oldest) = guard
+                .iter()
+                .filter(|((sid, _), _)| sid == session_id)
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(removed) = guard.remove(&oldest) {
+                    session_bytes = session_bytes.saturating_sub(removed.byte_len);
+                    session_count -= 1;
+                }
+            } else {
+                break;
+            }
+        }
 
         while guard.len() > MAX_VARS {
             if let Some(oldest) = guard
@@ -534,5 +599,27 @@ mod tests {
         assert_ne!(id_a, id_b);
         assert!(pad.get_for_session("sess-b", &id_a).is_none());
         assert!(pad.get_for_session("sess-a", &id_a).is_some());
+    }
+
+    #[test]
+    fn per_session_quota_prevents_cross_session_eviction() {
+        let pad = ResultScratchpad::new();
+        let victim_res = pad.store_for_session("victim", "t", "important".into(), None);
+        pad.set_var_for_session("victim", "k", json!("keep")).unwrap();
+
+        for i in 0..(MAX_ENTRIES_PER_SESSION + 20) {
+            pad.store_for_session("spammer", "t", format!("spam-{i}"), None);
+        }
+        for i in 0..(MAX_VARS_PER_SESSION + 20) {
+            pad.set_var_for_session("spammer", &format!("v{i}"), json!(i))
+                .unwrap();
+        }
+
+        assert!(pad.get_for_session("victim", &victim_res).is_some());
+        assert_eq!(
+            pad.get_var_for_session("victim", "k"),
+            Some(json!("keep"))
+        );
+        assert!(pad.list_vars_for_session("spammer").len() <= MAX_VARS_PER_SESSION);
     }
 }

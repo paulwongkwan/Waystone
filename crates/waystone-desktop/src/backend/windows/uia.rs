@@ -437,11 +437,19 @@ pub(super) fn read_focus_and_selection(
 
 pub fn query_elements(
     params: &QueryParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<QueryResult, DesktopError> {
     let _com = ComGuard::init()?;
     let win = resolve_target_window(&params.app, params.window_id)?;
     assert_window_responds(win.hwnd, &params.app)?;
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&win.exe_stem, &win.title, &cfg.sensitive_app_denylist)
+    {
+        return Err(DesktopError::perm_denied(
+            "[SafetyGate] Inspection blocked for sensitive credential/security application.",
+        ));
+    }
 
     let use_subtree = !is_chromium_window(&win.exe_stem, &win.class_name);
     let (uia, req) = if use_subtree {

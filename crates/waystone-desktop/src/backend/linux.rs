@@ -34,16 +34,96 @@ use crate::image_enc::{
 };
 use crate::keys::{parse_key_spec, to_x11_keysym, to_x11_keysym_code, KeyCode, Modifier};
 use crate::model::{
-    compute_ax_delta_summary, hash_tree_text, ActionReceipt, AppInfo, AppSnapshot, CoordSpace,
-    DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect,
-    TextLimit, WindowInfo,
+    compute_ax_delta_summary, format_element_line, hash_tree_text, ActionReceipt, AppInfo,
+    AppSnapshot, CoordSpace, DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout,
+    ElementRecord, ImageMeta, Rect, TextLimit, WindowInfo,
 };
 use crate::overlay_render::{parse_color_bgra, render_annotations, ResolvedAnnotation};
 use crate::safety;
-use crate::session::{resolve_point_to_screen, CachedAppState, SessionStore};
+use crate::session::{
+    resolve_point_to_screen, CachedAppState, SessionStore, MAX_CACHED_APPS, SNAPSHOT_TTL,
+};
 
-static ATSPI_OBJS: OnceLock<Mutex<HashMap<String, ObjRef>>> = OnceLock::new();
+type AtspiWindowObjs = HashMap<i64, (Instant, HashMap<String, ObjRef>)>;
+static ATSPI_OBJS: OnceLock<Mutex<AtspiWindowObjs>> = OnceLock::new();
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn store_atspi_objs(window_id: i64, objs: HashMap<String, ObjRef>) {
+    let now = Instant::now();
+    if let Ok(mut map) = ATSPI_OBJS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        map.retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= SNAPSHOT_TTL);
+        map.insert(window_id, (now, objs));
+        while map.len() > MAX_CACHED_APPS {
+            if let Some(&oldest) = map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(wid, _)| wid)
+            {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn lookup_atspi_obj(window_id: i64, element_id: &str) -> Option<ObjRef> {
+    ATSPI_OBJS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&window_id).and_then(|(_, objs)| objs.get(element_id).cloned()))
+}
+
+fn remove_atspi_window(window_id: i64) {
+    if let Ok(mut map) = ATSPI_OBJS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        map.remove(&window_id);
+    }
+}
+
+fn check_sensitive_linux(
+    pid: u32,
+    app_or_class: &str,
+    title: &str,
+    cfg: &DesktopConfig,
+    is_capture: bool,
+) -> Result<(), DesktopError> {
+    if !cfg.safety_mode.is_active() {
+        return Ok(());
+    }
+    let exe = read_proc_exe(pid);
+    if safety::is_sensitive_app_denylist(&exe, title, &cfg.sensitive_app_denylist)
+        || safety::is_sensitive_app_denylist(app_or_class, title, &cfg.sensitive_app_denylist)
+    {
+        let kind = if is_capture { "Capture" } else { "Input" };
+        return Err(DesktopError::perm_denied(format!(
+            "[SafetyGate] {kind} blocked for sensitive credential/security application."
+        )));
+    }
+    Ok(())
+}
+
+fn run_cli_tool(cmd: &str, args: &[&str]) -> Result<(), DesktopError> {
+    let status = Command::new(cmd).args(args).status().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            DesktopError::not_supported(format!("`{cmd}` is not installed"))
+        } else {
+            DesktopError::action_failed(format!("Failed to execute `{cmd}`: {e}"))
+        }
+    })?;
+    if !status.success() {
+        return Err(DesktopError::action_failed(format!(
+            "`{cmd}` exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn check_window_alive(app: &str, window_id: i64) -> Result<(), DesktopError> {
+    ensure_display_session()?;
+    let _ = resolve_live_window(Some(window_id), app)?;
+    Ok(())
+}
 
 fn ensure_display_session() -> Result<(), DesktopError> {
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -776,15 +856,16 @@ impl AtspiSource for DbusAtspiSource {
             return Ok(());
         }
         if let Ok(num) = value.trim().parse::<f64>() {
-            if self
-                .call::<_, ()>(
-                    &obj.bus,
-                    &obj.path,
-                    "org.freedesktop.DBus.Properties",
-                    "Set",
-                    &("org.a11y.atspi.Value", "CurrentValue", ZValue::from(num)),
-                )
-                .is_ok()
+            if num.is_finite()
+                && self
+                    .call::<_, ()>(
+                        &obj.bus,
+                        &obj.path,
+                        "org.freedesktop.DBus.Properties",
+                        "Set",
+                        &("org.a11y.atspi.Value", "CurrentValue", ZValue::from(num)),
+                    )
+                    .is_ok()
             {
                 return Ok(());
             }
@@ -894,7 +975,10 @@ fn wayland_portal_screenshot_rgba() -> Result<(Vec<u8>, u32, u32), DesktopError>
     let mut reader = decoder
         .read_info()
         .map_err(|e| DesktopError::state_unavailable(format!("PNG header decode failed: {e}")))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let buf_size = reader.output_buffer_size().ok_or_else(|| {
+        DesktopError::state_unavailable("Portal PNG dimensions overflow buffer size")
+    })?;
+    let mut buf = vec![0u8; buf_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| DesktopError::state_unavailable(format!("PNG frame decode failed: {e}")))?;
@@ -928,6 +1012,7 @@ fn capture_region_encoded(
     format: ImageFormat,
     max_bytes: usize,
     region: Option<Rect>,
+    mask_rects: &[Rect],
 ) -> Result<(String, ImageMeta), DesktopError> {
     if has_x11() {
         if let Some(app_q) = private_app {
@@ -962,6 +1047,9 @@ fn capture_region_encoded(
                     }
                 }
             }
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut canvas, cw, ch, mask_rects);
+            }
             return capture_to_encoded_image(canvas, cw, ch, max_edge, format, max_bytes, region)
                 .map_err(|e| DesktopError::invalid_args(e.to_string()));
         }
@@ -970,7 +1058,10 @@ fn capture_region_encoded(
             if let Some(xid) = window_xid {
                 let w = bounds.width.round().max(1.0) as u16;
                 let h = bounds.height.round().max(1.0) as u16;
-                if let Ok((bgra, bw, bh)) = x11_capture_bgra(0, 0, w, h, Some(xid)) {
+                if let Ok((mut bgra, bw, bh)) = x11_capture_bgra(0, 0, w, h, Some(xid)) {
+                    if !mask_rects.is_empty() {
+                        crate::image_enc::mask_password_rects(&mut bgra, bw, bh, mask_rects);
+                    }
                     return capture_to_encoded_image(
                         bgra, bw, bh, max_edge, format, max_bytes, region,
                     )
@@ -983,14 +1074,20 @@ fn capture_region_encoded(
         let y = bounds.y.round() as i16;
         let w = bounds.width.round().max(1.0) as u16;
         let h = bounds.height.round().max(1.0) as u16;
-        if let Ok((bgra, bw, bh)) = x11_capture_bgra(x, y, w, h, None) {
+        if let Ok((mut bgra, bw, bh)) = x11_capture_bgra(x, y, w, h, None) {
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut bgra, bw, bh, mask_rects);
+            }
             return capture_to_encoded_image(bgra, bw, bh, max_edge, format, max_bytes, region)
                 .map_err(|e| DesktopError::invalid_args(e.to_string()));
         }
     }
 
     if has_wayland() {
-        let (rgba, rw, rh) = wayland_portal_screenshot_rgba()?;
+        let (mut rgba, rw, rh) = wayland_portal_screenshot_rgba()?;
+        if !mask_rects.is_empty() {
+            crate::image_enc::mask_password_rects(&mut rgba, rw, rh, mask_rects);
+        }
         return capture_rgba_to_encoded_image(rgba, rw, rh, max_edge, format, max_bytes, region)
             .map_err(|e| DesktopError::invalid_args(e.to_string()));
     }
@@ -1018,18 +1115,44 @@ fn capture_region_encoded(
             "Screen capture requires X11, Wayland Screenshot portal, or `maim`.",
         ));
     }
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _tmp_guard = RemoveOnDrop(tmp.clone());
     let file = std::fs::File::open(&tmp)
         .map_err(|e| DesktopError::state_unavailable(format!("Open temp PNG failed: {e}")))?;
     let decoder = png::Decoder::new(BufReader::new(file));
     let mut reader = decoder
         .read_info()
         .map_err(|e| DesktopError::state_unavailable(format!("PNG decode failed: {e}")))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| DesktopError::state_unavailable("PNG dimensions overflow buffer size"))?;
+    let mut buf = vec![0u8; buf_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| DesktopError::state_unavailable(format!("PNG frame failed: {e}")))?;
-    let _ = std::fs::remove_file(&tmp);
-    let rgba = buf[..info.buffer_size()].to_vec();
+    let mut rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width as usize).saturating_mul(info.height as usize).saturating_mul(4));
+            for c in buf[..info.buffer_size()].as_chunks::<3>().0 {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            out
+        }
+        other => {
+            return Err(DesktopError::state_unavailable(format!(
+                "Unsupported maim PNG color type: {other:?}"
+            )));
+        }
+    };
+    if !mask_rects.is_empty() {
+        crate::image_enc::mask_password_rects(&mut rgba, info.width, info.height, mask_rects);
+    }
     capture_rgba_to_encoded_image(
         rgba,
         info.width,
@@ -1104,13 +1227,15 @@ pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>,
 
 pub fn get_app_state(
     params: &GetStateParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<AppSnapshot, DesktopError> {
     let win = resolve_live_window(params.window_id, &params.app)?;
+    check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, true)?;
     let start_time = read_proc_start_time(win.pid);
 
     let mut elements = Vec::new();
-    let mut tree_text = String::new();
+    let mut lines = Vec::new();
     let mut ax_included = false;
     let mut truncated_by_nodes = false;
     let mut truncated_by_depth = false;
@@ -1133,15 +1258,9 @@ pub fn get_app_state(
                     params.interactive_only,
                 ) {
                     Ok(walked) => {
-                        if let Ok(mut map) =
-                            ATSPI_OBJS.get_or_init(|| Mutex::new(HashMap::new())).lock()
-                        {
-                            for (k, v) in walked.obj_by_element_id {
-                                map.insert(k, v);
-                            }
-                        }
+                        store_atspi_objs(win.window_id, walked.obj_by_element_id);
                         elements = walked.elements;
-                        tree_text = walked.lines.join("\n");
+                        lines = walked.lines;
                         visited_nodes = walked.visited;
                         truncated_by_nodes = walked.truncated_by_nodes;
                         truncated_by_depth = walked.truncated_by_depth;
@@ -1152,8 +1271,64 @@ pub fn get_app_state(
             }
             Err(e) => notes.push(format!("AT-SPI2 bus unavailable: {e}")),
         }
+    }
+
+    let prev_cached = session.get_by_window_id(win.window_id);
+    let password_masks: Vec<Rect> = if cfg.safety_mode.is_active() {
+        let src_els: &[ElementRecord] = if !elements.is_empty() {
+            &elements
+        } else if let Some(ref prev) = prev_cached {
+            &prev.elements
+        } else {
+            &[]
+        };
+        src_els
+            .iter()
+            .filter(|e| e.is_password)
+            .filter_map(|e| e.bounds)
+            .map(|b| Rect {
+                x: b.x - win.bounds.x,
+                y: b.y - win.bounds.y,
+                width: b.width,
+                height: b.height,
+            })
+            .collect()
     } else {
-        session.invalidate_ax(&params.app);
+        Vec::new()
+    };
+
+    let mut ocr_added = false;
+    if params.include_ocr && has_x11() {
+        let x = win.bounds.x.round() as i16;
+        let y = win.bounds.y.round() as i16;
+        let w = win.bounds.width.round().max(1.0) as u16;
+        let h = win.bounds.height.round().max(1.0) as u16;
+        let cap = if params.private_window_only {
+            x11_capture_bgra(0, 0, w, h, Some(win.window_id as u32))
+        } else {
+            x11_capture_bgra(x, y, w, h, None)
+        };
+        if let Ok((mut bgra, bw, bh)) = cap {
+            if !password_masks.is_empty() {
+                crate::image_enc::mask_password_rects(&mut bgra, bw, bh, &password_masks);
+            }
+            crate::image_enc::bgra_to_rgba_in_place(&mut bgra);
+            let ocr_recs = crate::ocr::recognize_text_from_rgba(
+                &bgra,
+                bw,
+                bh,
+                win.bounds,
+                win.window_id,
+                elements.len() + 1,
+            );
+            if !ocr_recs.is_empty() {
+                ocr_added = true;
+                for rec in ocr_recs {
+                    lines.push(format_element_line(1, &rec, win.bounds));
+                    elements.push(rec);
+                }
+            }
+        }
     }
 
     let (image_meta, screenshot_base64) = if params.include_screenshot {
@@ -1166,6 +1341,7 @@ pub fn get_app_state(
             params.image_format,
             params.max_image_bytes,
             params.region,
+            &password_masks,
         ) {
             Ok((b64, meta)) => (Some(meta), Some(b64)),
             Err(e) => {
@@ -1174,14 +1350,14 @@ pub fn get_app_state(
             }
         }
     } else {
-        let prev_meta = session
-            .get_by_window_id(win.window_id)
+        let prev_meta = prev_cached
+            .as_ref()
             .and_then(|c| c.image_meta.as_deref().cloned());
         (prev_meta, None)
     };
 
+    let tree_text = lines.join("\n");
     let tree_hash = hash_tree_text(&tree_text);
-    let prev_cached = session.get_by_window_id(win.window_id);
     let ax_delta_summary = if params.include_ax {
         if let Some(req_h) = params.since_tree_hash {
             if req_h == tree_hash {
@@ -1199,36 +1375,64 @@ pub fn get_app_state(
         } else {
             prev_cached
                 .as_ref()
+                .filter(|c| c.ax_valid && !c.elements.is_empty())
                 .map(|prev| compute_ax_delta_summary(&prev.elements, &elements))
         }
     } else {
         None
     };
-    let tree_matches = params.since_tree_hash == Some(tree_hash);
-    let image_matches = match (params.since_image_hash.as_deref(), image_meta.as_ref()) {
-        (Some(sh), Some(im)) => !im.image_hash.is_empty() && im.image_hash == sh,
-        (Some(_), None) => false,
-        (None, _) => true,
+    let ax_matches = params
+        .since_tree_hash
+        .is_some_and(|h| params.include_ax && h == tree_hash);
+    let img_matches = match (params.since_image_hash.as_deref(), image_meta.as_ref()) {
+        (Some(sh), Some(im)) => !sh.is_empty() && sh == im.image_hash,
+        (None, None) => true,
+        (None, Some(_)) => !params.include_screenshot,
+        _ => false,
     };
     let unchanged = params.only_if_changed
-        && (params.since_tree_hash.is_some() || params.since_image_hash.is_some())
-        && tree_matches
-        && image_matches;
+        && ((params.since_tree_hash.is_some() && ax_matches && img_matches)
+            || (params.since_tree_hash.is_none()
+                && params.since_image_hash.is_some()
+                && img_matches));
 
-    session.put(CachedAppState {
-        app_key: SessionStore::normalize_key(&params.app),
-        app_name: win.title.clone(),
-        pid: win.pid,
-        window_id: win.window_id,
-        window_bounds: win.bounds,
-        image_meta: image_meta.clone().map(Arc::new),
-        elements: Arc::new(elements.clone()),
-        tree_hash,
-        ax_valid: ax_included,
-        process_start_time: start_time,
-        last_unverified_action_sig: None,
-        updated_at: Instant::now(),
-    });
+    let image_meta_arc = image_meta.clone().map(Arc::new);
+    if params.include_ax || ocr_added {
+        session.put_ax_snapshot(CachedAppState {
+            app_key: SessionStore::normalize_key(&params.app),
+            app_name: win.title.clone(),
+            pid: win.pid,
+            window_id: win.window_id,
+            window_bounds: win.bounds,
+            image_meta: image_meta_arc,
+            elements: Arc::new(elements.clone()),
+            tree_hash,
+            ax_valid: ax_included || ocr_added,
+            process_start_time: start_time,
+            last_unverified_action_sig: prev_cached.and_then(|c| c.last_unverified_action_sig),
+            updated_at: Instant::now(),
+        });
+    } else if !session.update_screenshot_only(
+        &params.app,
+        win.window_id,
+        win.bounds,
+        image_meta_arc.clone(),
+    ) {
+        session.put(CachedAppState {
+            app_key: SessionStore::normalize_key(&params.app),
+            app_name: win.title.clone(),
+            pid: win.pid,
+            window_id: win.window_id,
+            window_bounds: win.bounds,
+            image_meta: image_meta_arc,
+            elements: Arc::new(Vec::new()),
+            tree_hash: 0,
+            ax_valid: false,
+            process_start_time: start_time,
+            last_unverified_action_sig: None,
+            updated_at: Instant::now(),
+        });
+    }
     let exe_alias = read_proc_exe(win.pid);
     let comm_alias = read_proc_comm(win.pid);
     session.register_aliases(
@@ -1273,7 +1477,7 @@ pub fn get_app_state(
         elements,
         image_meta,
         screenshot_base64,
-        ax_included,
+        ax_included: ax_included || ocr_added,
         tree_hash,
         unchanged: false,
         ax_delta_summary,
@@ -1295,6 +1499,7 @@ pub fn get_app_state(
 
 pub fn query_elements(
     params: &QueryParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<QueryResult, DesktopError> {
     let snap = get_app_state(
@@ -1318,6 +1523,7 @@ pub fn query_elements(
             include_ocr: false,
             diff_crop: false,
         },
+        cfg,
         session,
     )?;
     let visited = snap.elements.len();
@@ -1381,7 +1587,7 @@ fn modifier_keysyms(mods: &[Modifier]) -> Vec<u32> {
 fn x11_keysym_to_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
-    let count = max_kc.saturating_sub(min_kc) + 1;
+    let count = ((max_kc as u16).saturating_sub(min_kc as u16) + 1).min(u8::MAX as u16) as u8;
     let map = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
     let per = map.keysyms_per_keycode as usize;
     if per == 0 {
@@ -1389,10 +1595,42 @@ fn x11_keysym_to_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
     }
     for (idx, chunk) in map.keysyms.chunks_exact(per).enumerate() {
         if chunk.contains(&keysym) {
-            return Some(min_kc + idx as u8);
+            return u8::try_from(min_kc as usize + idx).ok();
         }
     }
     None
+}
+
+struct X11ModifiersGuard<'a> {
+    conn: &'a RustConnection,
+    keycodes: Vec<u8>,
+}
+
+impl<'a> X11ModifiersGuard<'a> {
+    fn press(conn: &'a RustConnection, modifiers: &[Modifier]) -> Result<Self, DesktopError> {
+        let mod_kcs: Vec<u8> = modifier_keysyms(modifiers)
+            .into_iter()
+            .filter_map(|ks| x11_keysym_to_keycode(conn, ks))
+            .collect();
+        let mut guard = Self {
+            conn,
+            keycodes: Vec::with_capacity(mod_kcs.len()),
+        };
+        for kc in mod_kcs {
+            x11_fake_key(conn, kc, true)?;
+            guard.keycodes.push(kc);
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for X11ModifiersGuard<'_> {
+    fn drop(&mut self) {
+        for &kc in self.keycodes.iter().rev() {
+            let _ = x11_fake_key(self.conn, kc, false);
+        }
+        let _ = self.conn.flush();
+    }
 }
 
 fn x11_fake_key(conn: &RustConnection, keycode: u8, press: bool) -> Result<(), DesktopError> {
@@ -1442,17 +1680,13 @@ pub fn click(
         let c = cached.as_ref().ok_or_else(|| {
             DesktopError::stale("Call `get_app_state` first before clicking an element on Linux.")
         })?;
+        check_sensitive_linux(c.pid, &c.app_name, &c.app_name, cfg, false)?;
         let rec = lookup_cached_linux_element(c, params.element_index, params.element_id.as_deref())?;
         if cfg.safety_gate {
             safety::check_target_element(&rec.role, &rec.name, &c.app_name, params.confirm)?;
         }
         if params.click_method != "global" && params.mouse_button == "left" && params.click_count <= 1 && params.modifiers.is_empty() {
-            if let Some(obj) = ATSPI_OBJS
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&rec.element_id).cloned())
-            {
+            if let Some(obj) = lookup_atspi_obj(c.window_id, &rec.element_id) {
                 if let Ok(mut src) = DbusAtspiSource::connect() {
                     if src.do_action(&obj, &["click", "press", "activate", "toggle", "jump", "open"]).is_ok() {
                         return Ok(ActionReceipt {
@@ -1475,6 +1709,7 @@ pub fn click(
         (cx, cy, c.window_id, c.pid)
     } else if let (Some(x), Some(y)) = (params.x, params.y) {
         let win = resolve_live_window(params.window_id, &params.app)?;
+        check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, false)?;
         let img_meta = cached
             .as_ref()
             .filter(|c| c.window_id == win.window_id)
@@ -1500,6 +1735,7 @@ pub fn click(
                         ImageFormat::Jpeg,
                         DEFAULT_MAX_IMAGE_BYTES,
                         None,
+                        &[],
                     ) {
                         if live_im.patch_grid.len() == 256 {
                             let nx = ((rx - win.bounds.x) / win.bounds.width.max(1.0)).clamp(0.0, 0.9999);
@@ -1543,13 +1779,7 @@ pub fn click(
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
-            let mod_kcs: Vec<u8> = modifier_keysyms(&params.modifiers)
-                .into_iter()
-                .filter_map(|ks| x11_keysym_to_keycode(&conn, ks))
-                .collect();
-            for &kc in &mod_kcs {
-                x11_fake_key(&conn, kc, true)?;
-            }
+            let mods_guard = X11ModifiersGuard::press(&conn, &params.modifiers)?;
             let xi = sx.round() as i16;
             let yi = sy.round() as i16;
             x11_fake_pointer(&conn, root, 6, 0, xi, yi)?;
@@ -1557,9 +1787,7 @@ pub fn click(
                 x11_fake_pointer(&conn, root, 4, btn, xi, yi)?;
                 x11_fake_pointer(&conn, root, 5, btn, xi, yi)?;
             }
-            for &kc in mod_kcs.iter().rev() {
-                x11_fake_key(&conn, kc, false)?;
-            }
+            drop(mods_guard);
             let _ = conn.flush();
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
@@ -1573,18 +1801,14 @@ pub fn click(
         }
     }
 
-    let _ = Command::new("xdotool")
-        .args([
-            "mousemove",
-            "--sync",
-            &format!("{}", sx.round() as i32),
-            &format!("{}", sy.round() as i32),
-            "click",
-            "--repeat",
-            &params.click_count.max(1).to_string(),
-            &btn.to_string(),
-        ])
-        .status();
+    let x_s = format!("{}", sx.round() as i32);
+    let y_s = format!("{}", sy.round() as i32);
+    let rep_s = params.click_count.max(1).to_string();
+    let btn_s = btn.to_string();
+    run_cli_tool(
+        "xdotool",
+        &["mousemove", "--sync", &x_s, &y_s, "click", "--repeat", &rep_s, &btn_s],
+    )?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
@@ -1598,10 +1822,22 @@ pub fn click(
 
 pub fn hover(
     params: &HoverParams,
-    _cfg: &DesktopConfig,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_display_session()?;
+    let hover_method = params.hover_method.trim().to_ascii_lowercase();
+    if !matches!(hover_method.as_str(), "auto" | "app_post" | "global") {
+        return Err(DesktopError::invalid_args(format!(
+            "`hover_method` must be `auto`, `app_post`, or `global` (got `{}`)",
+            params.hover_method
+        )));
+    }
+    if hover_method == "global" && !cfg.allow_global_input {
+        return Err(DesktopError::perm_denied(
+            "hover_method `global` requires WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=1",
+        ));
+    }
     let cached = params
         .window_id
         .and_then(|wid| session.get_by_window_id(wid))
@@ -1657,14 +1893,9 @@ pub fn hover(
         }
     }
 
-    let _ = Command::new("xdotool")
-        .args([
-            "mousemove",
-            "--sync",
-            &format!("{}", sx.round() as i32),
-            &format!("{}", sy.round() as i32),
-        ])
-        .status();
+    let x_s = format!("{}", sx.round() as i32);
+    let y_s = format!("{}", sy.round() as i32);
+    run_cli_tool("xdotool", &["mousemove", "--sync", &x_s, &y_s])?;
     if params.dwell_ms > 0 {
         std::thread::sleep(Duration::from_millis(params.dwell_ms.min(5000)));
     }
@@ -1692,22 +1923,18 @@ pub fn perform_secondary_action(
         .ok_or_else(|| {
             DesktopError::stale("Call `get_app_state` first before performing action on Linux.")
         })?;
+    check_sensitive_linux(cached.pid, &cached.app_name, &cached.app_name, cfg, false)?;
     let rec = lookup_cached_linux_element(
         &cached,
-        Some(params.element_index),
+        params.element_index,
         params.element_id.as_deref(),
     )?;
     if cfg.safety_gate {
         safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
     }
-    let obj = ATSPI_OBJS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&rec.element_id).cloned())
-        .ok_or_else(|| {
-            DesktopError::stale("AT-SPI2 object reference not cached; call `get_app_state`.")
-        })?;
+    let obj = lookup_atspi_obj(cached.window_id, &rec.element_id).ok_or_else(|| {
+        DesktopError::stale("AT-SPI2 object reference not cached; call `get_app_state`.")
+    })?;
     let mut src = DbusAtspiSource::connect().map_err(DesktopError::state_unavailable)?;
     let act = params.action.trim().to_ascii_lowercase();
     match act.as_str() {
@@ -1745,7 +1972,15 @@ pub fn scroll(
     ensure_display_session()?;
     let win = resolve_live_window(params.window_id, &params.app)?;
     let cached = session.get_by_window_id(win.window_id);
-    let (sx, sy) = if let (Some(x), Some(y)) = (params.x, params.y) {
+    let (sx, sy) = if params.element_index.is_some() || params.element_id.is_some() {
+        let c = cached.as_ref().ok_or_else(|| {
+            DesktopError::stale("Call `get_app_state` first before scrolling an element on Linux.")
+        })?;
+        let rec = lookup_cached_linux_element(c, params.element_index, params.element_id.as_deref())?;
+        rec.bounds
+            .map(|b| b.center())
+            .unwrap_or_else(|| win.bounds.center())
+    } else if let (Some(x), Some(y)) = (params.x, params.y) {
         resolve_point_to_screen(
             x,
             y,
@@ -1791,18 +2026,14 @@ pub fn scroll(
             });
         }
     }
-    let _ = Command::new("xdotool")
-        .args([
-            "mousemove",
-            "--sync",
-            &format!("{}", sx.round() as i32),
-            &format!("{}", sy.round() as i32),
-            "click",
-            "--repeat",
-            &count.to_string(),
-            &btn.to_string(),
-        ])
-        .status();
+    let x_s = format!("{}", sx.round() as i32);
+    let y_s = format!("{}", sy.round() as i32);
+    let cnt_s = count.to_string();
+    let btn_s = btn.to_string();
+    run_cli_tool(
+        "xdotool",
+        &["mousemove", "--sync", &x_s, &y_s, "click", "--repeat", &cnt_s, &btn_s],
+    )?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
@@ -1826,6 +2057,7 @@ pub fn drag(
         ));
     }
     let win = resolve_live_window(params.window_id, &params.app)?;
+    check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, false)?;
     let img_meta = session
         .get_by_window_id(win.window_id)
         .and_then(|c| c.image_meta);
@@ -1854,13 +2086,7 @@ pub fn drag(
     if has_x11() {
         if let Ok((conn, screen_num)) = x11_connect() {
             let root = conn.setup().roots[screen_num].root;
-            let mod_kcs: Vec<u8> = modifier_keysyms(&params.modifiers)
-                .into_iter()
-                .filter_map(|ks| x11_keysym_to_keycode(&conn, ks))
-                .collect();
-            for &kc in &mod_kcs {
-                x11_fake_key(&conn, kc, true)?;
-            }
+            let mods_guard = X11ModifiersGuard::press(&conn, &params.modifiers)?;
             x11_fake_pointer(&conn, root, 6, 0, fx.round() as i16, fy.round() as i16)?;
             x11_fake_pointer(&conn, root, 4, btn, fx.round() as i16, fy.round() as i16)?;
             let _ = conn.flush();
@@ -1871,14 +2097,15 @@ pub fn drag(
                 let t = s as f64 / steps as f64;
                 let cx = (fx + (tx - fx) * t).round() as i16;
                 let cy = (fy + (ty - fy) * t).round() as i16;
-                x11_fake_pointer(&conn, root, 6, 0, cx, cy)?;
+                if let Err(e) = x11_fake_pointer(&conn, root, 6, 0, cx, cy) {
+                    let _ = x11_fake_pointer(&conn, root, 5, btn, cx, cy);
+                    return Err(e);
+                }
                 let _ = conn.flush();
                 std::thread::sleep(Duration::from_millis(step_delay));
             }
             x11_fake_pointer(&conn, root, 5, btn, tx.round() as i16, ty.round() as i16)?;
-            for &kc in mod_kcs.iter().rev() {
-                x11_fake_key(&conn, kc, false)?;
-            }
+            drop(mods_guard);
             let _ = conn.flush();
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
@@ -1909,12 +2136,8 @@ pub fn type_text(
     ensure_display_session()?;
     let win = resolve_live_window(params.window_id, &params.app)?;
     if cfg.safety_mode.is_active() {
+        check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, false)?;
         let exe = read_proc_exe(win.pid);
-        if safety::is_sensitive_app_denylist(&exe, &win.title, &cfg.sensitive_app_denylist) {
-            return Err(DesktopError::perm_denied(
-                "[SafetyGate] Input blocked for sensitive credential/security application.",
-            ));
-        }
         let is_term = safety::is_terminal_context("", &win.class_name, &exe);
         safety::check_type_text(&params.text, is_term, params.confirm)?;
     }
@@ -1929,12 +2152,7 @@ pub fn type_text(
                 params.element_index,
                 params.element_id.as_deref(),
             ) {
-                if let Some(obj) = ATSPI_OBJS
-                    .get_or_init(|| Mutex::new(HashMap::new()))
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&rec.element_id).cloned())
-                {
+                if let Some(obj) = lookup_atspi_obj(cached.window_id, &rec.element_id) {
                     if let Ok(mut src) = DbusAtspiSource::connect() {
                         let _ = src.grab_focus(&obj);
                     }
@@ -1979,15 +2197,10 @@ pub fn press_key(
     let parsed = parse_key_spec(&params.key)?;
     let win = resolve_live_window(params.window_id, &params.app)?;
     if cfg.safety_mode.is_active() {
+        check_sensitive_linux(win.pid, &win.class_name, &win.title, cfg, false)?;
         let exe = read_proc_exe(win.pid);
-        let is_sensitive = safety::is_sensitive_app_denylist(&exe, &win.title, &cfg.sensitive_app_denylist);
-        if is_sensitive {
-            return Err(DesktopError::perm_denied(
-                "[SafetyGate] Input blocked for sensitive credential/security application.",
-            ));
-        }
         let is_term = safety::is_terminal_context("", &win.class_name, &exe);
-        safety::check_shortcut_exfiltration(&parsed, is_term || is_sensitive, cfg.safety_mode, params.confirm)?;
+        safety::check_shortcut_exfiltration(&parsed, is_term, cfg.safety_mode, params.confirm)?;
         if cfg.safety_mode.is_strict() {
             safety::check_press_key(&parsed, None, Some(&win.title), params.confirm)?;
         }
@@ -1999,18 +2212,10 @@ pub fn press_key(
     if has_x11() {
         if let Ok((conn, _)) = x11_connect() {
             if let Some(kc) = x11_keysym_to_keycode(&conn, keysym) {
-                let mod_kcs: Vec<u8> = modifier_keysyms(&parsed.modifiers)
-                    .into_iter()
-                    .filter_map(|ks| x11_keysym_to_keycode(&conn, ks))
-                    .collect();
-                for &mk in &mod_kcs {
-                    x11_fake_key(&conn, mk, true)?;
-                }
+                let mods_guard = X11ModifiersGuard::press(&conn, &parsed.modifiers)?;
                 x11_fake_key(&conn, kc, true)?;
                 x11_fake_key(&conn, kc, false)?;
-                for &mk in mod_kcs.iter().rev() {
-                    x11_fake_key(&conn, mk, false)?;
-                }
+                drop(mods_guard);
                 let _ = conn.flush();
                 return Ok(ActionReceipt {
                     delivery: DeliveryStatus::DeliveredUnverified,
@@ -2027,10 +2232,7 @@ pub fn press_key(
 
     let _ = KeyCode::Enter;
     let xdo_key = to_x11_keysym(&parsed).unwrap_or_else(|| params.key.clone());
-    let _ = Command::new("xdotool")
-        .args(["key", &xdo_key])
-        .status()
-        .map_err(|_| DesktopError::not_supported("`xdotool` is required for press_key fallback"))?;
+    run_cli_tool("xdotool", &["key", &xdo_key])?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
@@ -2055,26 +2257,25 @@ pub fn set_value(
         .ok_or_else(|| {
             DesktopError::stale("Call `get_app_state` first before set_value on Linux.")
         })?;
+    check_sensitive_linux(cached.pid, &cached.app_name, &cached.app_name, cfg, false)?;
     let rec = lookup_cached_linux_element(
         &cached,
-        Some(params.element_index),
+        params.element_index,
         params.element_id.as_deref(),
     )?;
-    if cfg.safety_gate {
-        safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+    if cfg.safety_mode.is_active() {
         if !params.value.is_empty() {
-            let is_term = safety::is_terminal_context(&rec.role, &rec.class_name, &cached.app_name);
+            let exe = read_proc_exe(cached.pid);
+            let is_term = safety::is_terminal_context(&rec.role, &rec.class_name, &exe);
             safety::check_type_text(&params.value, is_term, params.confirm)?;
         }
+        if cfg.safety_mode.is_strict() {
+            safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+        }
     }
-    let obj = ATSPI_OBJS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&rec.element_id).cloned())
-        .ok_or_else(|| {
-            DesktopError::stale("AT-SPI2 object reference not cached; call `get_app_state`.")
-        })?;
+    let obj = lookup_atspi_obj(cached.window_id, &rec.element_id).ok_or_else(|| {
+        DesktopError::stale("AT-SPI2 object reference not cached; call `get_app_state`.")
+    })?;
     let mut src = DbusAtspiSource::connect().map_err(DesktopError::state_unavailable)?;
     src.set_text(&obj, &params.value).map_err(|_| {
         DesktopError::not_supported(format!(
@@ -2134,7 +2335,7 @@ pub fn focus_window(
         }
     }
     let wid_arg = format!("0x{:x}", win.window_id);
-    let _ = Command::new("wmctrl").args(["-i", "-a", &wid_arg]).status();
+    run_cli_tool("wmctrl", &["-i", "-a", &wid_arg])?;
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "wmctrl".into(),
@@ -2181,6 +2382,7 @@ pub fn capture_screen(params: &CaptureScreenParams) -> Result<ScreenCapture, Des
         params.image_format,
         params.max_image_bytes,
         params.region,
+        &[],
     )?;
 
     let unchanged = params.only_if_changed
@@ -2257,9 +2459,7 @@ pub fn move_window(
     let tw = params.width.unwrap_or(-1);
     let th = params.height.unwrap_or(-1);
     let spec = format!("0,{tx},{ty},{tw},{th}");
-    let _ = Command::new("wmctrl")
-        .args(["-i", "-r", &wid_arg, "-e", &spec])
-        .status();
+    run_cli_tool("wmctrl", &["-i", "-r", &wid_arg, "-e", &spec])?;
     let updated = resolve_live_window(Some(win.window_id), &params.app).unwrap_or(win);
     session.update_window_bounds(updated.window_id, updated.bounds);
     Ok(ActionReceipt {
@@ -2334,6 +2534,16 @@ pub fn annotate_screen(
                     item.width.map(|w| w * bounds.width / 1000.0).unwrap_or(48.0),
                     item.height.map(|h| h * bounds.height / 1000.0).unwrap_or(48.0),
                 ),
+                CoordSpace::Screenshot => {
+                    let (scx, scy) = img_meta
+                        .as_ref()
+                        .map(|m| (m.scale_x.max(0.01), m.scale_y.max(0.01)))
+                        .unwrap_or((1.0, 1.0));
+                    (
+                        item.width.map(|w| w * scx).unwrap_or(48.0),
+                        item.height.map(|h| h * scy).unwrap_or(48.0),
+                    )
+                }
                 _ => (item.width.unwrap_or(48.0), item.height.unwrap_or(48.0)),
             };
             Rect {
@@ -2464,16 +2674,22 @@ pub fn manage_window(
     let wid_arg = format!("0x{:x}", win.window_id);
     match params.action.as_str() {
         "minimize" => {
-            let _ = Command::new("xdotool").args(["windowminimize", &wid_arg]).status();
+            run_cli_tool("xdotool", &["windowminimize", &wid_arg])?;
         }
         "maximize" => {
-            let _ = Command::new("wmctrl").args(["-i", "-r", &wid_arg, "-b", "add,maximized_vert,maximized_horz"]).status();
+            run_cli_tool(
+                "wmctrl",
+                &["-i", "-r", &wid_arg, "-b", "add,maximized_vert,maximized_horz"],
+            )?;
         }
         "restore" => {
-            let _ = Command::new("wmctrl").args(["-i", "-r", &wid_arg, "-b", "remove,maximized_vert,maximized_horz"]).status();
+            run_cli_tool(
+                "wmctrl",
+                &["-i", "-r", &wid_arg, "-b", "remove,maximized_vert,maximized_horz"],
+            )?;
         }
         "close" => {
-            let _ = Command::new("wmctrl").args(["-i", "-c", &wid_arg]).status();
+            run_cli_tool("wmctrl", &["-i", "-c", &wid_arg])?;
         }
         "snap_left" | "snap_right" | "center" => {
             let layout = list_displays()?;
@@ -2515,6 +2731,7 @@ pub fn manage_window(
     }
     if params.action == "close" {
         session.remove_window(win.window_id);
+        remove_atspi_window(win.window_id);
     }
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,

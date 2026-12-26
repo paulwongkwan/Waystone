@@ -268,9 +268,7 @@ impl McpGateway {
             .await?;
         if let Some(acct) = account {
             let _ = self.update_config(|c| {
-                c.plugins
-                    .entry(plugin_id.clone())
-                    .or_default()
+                self.plugin_entry_preserving_default(c, &plugin_id)
                     .active_oauth_account = Some(acct);
             });
         }

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use waystone_core::{AppConfig, Database, SecretVault};
 
@@ -15,6 +15,48 @@ pub struct DiagnosticCheck {
     pub name: String,
     pub status: &'static str,
     pub detail: String,
+}
+
+/// Performs a lightweight HTTP `GET /health` check on `127.0.0.1:{port}` and verifies
+/// the response is HTTP 200 JSON with `"name": "Waystone"`.
+pub fn check_waystone_health_endpoint(port: u16) -> Result<serde_json::Value, String> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+        .map_err(|e| format!("127.0.0.1:{port} is not currently listening ({e})"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(750)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Failed sending /health request to 127.0.0.1:{port}: {e}"))?;
+
+    let mut raw = Vec::new();
+    let _ = stream.take(16 * 1024).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(|| format!("127.0.0.1:{port} returned a non-HTTP response"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status_ok = status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200");
+    if !status_ok {
+        return Err(format!(
+            "127.0.0.1:{port}/health returned unexpected status: {status_line}"
+        ));
+    }
+
+    let body_trimmed = body.trim();
+    let parsed: serde_json::Value = serde_json::from_str(body_trimmed)
+        .map_err(|e| format!("127.0.0.1:{port}/health returned invalid JSON: {e}"))?;
+    if parsed.get("name").and_then(|v| v.as_str()) != Some("Waystone") {
+        return Err(format!(
+            "127.0.0.1:{port} responded to /health, but is not Waystone"
+        ));
+    }
+    Ok(parsed)
 }
 
 pub fn run_diagnostics_checks(port_override: Option<u16>) -> Vec<DiagnosticCheck> {
@@ -81,21 +123,25 @@ pub fn run_diagnostics_checks(port_override: Option<u16>) -> Vec<DiagnosticCheck
     }
 
     // 4. Gateway HTTP health check
-    let health_ok = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(400),
-    )
-    .is_ok();
-    checks.push(DiagnosticCheck {
-        id: "gateway_port".into(),
-        name: "Local Gateway Endpoint".into(),
-        status: if health_ok { "ok" } else { "warn" },
-        detail: if health_ok {
-            format!("127.0.0.1:{port} is accepting connections")
-        } else {
-            format!("127.0.0.1:{port} is not currently listening")
-        },
-    });
+    match check_waystone_health_endpoint(port) {
+        Ok(val) => {
+            let ver = val.get("version").and_then(|v| v.as_str()).unwrap_or("unknown");
+            checks.push(DiagnosticCheck {
+                id: "gateway_port".into(),
+                name: "Local Gateway Endpoint".into(),
+                status: "ok",
+                detail: format!("Waystone HTTP /health OK on 127.0.0.1:{port} (v{ver})"),
+            });
+        }
+        Err(detail) => {
+            checks.push(DiagnosticCheck {
+                id: "gateway_port".into(),
+                name: "Local Gateway Endpoint".into(),
+                status: "warn",
+                detail,
+            });
+        }
+    }
 
     // 5. AI clients check
     let agents = waystone_agents::detect_all_agents(&cfg);
@@ -207,12 +253,15 @@ pub fn write_stored_zip(out_path: &Path, entries: &[(&str, &[u8])]) -> Result<()
     Ok(())
 }
 
-pub fn export_diagnostics_zip(out_path: Option<PathBuf>) -> Result<PathBuf> {
+pub fn export_diagnostics_zip(
+    out_path: Option<PathBuf>,
+    port_override: Option<u16>,
+) -> Result<PathBuf> {
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let target = out_path.unwrap_or_else(|| {
         logging::logs_dir().join(format!("waystone-diagnostics-{ts}.zip"))
     });
-    let checks = run_diagnostics_checks(None);
+    let checks = run_diagnostics_checks(port_override);
     let doctor_report = checks
         .iter()
         .map(|c| format!("[{}] {}: {}", c.status.to_uppercase(), c.name, c.detail))
@@ -256,8 +305,11 @@ pub fn run_cli_doctor(port_override: Option<u16>) -> Result<()> {
     Ok(())
 }
 
-pub fn run_cli_export_diagnostics(out_path: Option<PathBuf>) -> Result<()> {
-    let path = export_diagnostics_zip(out_path)?;
+pub fn run_cli_export_diagnostics(
+    out_path: Option<PathBuf>,
+    port_override: Option<u16>,
+) -> Result<()> {
+    let path = export_diagnostics_zip(out_path, port_override)?;
     println!("Exported redacted diagnostics archive to {}", path.display());
     Ok(())
 }
@@ -267,8 +319,11 @@ pub fn wire_doctor_callbacks(w: &WaystoneWindow, ctx: GuiContext) {
     w.on_export_diagnostics_zip(move || {
         let c = ctx_exp.clone();
         let rt = c.rt.clone();
+        let runtime_port = c.gateway.config_snapshot().effective_port();
         rt.spawn(async move {
-            let res = tokio::task::spawn_blocking(|| export_diagnostics_zip(None)).await;
+            let res =
+                tokio::task::spawn_blocking(move || export_diagnostics_zip(None, Some(runtime_port)))
+                    .await;
             match res {
                 Ok(Ok(path)) => {
                     let _ = crate::platform::open_folder(
@@ -298,5 +353,46 @@ mod tests {
         let bytes = std::fs::read(&zip_path).unwrap();
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.windows(4).any(|w| w == b"PK\x05\x06"));
+    }
+
+    #[test]
+    fn check_waystone_health_endpoint_verifies_waystone_json() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let body = r#"{"status":"ok","name":"Waystone","version":"0.1.0"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let val = check_waystone_health_endpoint(port).unwrap();
+        assert_eq!(val["name"], "Waystone");
+        handle.join().unwrap();
+
+        // Reject a non-Waystone HTTP server listening on the port
+        let fake = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fake_port = fake.local_addr().unwrap().port();
+        let fake_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = fake.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let body = r#"{"status":"ok","name":"OtherService"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        assert!(check_waystone_health_endpoint(fake_port).is_err());
+        fake_handle.join().unwrap();
     }
 }

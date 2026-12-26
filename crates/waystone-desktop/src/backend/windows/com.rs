@@ -69,6 +69,30 @@ impl Drop for GdiObjGuard {
     }
 }
 
+/// Restores the previously selected GDI object into `dc` on drop (must be declared AFTER
+/// the `GdiObjGuard` owning the selected bitmap so it drops BEFORE `DeleteObject`).
+pub(super) struct SelectedObjGuard {
+    dc: HDC,
+    old: HGDIOBJ,
+}
+
+impl SelectedObjGuard {
+    pub(super) unsafe fn select(dc: HDC, obj: HGDIOBJ) -> Self {
+        let old = unsafe { SelectObject(dc, obj) };
+        Self { dc, old }
+    }
+}
+
+impl Drop for SelectedObjGuard {
+    fn drop(&mut self) {
+        if !self.dc.is_invalid() && !self.old.is_invalid() {
+            unsafe {
+                let _ = SelectObject(self.dc, self.old);
+            }
+        }
+    }
+}
+
 pub(super) struct TlsUiaEntry {
     uia: IUIAutomation,
     children_req: IUIAutomationCacheRequest,

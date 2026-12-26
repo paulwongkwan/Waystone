@@ -57,6 +57,56 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+async fn read_truncated_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() && !truncated {
+                return Ok(None);
+            }
+            let mut s = String::from_utf8_lossy(&buf).into_owned();
+            if truncated {
+                s.push_str("...[truncated]");
+            }
+            return Ok(Some(s));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !truncated {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if pos > remaining {
+                    buf.extend_from_slice(&avail[..remaining]);
+                    truncated = true;
+                } else {
+                    buf.extend_from_slice(&avail[..take]);
+                }
+            }
+            reader.consume(take);
+            let mut s = String::from_utf8_lossy(&buf).into_owned();
+            if truncated {
+                s.push_str("...[truncated]");
+            }
+            return Ok(Some(s));
+        }
+        let len = avail.len();
+        if !truncated {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if len > remaining {
+                buf.extend_from_slice(&avail[..remaining]);
+                truncated = true;
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
 type PendingRpcMap =
     Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, TransportError>>>>>;
 
@@ -67,7 +117,7 @@ pub struct StdioClient {
     pending: PendingRpcMap,
     notifications: broadcast::Sender<Value>,
     next_id: AtomicU64,
-    broken: AtomicBool,
+    broken: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     #[allow(dead_code)]
     stderr_done_flag: Arc<AtomicBool>,
@@ -107,7 +157,8 @@ impl StdioClient {
             let done_notify = stderr_done.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err_stream);
-                while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES).await
+                while let Ok(Some(line)) =
+                    read_truncated_line(&mut reader, MAX_STDERR_LINE_BYTES).await
                 {
                     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                     let stamped =
@@ -236,14 +287,14 @@ impl StdioClient {
             pending,
             notifications: notif_tx,
             next_id: AtomicU64::new(1),
-            broken: AtomicBool::new(false),
+            broken: broken_flag,
             stderr_tail,
             stderr_done_flag,
             stderr_done,
             job: owned_job,
         };
 
-        let _ = client
+        if let Err(err) = client
             .request_with_timeout(
                 "initialize",
                 Some(json!({
@@ -253,11 +304,19 @@ impl StdioClient {
                 })),
                 Duration::from_secs(120),
             )
-            .await?;
+            .await
+        {
+            client.shutdown().await;
+            return Err(err);
+        }
 
-        client
+        if let Err(err) = client
             .notify("notifications/initialized", Some(json!({})))
-            .await?;
+            .await
+        {
+            client.shutdown().await;
+            return Err(err);
+        }
 
         Ok(client)
     }
@@ -491,8 +550,9 @@ for line in sys.stdin:
         )
         .unwrap();
 
+        let python = if cfg!(windows) { "python" } else { "python3" };
         let client = StdioClient::spawn_and_initialize(
-            "python",
+            python,
             &["-u".into(), script.to_string_lossy().into_owned()],
             &BTreeMap::new(),
             None,
@@ -510,6 +570,76 @@ for line in sys.stdin:
         assert_eq!(r2.unwrap().content[0].text.as_deref(), Some("echo:two"));
         assert_eq!(r3.unwrap().content[0].text.as_deref(), Some("echo:three"));
         assert_eq!(r4.unwrap().content[0].text.as_deref(), Some("echo:four"));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_truncated_line_drains_oversized_stderr_and_continues() {
+        let mut payload = "A".repeat(MAX_STDERR_LINE_BYTES + 2048);
+        payload.push_str("\nsecond line\n");
+        let mut reader = BufReader::new(payload.as_bytes());
+
+        let first = read_truncated_line(&mut reader, MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.ends_with("...[truncated]"));
+        assert!(first.len() <= MAX_STDERR_LINE_BYTES + 32);
+
+        let second = read_truncated_line(&mut reader, MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, "second line\n");
+        assert!(read_truncated_line(&mut reader, MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn broken_flag_reflects_stdout_reader_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("exit_after_init.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif m == "notifications/initialized":
+        sys.stdout.close()
+        break
+"#,
+        )
+        .unwrap();
+
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let client = StdioClient::spawn_and_initialize(
+            python,
+            &["-u".into(), script.to_string_lossy().into_owned()],
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !client.is_broken() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("StdioClient.is_broken() must flip true when stdout reader hits EOF");
+        assert!(!client.is_alive().await);
         client.shutdown().await;
     }
 }

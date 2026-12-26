@@ -839,7 +839,7 @@ pub fn default_plugins() -> Vec<PluginManifest> {
         PluginManifest {
             id: "desktop-pilot".into(),
             name: "Desktop Pilot".into(),
-            description: "Native built-in Computer Use plugin (19 tools across Windows, macOS, and Linux) for desktop automation: inspect multi-monitor displays, capture full-desktop, per-display, or private-app screenshots (`capture_screen`), list apps and windows, inspect accessibility trees with delta hashes, query UI elements, wait for UI settle, move/resize windows (`move_window`), draw non-activating Guide Mode overlays (`annotate_screen`), and perform clicks, hover, scrolling, smooth dragging, typing, keyboard shortcuts, verified value updates, and `batch_actions`.".into(),
+            description: "Native built-in Computer Use plugin (23 tools across Windows, macOS, and Linux) for desktop automation: inspect multi-monitor displays, capture full-desktop, per-display, or private-app screenshots (`capture_screen`), list apps and windows, inspect accessibility trees with delta hashes, query UI elements, wait for UI settle, move/resize windows (`move_window`), draw non-activating Guide Mode overlays (`annotate_screen`), and perform clicks, hover, scrolling, smooth dragging, typing, keyboard shortcuts, verified value updates, and `batch_actions`.".into(),
             category: "Desktop".into(),
             runtime: PluginRuntime::Builtin,
             default_enabled: false,

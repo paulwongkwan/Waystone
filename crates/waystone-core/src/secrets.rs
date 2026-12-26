@@ -148,7 +148,10 @@ impl SecretVault {
         let cipher = std::fs::read(file_path)
             .with_context(|| format!("Failed to read secret vault at {}", file_path.display()))?;
         if cipher.is_empty() {
-            return Ok(BTreeMap::new());
+            anyhow::bail!(
+                "Secret vault file at {} is empty (0 bytes)",
+                file_path.display()
+            );
         }
         let plain = ZeroizingVec(vault_unprotect(key_vault_path, &cipher)?);
         let map: BTreeMap<String, String> = serde_json::from_slice(&plain.0).with_context(|| {
@@ -169,8 +172,11 @@ impl SecretVault {
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("Vault lock poisoned"))?;
-        guard.insert(key.into(), value.into());
-        Self::persist(&self.path, &guard)
+        let mut next = guard.clone();
+        next.insert(key.into(), value.into());
+        Self::persist(&self.path, &next)?;
+        *guard = next;
+        Ok(())
     }
 
     pub fn remove(&self, key: &str) -> Result<bool> {
@@ -178,11 +184,14 @@ impl SecretVault {
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("Vault lock poisoned"))?;
-        let removed = guard.remove(key).is_some();
-        if removed {
-            Self::persist(&self.path, &guard)?;
+        if !guard.contains_key(key) {
+            return Ok(false);
         }
-        Ok(removed)
+        let mut next = guard.clone();
+        next.remove(key);
+        Self::persist(&self.path, &next)?;
+        *guard = next;
+        Ok(true)
     }
 
     fn normalize_account(account: Option<&str>) -> Option<String> {
@@ -286,35 +295,32 @@ impl SecretVault {
         let plain = ZeroizingVec(serde_json::to_vec(map)?);
         let cipher = vault_protect(path, &plain.0)?;
         let tmp = unique_tmp_path(path, "secrets");
-        let write_res = (|| -> Result<()> {
-            use std::io::Write;
-            #[cfg(unix)]
-            let mut f = {
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&tmp)?
-            };
-            #[cfg(not(unix))]
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&cipher)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
+        if let Err(err) = write_secure_file(&tmp, &cipher) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
         if path.is_file() {
-            let bak = path.with_extension("bin.bak");
-            if std::fs::copy(path, &bak).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
+            // Only refresh `.bak` when the existing primary vault is non-empty and decrypts
+            // cleanly, so a corrupt primary file never overwrites a good backup.
+            if let Ok(existing_bytes) = std::fs::read(path) {
+                let existing_valid = !existing_bytes.is_empty()
+                    && vault_unprotect(path, &existing_bytes)
+                        .ok()
+                        .map(ZeroizingVec)
+                        .is_some_and(|existing_plain| {
+                            serde_json::from_slice::<BTreeMap<String, String>>(&existing_plain.0)
+                                .is_ok()
+                        });
+                if existing_valid {
+                    let bak = path.with_extension("bin.bak");
+                    let bak_tmp = unique_tmp_path(&bak, "secrets-bak");
+                    if write_secure_file(&bak_tmp, &existing_bytes).is_ok() {
+                        if rename_with_retry(&bak_tmp, &bak).is_err() {
+                            let _ = std::fs::remove_file(&bak_tmp);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&bak_tmp);
+                    }
                 }
             }
         }
@@ -324,6 +330,25 @@ impl SecretVault {
         }
         Ok(())
     }
+}
+
+fn write_secure_file(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -364,6 +389,12 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
         )
         .context("Windows DPAPI CryptProtectData failed")?;
 
+        if output.pbData.is_null() {
+            if output.cbData == 0 {
+                return Ok(Vec::new());
+            }
+            anyhow::bail!("Windows DPAPI CryptProtectData returned null output buffer");
+        }
         let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
         let result = slice.to_vec();
         let _ = LocalFree(HLOCAL(output.pbData as *mut _));
@@ -397,8 +428,15 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
         )
         .context("Windows DPAPI CryptUnprotectData failed")?;
 
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        if output.pbData.is_null() {
+            if output.cbData == 0 {
+                return Ok(Vec::new());
+            }
+            anyhow::bail!("Windows DPAPI CryptUnprotectData returned null output buffer");
+        }
+        let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
         let result = slice.to_vec();
+        zeroize_bytes(slice);
         let _ = LocalFree(HLOCAL(output.pbData as *mut _));
         Ok(result)
     }
@@ -408,36 +446,83 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
 const UNIX_VAULT_MAGIC: &[u8; 4] = b"WSV1";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn load_key_file(vault_path: &Path) -> Result<Option<[u8; 32]>> {
+    let key_path = vault_path.with_extension("key");
+    if !key_path.exists() {
+        return Ok(None);
+    }
+    let bytes = ZeroizingVec(std::fs::read(&key_path)?);
+    if bytes.0.len() != 32 {
+        anyhow::bail!(
+            "Secret vault key file at {} has invalid length {}",
+            key_path.display(),
+            bytes.0.len()
+        );
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes.0);
+    Ok(Some(key))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_key_file(vault_path: &Path, key: &[u8; 32]) -> Result<()> {
+    let key_path = vault_path.with_extension("key");
+    if let Some(parent) = key_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = unique_tmp_path(&key_path, "key");
+    if let Err(err) = write_secure_file(&tmp, key) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = rename_with_retry(&tmp, &key_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn load_or_create_key_file(vault_path: &Path) -> Result<[u8; 32]> {
     use rand::RngCore;
 
     let key_path = vault_path.with_extension("key");
     if key_path.exists() {
-        let bytes = std::fs::read(&key_path)?;
-        if bytes.len() == 32 {
+        let bytes = ZeroizingVec(std::fs::read(&key_path)?);
+        if bytes.0.len() == 32 {
             let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes);
+            key.copy_from_slice(&bytes.0);
             return Ok(key);
         }
     }
-    if let Some(parent) = key_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&key_path)?;
-        f.write_all(&key)?;
-        f.sync_all()?;
+    if let Err(err) = write_key_file(vault_path, &key) {
+        zeroize_bytes(&mut key);
+        return Err(err);
     }
     Ok(key)
+}
+
+#[cfg(target_os = "macos")]
+fn load_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
+    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    if !use_sandbox_file {
+        const SERVICE: &str = "com.waystone.gateway";
+        const ACCOUNT: &str = "vault-master-key";
+        if let Ok(existing) = security_framework::passwords::generic_password(
+            security_framework::passwords::PasswordOptions::new_generic_password(SERVICE, ACCOUNT),
+        ) {
+            let existing = ZeroizingVec(existing);
+            if existing.0.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&existing.0);
+                return Ok(key);
+            }
+        }
+    }
+    load_key_file(vault_path)?
+        .ok_or_else(|| anyhow::anyhow!("Secret vault master key not found"))
 }
 
 #[cfg(target_os = "macos")]
@@ -451,17 +536,26 @@ fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
         if let Ok(existing) = security_framework::passwords::generic_password(
             security_framework::passwords::PasswordOptions::new_generic_password(SERVICE, ACCOUNT),
         ) {
-            if existing.len() == 32 {
+            let existing = ZeroizingVec(existing);
+            if existing.0.len() == 32 {
                 let mut key = [0u8; 32];
-                key.copy_from_slice(&existing);
+                key.copy_from_slice(&existing.0);
                 return Ok(key);
             }
+        }
+        if let Ok(Some(key)) = load_key_file(vault_path) {
+            return Ok(key);
         }
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         if security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, &key).is_ok() {
             return Ok(key);
         }
+        if let Err(err) = write_key_file(vault_path, &key) {
+            zeroize_bytes(&mut key);
+            return Err(err);
+        }
+        return Ok(key);
     }
 
     load_or_create_key_file(vault_path)
@@ -487,17 +581,44 @@ fn encode_hex_key(key: &[u8; 32]) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn load_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
+    use std::process::Command;
+
+    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    if use_sandbox_file || vault_path.with_extension("key").exists() {
+        return load_key_file(vault_path)?
+            .ok_or_else(|| anyhow::anyhow!("Secret vault key file not found"));
+    }
+
+    const SERVICE: &str = "com.waystone.gateway";
+    const ACCOUNT: &str = "vault-master-key";
+
+    if let Ok(out) = Command::new("secret-tool")
+        .args(["lookup", "service", SERVICE, "account", ACCOUNT])
+        .output()
+    {
+        let stdout = ZeroizingVec(out.stdout);
+        if out.status.success() {
+            if let Some(key) = std::str::from_utf8(&stdout.0)
+                .ok()
+                .and_then(decode_hex_key)
+            {
+                return Ok(key);
+            }
+        }
+    }
+
+    anyhow::bail!("Secret vault master key not found in secret service or key file")
+}
+
+#[cfg(target_os = "linux")]
 fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
     use rand::RngCore;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
-    if use_sandbox_file {
-        return load_or_create_key_file(vault_path);
-    }
-
-    if vault_path.with_extension("key").exists() {
+    if use_sandbox_file || vault_path.with_extension("key").exists() {
         return load_or_create_key_file(vault_path);
     }
 
@@ -508,8 +629,12 @@ fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
         .args(["lookup", "service", SERVICE, "account", ACCOUNT])
         .output()
     {
+        let stdout = ZeroizingVec(out.stdout);
         if out.status.success() {
-            if let Some(key) = decode_hex_key(&String::from_utf8_lossy(&out.stdout)) {
+            if let Some(key) = std::str::from_utf8(&stdout.0)
+                .ok()
+                .and_then(decode_hex_key)
+            {
                 return Ok(key);
             }
         }
@@ -517,7 +642,7 @@ fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
 
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
-    let hex = encode_hex_key(&key);
+    let hex_bytes = ZeroizingVec(encode_hex_key(&key).into_bytes());
 
     if let Ok(mut child) = Command::new("secret-tool")
         .args([
@@ -534,7 +659,7 @@ fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
         .spawn()
     {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(hex.as_bytes());
+            let _ = stdin.write_all(&hex_bytes.0);
         }
         if let Ok(status) = child.wait() {
             if status.success() {
@@ -543,7 +668,11 @@ fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
         }
     }
 
-    load_or_create_key_file(vault_path)
+    if let Err(err) = write_key_file(vault_path, &key) {
+        zeroize_bytes(&mut key);
+        return Err(err);
+    }
+    Ok(key)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -582,7 +711,7 @@ fn vault_unprotect(vault_path: &Path, cipher_bytes: &[u8]) -> Result<Vec<u8>> {
     if cipher_bytes.len() < 16 || &cipher_bytes[..4] != UNIX_VAULT_MAGIC {
         anyhow::bail!("Corrupted or unrecognized Unix secret vault format");
     }
-    let mut key = load_or_create_unix_key(vault_path)?;
+    let mut key = load_unix_key(vault_path)?;
     let cipher_res = Aes256Gcm::new_from_slice(&key);
     zeroize_bytes(&mut key);
     let cipher = cipher_res.map_err(|_| anyhow::anyhow!("Invalid AES-256 key"))?;
@@ -690,5 +819,49 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("bin.corrupt-"))
             .collect();
         assert_eq!(corrupt_files.len(), 1);
+
+        // Recovery persist must NOT have clobbered .bak with the corrupt primary bytes.
+        let bak_loaded = SecretVault::load_entries_from_path(&bak_path, &vault_path).unwrap();
+        assert_eq!(bak_loaded.get("k1").map(String::as_str), Some("v1"));
+    }
+
+    #[test]
+    fn zero_byte_vault_triggers_backup_recovery_and_preserves_bak() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("secrets.bin");
+        let bak_path = vault_path.with_extension("bin.bak");
+        let vault = SecretVault::open_path(vault_path.clone()).unwrap();
+
+        vault.set("k1", "v1").unwrap();
+        vault.set("k2", "v2").unwrap();
+        assert!(bak_path.is_file());
+
+        // Truncate primary to 0 bytes -> must be treated as corrupt and recovered from `.bak`.
+        std::fs::write(&vault_path, b"").unwrap();
+        let recovered = SecretVault::open_path(vault_path.clone()).unwrap();
+        assert_eq!(recovered.get("k1").as_deref(), Some("v1"));
+
+        // `.bak` must still decrypt cleanly (not overwritten with 0 bytes).
+        let bak_loaded = SecretVault::load_entries_from_path(&bak_path, &vault_path).unwrap();
+        assert_eq!(bak_loaded.get("k1").map(String::as_str), Some("v1"));
+    }
+
+    #[test]
+    fn set_and_remove_are_transactional_on_persist_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("secrets.bin");
+        let vault = SecretVault::open_path(vault_path.clone()).unwrap();
+        vault.set("existing", "keep").unwrap();
+
+        // Replace file with a directory to force persist failure.
+        std::fs::remove_file(&vault_path).unwrap();
+        std::fs::create_dir(&vault_path).unwrap();
+
+        assert!(vault.set("new_key", "val").is_err());
+        assert_eq!(vault.get("new_key"), None);
+        assert_eq!(vault.get("existing").as_deref(), Some("keep"));
+
+        assert!(vault.remove("existing").is_err());
+        assert_eq!(vault.get("existing").as_deref(), Some("keep"));
     }
 }

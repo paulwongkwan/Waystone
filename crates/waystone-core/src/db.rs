@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,30 @@ use crate::models::{
 };
 
 static AUDIT_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+const SQLITE_IN_CHUNK_SIZE: usize = 500;
+
+fn dedup_strings(items: &[String]) -> Vec<&str> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.as_str()) {
+            out.push(item.as_str());
+        }
+    }
+    out
+}
+
+fn populate_temp_keep_ids(tx: &rusqlite::Transaction<'_>, ids: &[String]) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _ws_keep_ids (id TEXT PRIMARY KEY);
+         DELETE FROM _ws_keep_ids;",
+    )?;
+    let mut insert = tx.prepare("INSERT OR IGNORE INTO _ws_keep_ids(id) VALUES (?1)")?;
+    for id in ids {
+        insert.execute(params![id])?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct SkillLinkInfo {
@@ -365,15 +389,24 @@ impl Database {
 
     pub fn prune_removed_plugin_tools(&self, active_plugin_ids: &[String]) -> Result<usize> {
         self.with_conn_mut(|c| {
-            let rows = if active_plugin_ids.is_empty() {
-                c.execute("DELETE FROM tools_cache", [])?
-            } else {
+            if active_plugin_ids.is_empty() {
+                return Ok(c.execute("DELETE FROM tools_cache", [])?);
+            }
+            if active_plugin_ids.len() <= SQLITE_IN_CHUNK_SIZE {
                 let placeholders = std::iter::repeat_n("?", active_plugin_ids.len())
                     .collect::<Vec<_>>()
                     .join(",");
                 let sql = format!("DELETE FROM tools_cache WHERE plugin_id NOT IN ({placeholders})");
-                c.execute(&sql, rusqlite::params_from_iter(active_plugin_ids.iter()))?
-            };
+                return Ok(c.execute(&sql, rusqlite::params_from_iter(active_plugin_ids.iter()))?);
+            }
+            let tx = c.transaction()?;
+            populate_temp_keep_ids(&tx, active_plugin_ids)?;
+            let rows = tx.execute(
+                "DELETE FROM tools_cache WHERE plugin_id NOT IN (SELECT id FROM _ws_keep_ids)",
+                [],
+            )?;
+            tx.execute("DELETE FROM _ws_keep_ids", [])?;
+            tx.commit()?;
             Ok(rows)
         })
     }
@@ -382,38 +415,44 @@ impl Database {
         if enabled_plugins.is_empty() {
             return Ok(Vec::new());
         }
+        let unique = dedup_strings(enabled_plugins);
         self.with_conn(|c| {
-            let placeholders = std::iter::repeat_n("?", enabled_plugins.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT qualified_name, plugin_id, tool_name, description, input_schema, annotations_json, updated_at
-                 FROM tools_cache WHERE plugin_id IN ({placeholders})
-                 ORDER BY qualified_name ASC"
-            );
-            let mut stmt = c.prepare(&sql)?;
-            let params_iter = rusqlite::params_from_iter(enabled_plugins.iter());
-            let rows = stmt.query_map(params_iter, |row| {
-                let schema_str: String = row.get(4)?;
-                let schema = serde_json::from_str(&schema_str)
-                    .unwrap_or_else(|_| serde_json::json!({"type": "object"}));
-                let ann_str: Option<String> = row.get(5)?;
-                let annotations = ann_str
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<ToolAnnotations>(s).ok());
-                Ok(ToolRecord {
-                    qualified_name: row.get(0)?,
-                    plugin_id: row.get(1)?,
-                    tool_name: row.get(2)?,
-                    description: row.get(3)?,
-                    input_schema: schema,
-                    annotations,
-                    updated_at: row.get(6)?,
-                })
-            })?;
             let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
+            for chunk in unique.chunks(SQLITE_IN_CHUNK_SIZE) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT qualified_name, plugin_id, tool_name, description, input_schema, annotations_json, updated_at
+                     FROM tools_cache WHERE plugin_id IN ({placeholders})
+                     ORDER BY qualified_name ASC"
+                );
+                let mut stmt = c.prepare(&sql)?;
+                let params_iter = rusqlite::params_from_iter(chunk.iter().copied());
+                let rows = stmt.query_map(params_iter, |row| {
+                    let schema_str: String = row.get(4)?;
+                    let schema = serde_json::from_str(&schema_str)
+                        .unwrap_or_else(|_| serde_json::json!({"type": "object"}));
+                    let ann_str: Option<String> = row.get(5)?;
+                    let annotations = ann_str
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<ToolAnnotations>(s).ok());
+                    Ok(ToolRecord {
+                        qualified_name: row.get(0)?,
+                        plugin_id: row.get(1)?,
+                        tool_name: row.get(2)?,
+                        description: row.get(3)?,
+                        input_schema: schema,
+                        annotations,
+                        updated_at: row.get(6)?,
+                    })
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            if unique.len() > SQLITE_IN_CHUNK_SIZE {
+                out.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
             }
             Ok(out)
         })
@@ -465,18 +504,24 @@ impl Database {
         if enabled_plugins.is_empty() {
             return Ok(0);
         }
+        let unique = dedup_strings(enabled_plugins);
         self.with_conn(|c| {
-            let placeholders = std::iter::repeat_n("?", enabled_plugins.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT COUNT(*) FROM tools_cache WHERE plugin_id IN ({placeholders})"
-            );
-            let mut stmt = c.prepare(&sql)?;
-            let count: i64 = stmt.query_row(rusqlite::params_from_iter(enabled_plugins.iter()), |r| {
-                r.get(0)
-            })?;
-            Ok(count.max(0) as usize)
+            let mut total = 0usize;
+            for chunk in unique.chunks(SQLITE_IN_CHUNK_SIZE) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT COUNT(*) FROM tools_cache WHERE plugin_id IN ({placeholders})"
+                );
+                let mut stmt = c.prepare(&sql)?;
+                let count: i64 =
+                    stmt.query_row(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                        r.get(0)
+                    })?;
+                total += count.max(0) as usize;
+            }
+            Ok(total)
         })
     }
 
@@ -590,7 +635,7 @@ impl Database {
             let tx = c.transaction()?;
             if keep_qnames.is_empty() {
                 tx.execute("DELETE FROM skills WHERE source=?1", params![source])?;
-            } else {
+            } else if keep_qnames.len() <= SQLITE_IN_CHUNK_SIZE {
                 let placeholders = std::iter::repeat_n("?", keep_qnames.len())
                     .collect::<Vec<_>>()
                     .join(",");
@@ -603,6 +648,13 @@ impl Database {
                     all_params.push(q);
                 }
                 tx.execute(&sql, all_params.as_slice())?;
+            } else {
+                populate_temp_keep_ids(&tx, keep_qnames)?;
+                tx.execute(
+                    "DELETE FROM skills WHERE source=?1 AND qualified_name NOT IN (SELECT id FROM _ws_keep_ids)",
+                    params![source],
+                )?;
+                tx.execute("DELETE FROM _ws_keep_ids", [])?;
             }
             tx.commit()?;
             Ok(())
@@ -920,19 +972,22 @@ impl Database {
         if qnames.is_empty() {
             return Ok(out);
         }
-        let placeholders = std::iter::repeat_n("?", qnames.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT qualified_name, tag FROM skill_tags WHERE qualified_name IN ({placeholders}) ORDER BY tag ASC"
-        );
-        let mut stmt = c.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(qnames.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for r in rows {
-            let (q, t) = r?;
-            out.entry(q).or_default().push(t);
+        let unique = dedup_strings(qnames);
+        for chunk in unique.chunks(SQLITE_IN_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT qualified_name, tag FROM skill_tags WHERE qualified_name IN ({placeholders}) ORDER BY tag ASC"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (q, t) = r?;
+                out.entry(q).or_default().push(t);
+            }
         }
         Ok(out)
     }
@@ -945,26 +1000,29 @@ impl Database {
         if qnames.is_empty() {
             return Ok(out);
         }
-        let placeholders = std::iter::repeat_n("?", qnames.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT qualified_name, rel_path, size_bytes, sha256 FROM skill_files WHERE qualified_name IN ({placeholders}) ORDER BY rel_path ASC"
-        );
-        let mut stmt = c.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(qnames.iter()), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                SkillFileEntry {
-                    rel_path: r.get(1)?,
-                    size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
-                    sha256: r.get(3)?,
-                },
-            ))
-        })?;
-        for r in rows {
-            let (q, f) = r?;
-            out.entry(q).or_default().push(f);
+        let unique = dedup_strings(qnames);
+        for chunk in unique.chunks(SQLITE_IN_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT qualified_name, rel_path, size_bytes, sha256 FROM skill_files WHERE qualified_name IN ({placeholders}) ORDER BY rel_path ASC"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    SkillFileEntry {
+                        rel_path: r.get(1)?,
+                        size_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                        sha256: r.get(3)?,
+                    },
+                ))
+            })?;
+            for r in rows {
+                let (q, f) = r?;
+                out.entry(q).or_default().push(f);
+            }
         }
         Ok(out)
     }
@@ -996,7 +1054,7 @@ impl Database {
         let should_prune = AUDIT_WRITE_COUNTER
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(32);
-        let limit = retention_limit.max(100) as i64;
+        let limit = retention_limit.max(100).min(i64::MAX as usize) as i64;
         self.with_conn(|c| {
             c.execute(
                 "INSERT INTO audit_logs (ts, kind, target, plugin_id, duration_ms, ok, message)
@@ -1022,12 +1080,13 @@ impl Database {
     }
 
     pub fn recent_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>> {
+        let limit_i64 = limit.min(i64::MAX as usize) as i64;
         self.with_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT id, ts, kind, target, plugin_id, duration_ms, ok, message
                  FROM audit_logs ORDER BY id DESC LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![limit as i64], |r| {
+            let rows = stmt.query_map(params![limit_i64], |r| {
                 Ok(AuditLogEntry {
                     id: r.get(0)?,
                     ts: r.get(1)?,
@@ -1224,5 +1283,92 @@ mod tests {
             .with_conn(|c| Ok(c.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(timeout, 5000);
+    }
+
+    #[test]
+    fn recent_audit_logs_clamps_usize_max_and_chunked_in_queries_handle_over_500_items() {
+        let db = Database::open_in_memory().unwrap();
+        db.log_audit("call_tool", "p0__t0", Some("p0"), 1, true, "ok")
+            .unwrap();
+        // Should not wrap to -1 or fail
+        let logs = db.recent_audit_logs(usize::MAX).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(db.recent_audit_logs(0).unwrap().len(), 0);
+
+        // Insert > 500 plugins/tools and skills to exercise chunked IN / temp-table NOT IN paths.
+        let mut plugin_ids = Vec::new();
+        let mut qnames = Vec::new();
+        for i in 0..605 {
+            let pid = format!("p{i:04}");
+            plugin_ids.push(pid.clone());
+            db.replace_plugin_tools(
+                &pid,
+                &[ToolRecord {
+                    plugin_id: pid.clone(),
+                    tool_name: "ping".into(),
+                    qualified_name: format!("{pid}__ping"),
+                    description: "ping".into(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    annotations: None,
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                }],
+            )
+            .unwrap();
+            let qname = format!("owner/skill-{i:04}");
+            qnames.push(qname.clone());
+            let mut entry = test_entry(&qname, "dir:big", None, None, true);
+            entry.tags = vec![format!("t{}", i % 5)];
+            entry.files = vec![SkillFileEntry {
+                rel_path: "references/a.md".into(),
+                size_bytes: 10,
+                sha256: "abc".into(),
+            }];
+            db.upsert_skill(&entry).unwrap();
+        }
+        // Extra plugin & skill to be pruned
+        db.replace_plugin_tools(
+            "stale",
+            &[ToolRecord {
+                plugin_id: "stale".into(),
+                tool_name: "old".into(),
+                qualified_name: "stale__old".into(),
+                description: "old".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                annotations: None,
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+        db.upsert_skill(&test_entry("owner/stale", "dir:big", None, None, true))
+            .unwrap();
+
+        // Include duplicate plugin ID to ensure dedup across chunks
+        let mut query_pids = plugin_ids.clone();
+        query_pids.push("p0000".into());
+        assert_eq!(db.count_tools_for_plugins(&query_pids).unwrap(), 605);
+        let tools = db.list_tools_for_plugins(&query_pids).unwrap();
+        assert_eq!(tools.len(), 605);
+        assert_eq!(tools[0].qualified_name, "p0000__ping");
+        assert_eq!(tools[604].qualified_name, "p0604__ping");
+
+        let pruned = db.prune_removed_plugin_tools(&plugin_ids).unwrap();
+        assert_eq!(pruned, 1);
+
+        db.remove_skills_by_source_not_in("dir:big", &qnames).unwrap();
+        let remaining: i64 = db
+            .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM skills", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(remaining, 605);
+
+        let (tags_map, files_map) = db
+            .with_conn(|c| {
+                Ok((
+                    Database::get_skill_tags_batch(c, &qnames)?,
+                    Database::get_skill_files_batch(c, &qnames)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(tags_map.len(), 605);
+        assert_eq!(files_map.len(), 605);
     }
 }

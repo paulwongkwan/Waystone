@@ -14,8 +14,9 @@ pub struct SecurityFinding {
 pub fn scan_skill_security(content: &str, files: &[SkillFileEntry]) -> Vec<SecurityFinding> {
     let mut findings = Vec::new();
 
-    // 1. Invisible bidi override / zero-width characters
-    if content.chars().any(|c| {
+    // 1. Invisible bidi override / zero-width characters (allow a single standard leading UTF-8 BOM)
+    let scan_content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    if scan_content.chars().any(|c| {
         matches!(
             c,
             '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
@@ -98,5 +99,19 @@ mod tests {
         assert!(res.iter().any(|f| f.code == "INVISIBLE_UNICODE"));
         assert!(res.iter().any(|f| f.code == "REMOTE_EXEC_PATTERN"));
         assert!(res.iter().any(|f| f.code == "EXECUTABLE_RESOURCE"));
+    }
+
+    #[test]
+    fn allows_single_leading_utf8_bom_but_flags_embedded_bom() {
+        let clean_with_bom = "\u{FEFF}---\nname: ok\ndescription: clean\n---\n# Hello\n";
+        let findings = scan_skill_security(clean_with_bom, &[]);
+        assert!(
+            !findings.iter().any(|f| f.code == "INVISIBLE_UNICODE"),
+            "Single leading BOM should not trigger INVISIBLE_UNICODE: {findings:?}"
+        );
+
+        let embedded_bom = "\u{FEFF}Hello\u{FEFF}world\n";
+        let findings2 = scan_skill_security(embedded_bom, &[]);
+        assert!(findings2.iter().any(|f| f.code == "INVISIBLE_UNICODE"));
     }
 }

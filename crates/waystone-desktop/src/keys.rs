@@ -47,6 +47,15 @@ pub fn parse_key_spec(spec: &str) -> Result<ParsedKey, DesktopError> {
 
     let parts: Vec<&str> = if trimmed == "+" {
         vec!["+"]
+    } else if let Some(prefix) = trimmed.strip_suffix('+') {
+        let prefix_trimmed = prefix.trim_end();
+        if let Some(mods_part) = prefix_trimmed.strip_suffix('+') {
+            let mut v: Vec<&str> = mods_part.split('+').collect();
+            v.push("+");
+            v
+        } else {
+            trimmed.split('+').collect()
+        }
     } else {
         trimmed.split('+').collect()
     };
@@ -149,8 +158,9 @@ fn parse_single_key(raw: &str) -> Result<KeyCode, DesktopError> {
     Ok(code)
 }
 
-/// Maps `KeyCode` to Windows Virtual-Key code (`VK_*`).
-pub fn to_windows_vk(key: KeyCode) -> Option<u16> {
+/// Maps `KeyCode` to Windows `(Virtual-Key code, needs_shift)`.
+pub fn to_windows_vk(key: KeyCode) -> Option<(u16, bool)> {
+    let mut needs_shift = false;
     let vk = match key {
         KeyCode::Enter => 0x0D,
         KeyCode::Tab => 0x09,
@@ -172,25 +182,51 @@ pub fn to_windows_vk(key: KeyCode) -> Option<u16> {
         KeyCode::Pause => 0x13,
         KeyCode::F(n) if (1..=24).contains(&n) => 0x6F + n as u16,
         KeyCode::Numpad(n) if n <= 9 => 0x60 + n as u16,
-        KeyCode::Char(c) => match c.to_ascii_uppercase() {
-            'A'..='Z' | '0'..='9' => c.to_ascii_uppercase() as u16,
-            ';' | ':' => 0xBA,
-            '=' | '+' => 0xBB,
-            ',' | '<' => 0xBC,
-            '-' | '_' => 0xBD,
-            '.' | '>' => 0xBE,
-            '/' | '?' => 0xBF,
-            '`' | '~' => 0xC0,
-            '[' | '{' => 0xDB,
-            '\\' | '|' => 0xDC,
-            ']' | '}' => 0xDD,
-            '\'' | '"' => 0xDE,
+        KeyCode::Char(c) => match c {
+            'a'..='z' => c.to_ascii_uppercase() as u16,
+            'A'..='Z' => {
+                needs_shift = true;
+                c as u16
+            }
+            '0'..='9' => c as u16,
+            '!' => { needs_shift = true; b'1' as u16 }
+            '@' => { needs_shift = true; b'2' as u16 }
+            '#' => { needs_shift = true; b'3' as u16 }
+            '$' => { needs_shift = true; b'4' as u16 }
+            '%' => { needs_shift = true; b'5' as u16 }
+            '^' => { needs_shift = true; b'6' as u16 }
+            '&' => { needs_shift = true; b'7' as u16 }
+            '*' => { needs_shift = true; b'8' as u16 }
+            '(' => { needs_shift = true; b'9' as u16 }
+            ')' => { needs_shift = true; b'0' as u16 }
+            ';' => 0xBA,
+            ':' => { needs_shift = true; 0xBA }
+            '=' => 0xBB,
+            '+' => { needs_shift = true; 0xBB }
+            ',' => 0xBC,
+            '<' => { needs_shift = true; 0xBC }
+            '-' => 0xBD,
+            '_' => { needs_shift = true; 0xBD }
+            '.' => 0xBE,
+            '>' => { needs_shift = true; 0xBE }
+            '/' => 0xBF,
+            '?' => { needs_shift = true; 0xBF }
+            '`' => 0xC0,
+            '~' => { needs_shift = true; 0xC0 }
+            '[' => 0xDB,
+            '{' => { needs_shift = true; 0xDB }
+            '\\' => 0xDC,
+            '|' => { needs_shift = true; 0xDC }
+            ']' => 0xDD,
+            '}' => { needs_shift = true; 0xDD }
+            '\'' => 0xDE,
+            '"' => { needs_shift = true; 0xDE }
             ' ' => 0x20,
             _ => return None,
         },
         _ => return None,
     };
-    Some(vk)
+    Some((vk, needs_shift))
 }
 
 /// Returns true if a Windows virtual-key code requires `KEYEVENTF_EXTENDEDKEY`.
@@ -475,28 +511,29 @@ mod tests {
         let p1 = parse_key_spec("Return").unwrap();
         assert!(p1.modifiers.is_empty());
         assert_eq!(p1.key, KeyCode::Enter);
-        assert_eq!(to_windows_vk(p1.key), Some(0x0D));
+        assert_eq!(to_windows_vk(p1.key), Some((0x0D, false)));
         assert_eq!(to_x11_keysym(&p1).as_deref(), Some("Return"));
 
         let p2 = parse_key_spec("Ctrl+Shift+A").unwrap();
         assert_eq!(p2.modifiers, vec![Modifier::Ctrl, Modifier::Shift]);
         assert_eq!(p2.key, KeyCode::Char('A'));
-        assert_eq!(to_windows_vk(p2.key), Some(b'A' as u16));
+        assert_eq!(to_windows_vk(p2.key), Some((b'A' as u16, true)));
         assert_eq!(to_x11_keysym(&p2).as_deref(), Some("ctrl+shift+A"));
 
         let p3 = parse_key_spec("super+c").unwrap();
         assert_eq!(p3.modifiers, vec![Modifier::Super]);
         assert_eq!(p3.key, KeyCode::Char('c'));
+        assert_eq!(to_windows_vk(p3.key), Some((b'C' as u16, false)));
         assert_eq!(to_x11_keysym(&p3).as_deref(), Some("super+c"));
 
         let p4 = parse_key_spec("KP_0").unwrap();
         assert_eq!(p4.key, KeyCode::Numpad(0));
-        assert_eq!(to_windows_vk(p4.key), Some(0x60));
+        assert_eq!(to_windows_vk(p4.key), Some((0x60, false)));
         assert_eq!(to_x11_keysym(&p4).as_deref(), Some("KP_0"));
 
         let p5 = parse_key_spec("F12").unwrap();
         assert_eq!(p5.key, KeyCode::F(12));
-        assert_eq!(to_windows_vk(p5.key), Some(0x7B));
+        assert_eq!(to_windows_vk(p5.key), Some((0x7B, false)));
         assert_eq!(to_x11_keysym(&p5).as_deref(), Some("F12"));
 
         let p6 = parse_key_spec("Ctrl+plus").unwrap();
@@ -509,5 +546,48 @@ mod tests {
         assert_eq!(to_x11_keysym_code(KeyCode::Enter), Some(0xff0d));
         assert_eq!(to_x11_keysym_code(KeyCode::F(5)), Some(0xffc2));
         assert_eq!(to_x11_keysym_code(KeyCode::Char('a')), Some(0x61));
+    }
+
+    #[test]
+    fn parses_plus_chords_and_windows_vk_shift_flags() {
+        let p_plus = parse_key_spec("+").unwrap();
+        assert!(p_plus.modifiers.is_empty());
+        assert_eq!(p_plus.key, KeyCode::Char('+'));
+
+        let ctrl_plus = parse_key_spec("Ctrl++").unwrap();
+        assert_eq!(ctrl_plus.modifiers, vec![Modifier::Ctrl]);
+        assert_eq!(ctrl_plus.key, KeyCode::Char('+'));
+
+        let ctrl_shift_plus = parse_key_spec("Ctrl+Shift++").unwrap();
+        assert_eq!(ctrl_shift_plus.modifiers, vec![Modifier::Ctrl, Modifier::Shift]);
+        assert_eq!(ctrl_shift_plus.key, KeyCode::Char('+'));
+
+        let spaced_plus = parse_key_spec("Ctrl + +").unwrap();
+        assert_eq!(spaced_plus.modifiers, vec![Modifier::Ctrl]);
+        assert_eq!(spaced_plus.key, KeyCode::Char('+'));
+
+        assert!(parse_key_spec("Ctrl+").is_err());
+        assert!(parse_key_spec("++").is_err());
+
+        for (ch, expected_vk, expected_shift) in [
+            ('+', 0xBB, true),
+            ('=', 0xBB, false),
+            (':', 0xBA, true),
+            (';', 0xBA, false),
+            ('?', 0xBF, true),
+            ('/', 0xBF, false),
+            ('{', 0xDB, true),
+            ('[', 0xDB, false),
+            ('"', 0xDE, true),
+            ('\'', 0xDE, false),
+            ('A', b'A' as u16, true),
+            ('a', b'A' as u16, false),
+        ] {
+            assert_eq!(
+                to_windows_vk(KeyCode::Char(ch)),
+                Some((expected_vk, expected_shift)),
+                "unexpected vk/shift for `{ch}`"
+            );
+        }
     }
 }

@@ -35,10 +35,21 @@ impl TransportError {
     }
 }
 
+fn deserialize_optional_id<'de, D>(deserializer: D) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Value::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]
@@ -48,7 +59,11 @@ pub struct JsonRpcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -206,5 +221,21 @@ mod tests {
         assert_eq!(re_encoded["content"][0]["mimeType"], "image/png");
         assert_eq!(re_encoded["content"][1]["resource"]["uri"], "file:///a.txt");
         assert_eq!(re_encoded["structuredContent"]["count"], 2);
+    }
+
+    #[test]
+    fn json_rpc_request_distinguishes_missing_id_from_explicit_null_id() {
+        let notif: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"ping"}"#).unwrap();
+        assert!(notif.id.is_none());
+
+        let null_id_req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap();
+        assert_eq!(null_id_req.id, Some(Value::Null));
+
+        let resp = JsonRpcResponse::err(Some(Value::Null), -32600, "Invalid Request");
+        let v = serde_json::to_value(&resp).unwrap();
+        assert!(v.as_object().unwrap().contains_key("id"));
+        assert!(v["id"].is_null());
     }
 }

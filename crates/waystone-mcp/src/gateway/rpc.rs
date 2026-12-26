@@ -30,7 +30,11 @@ impl McpGateway {
         session_id: &str,
         req: JsonRpcRequest,
     ) -> Option<JsonRpcResponse> {
-        // Notifications have no id and expect no JSON-RPC response.
+        self.metrics
+            .rpc_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Notifications have no id (missing id field) and expect no JSON-RPC response.
+        // Note: an explicit `"id": null` is deserialized as `Some(Value::Null)` and IS a request.
         let is_notification = req.id.is_none() || req.method.starts_with("notifications/");
         let id = req.id.clone();
 
@@ -47,11 +51,10 @@ impl McpGateway {
 
         if req.method == "notifications/cancelled" {
             if let Some(req_id_val) = req.params.as_ref().and_then(|p| p.get("requestId")) {
-                let key = req_id_val.to_string();
-                if let Ok(guard) = self.inflight_cancels.try_lock() {
-                    if let Some(flag) = guard.get(&key) {
-                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                let key = (session_id.to_string(), req_id_val.to_string());
+                let guard = self.inflight_cancels.lock().await;
+                if let Some(flag) = guard.get(&key) {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             return None;
@@ -91,6 +94,9 @@ impl McpGateway {
             "tools/call" => {
                 let params = req.params.unwrap_or(Value::Null);
                 let Some(params_obj) = params.as_object() else {
+                    if is_notification {
+                        return None;
+                    }
                     return Some(JsonRpcResponse::err(
                         id,
                         -32602,
@@ -102,6 +108,9 @@ impl McpGateway {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 else {
+                    if is_notification {
+                        return None;
+                    }
                     return Some(JsonRpcResponse::err(
                         id,
                         -32602,
@@ -484,6 +493,9 @@ impl McpGateway {
                 };
 
                 if kind == "skills" {
+                    self.metrics
+                        .search_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let res = self.handle_skill_search(&args, parsed_limit.unwrap_or(20));
                     let ms = start.elapsed().as_millis() as i64;
                     return match res {
@@ -594,6 +606,9 @@ impl McpGateway {
                         }
                     }
                 } else if has_skill_filters {
+                    self.metrics
+                        .search_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     json!({
                         "query": query,
                         "count": 0,
@@ -705,7 +720,7 @@ impl McpGateway {
                         limits.timeout = std::time::Duration::from_millis(ms);
                     }
                     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let cancel_key = req_id.map(|v| v.to_string());
+                    let cancel_key = req_id.map(|v| (session_id.to_string(), v.to_string()));
                     if let Some(ref k) = cancel_key {
                         self.inflight_cancels
                             .lock()
@@ -968,6 +983,75 @@ impl McpGateway {
         }
     }
 
+    /// Runs synchronous pre-flight validation (tool resolution, enabled check, block check, and
+    /// JSON Schema validation) without dispatching to upstream servers. Used by Code Mode so
+    /// schema-invalid or blocked calls do not consume mutating-tool-call quotas.
+    pub(crate) fn preflight_validate_tool_call(
+        &self,
+        raw_name: &str,
+        arguments: &Value,
+    ) -> std::result::Result<(), String> {
+        let trimmed = raw_name.trim();
+        if trimmed.starts_with("skill:") {
+            return Ok(());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "waystone__load_skill" | "waystone:load_skill" => {
+                if let Some(def) = waystone_builtin_control_tools()
+                    .into_iter()
+                    .find(|t| t.qualified_name == "waystone__load_skill")
+                {
+                    validate_arguments_against_schema(&def.input_schema, arguments)
+                        .map_err(|err| format!("Invalid arguments for `waystone__load_skill`: {err}"))?;
+                }
+                return Ok(());
+            }
+            "waystone__add_plugin"
+            | "waystone:add_plugin"
+            | "waystone__add_tool"
+            | "waystone:add_tool"
+            | "waystone__remove_plugin"
+            | "waystone:remove_plugin"
+            | "waystone__remove_tool"
+            | "waystone:remove_tool" => return Ok(()),
+            _ => {}
+        }
+
+        let (plugin_id, tool_name) = self
+            .resolve_tool_target(raw_name)
+            .map_err(|e| e.to_string())?;
+        let cfg = self.config_snapshot();
+        let Some(manifest) = self
+            .all_manifests_from_cfg(&cfg)
+            .into_iter()
+            .find(|m| m.id == plugin_id)
+        else {
+            return Err(format!("Plugin `{plugin_id}` not found"));
+        };
+        if !cfg.is_plugin_enabled(&manifest.id, manifest.default_enabled) {
+            return Err(format!(
+                "Plugin `{}` is currently disabled in Waystone. Enable it in the Plugins tab first.",
+                manifest.id
+            ));
+        }
+        if let Some(reason) = self.is_tool_blocked(&manifest.id, &tool_name) {
+            return Err(reason);
+        }
+        if let Some(rec) = self
+            .db
+            .get_tool_by_qualified_name(&format!("{plugin_id}__{tool_name}"))
+            .ok()
+            .flatten()
+        {
+            if let Err(err) = validate_arguments_against_schema(&rec.input_schema, arguments) {
+                return Err(format!(
+                    "Invalid arguments for `{plugin_id}__{tool_name}`: {err}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn call_discovered_tool(&self, raw_name: &str, arguments: Value) -> McpCallToolResult {
         self.call_discovered_tool_inner(raw_name, arguments).await
     }
@@ -1114,7 +1198,6 @@ impl McpGateway {
             .any(|t| t == &tool_name || t == &format!("{plugin_id}__{tool_name}"));
         let needs_approval = explicit_approval
             || (cfg.require_mutating_tool_approval
-                && self.approval.has_ui_subscriber()
                 && crate::gateway::safety::is_tool_mutating_with_annotations(
                     &tool_name,
                     annotations,
@@ -1328,8 +1411,16 @@ impl McpGateway {
             .acquire_plugin_permit(&manifest.id, user_cfg.max_concurrency)
             .await;
 
+        let allow_private = self.config_snapshot().allow_private_remote_mcp;
         let out = self
-            .invoke_plugin_tool_raw(manifest, user_cfg, tool_name, arguments.clone())
+            .invoke_plugin_tool_raw(
+                manifest,
+                user_cfg,
+                tool_name,
+                arguments.clone(),
+                is_read_only,
+                allow_private,
+            )
             .await?;
 
         if cacheable && !out.is_error {
@@ -1345,6 +1436,8 @@ impl McpGateway {
         user_cfg: &PluginUserConfig,
         tool_name: &str,
         arguments: Value,
+        is_read_only: bool,
+        allow_private: bool,
     ) -> Result<McpCallToolResult> {
         match &manifest.runtime {
             PluginRuntime::Builtin => {
@@ -1423,7 +1516,9 @@ impl McpGateway {
             }
             PluginRuntime::Stdio { .. } => {
                 let client = self.get_or_spawn_stdio(manifest, user_cfg).await?;
-                match client.call_tool(tool_name, arguments.clone()).await {
+                let call_res = client.call_tool(tool_name, arguments.clone()).await;
+                self.touch_stdio_last_used(&manifest.id, &client).await;
+                match call_res {
                     Ok(out) => {
                         self.clear_respawn_backoff(&manifest.id);
                         Ok(out)
@@ -1431,18 +1526,26 @@ impl McpGateway {
                     Err(e) => {
                         let msg = e.to_string();
                         let is_timeout = msg.contains("Timed out");
-                        let pre_response_dead = msg.contains("stdio write failed")
-                            || (!is_timeout && !client.is_alive().await);
-                        if !client.is_alive().await {
+                        let pre_send_dead = msg.contains("stdio write failed")
+                            || msg.contains("stdio client is closed")
+                            || msg.contains("stdio stdin closed");
+                        let process_dead = !client.is_alive().await;
+                        if process_dead {
                             self.stop_stdio_plugin(&manifest.id).await;
                         }
-                        if pre_response_dead {
+                        // Only retry mutating tools when failure happened strictly before transmission;
+                        // read-only tools may also retry once if the process exited before replying.
+                        let safe_to_retry =
+                            pre_send_dead || (is_read_only && !is_timeout && process_dead);
+                        if safe_to_retry {
                             self.append_plugin_log(
                                 &manifest.id,
                                 format!("Stdio process exited before handling `{tool_name}`; respawning once"),
                             );
                             let fresh = self.get_or_spawn_stdio(manifest, user_cfg).await?;
-                            match fresh.call_tool(tool_name, arguments).await {
+                            let retry_res = fresh.call_tool(tool_name, arguments).await;
+                            self.touch_stdio_last_used(&manifest.id, &fresh).await;
+                            match retry_res {
                                 Ok(out) => {
                                     self.clear_respawn_backoff(&manifest.id);
                                     Ok(out)
@@ -1500,13 +1603,15 @@ impl McpGateway {
                     let args_clone = arguments.clone();
                     async move {
                         self.http_client
-                            .call_tool_with_policy(
+                            .call_tool_with_options(
                                 url,
                                 eff_auth.as_ref(),
                                 tool_name,
                                 args_clone,
                                 Some(accept_lang),
                                 elicitation_policy,
+                                is_read_only,
+                                allow_private,
                             )
                             .await
                     }
@@ -1525,9 +1630,19 @@ impl McpGateway {
             return Ok(("waystone".to_string(), "load_skill".to_string()));
         }
         if let Some((p, t)) = trimmed.split_once("__") {
+            if p.is_empty() || t.is_empty() {
+                anyhow::bail!(
+                    "Invalid qualified tool name `{trimmed}`: expected `<plugin>__<tool>`"
+                );
+            }
             return Ok((p.to_string(), t.to_string()));
         }
         if let Some((p, t)) = trimmed.split_once(':') {
+            if p.is_empty() || t.is_empty() {
+                anyhow::bail!(
+                    "Invalid qualified tool name `{trimmed}`: expected `<plugin>:<tool>`"
+                );
+            }
             return Ok((p.to_string(), t.to_string()));
         }
         let enabled = self.enabled_plugin_ids();

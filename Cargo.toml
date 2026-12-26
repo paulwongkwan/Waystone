@@ -7,6 +7,7 @@ members = [
     "crates/waystone-mcp",
     "crates/waystone-agents",
     "crates/waystone-server",
+    "crates/waystone-ui",
     "crates/waystone-app",
 ]
 
@@ -20,8 +21,8 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
-toml = "0.8"
-toml_edit = "0.22"
+toml = "1"
+toml_edit = "0.25"
 tokio = { version = "1.43", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "io-std", "process", "macros", "net", "signal"] }
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
@@ -44,7 +45,8 @@ security-framework = "3"
 libc = "0.2"
 tray-icon = "0.19"
 muda = "0.15"
-png = "0.17"
+png = "0.18"
+slint = { version = "1.14", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std", "accessibility"] }
 ksni = { version = "0.3", features = ["blocking"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -77,6 +79,9 @@ windows = { version = "0.58", features = [
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.waystone-ui]
 debug = false
 
 [profile.dev.build-override]

@@ -17,7 +17,8 @@ reqwest.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-slint = { version = "1.14", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "std", "accessibility"] }
+slint.workspace = true
+waystone-ui = { path = "../waystone-ui" }
 waystone-core = { path = "../waystone-core" }
 waystone-skills = { path = "../waystone-skills" }
 waystone-mcp = { path = "../waystone-mcp" }
@@ -36,9 +37,6 @@ png.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
 png.workspace = true
-
-[build-dependencies]
-slint-build = "1.14"
 
 [dev-dependencies]
 tempfile.workspace = true

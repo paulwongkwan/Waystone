@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
@@ -135,7 +135,7 @@ pub use hooks::ScopedInputMonitor;
 pub use input::{click, clipboard_op, drag, focus_window, hover, manage_window, move_window, perform_secondary_action, press_key, scroll, set_value, type_text};
 pub use overlay::{annotate_screen, clear_overlays};
 pub use uia::query_elements;
-pub use window_enum::{list_apps, list_displays, list_windows};
+pub use window_enum::{check_window_alive, list_apps, list_displays, list_windows};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +586,69 @@ mod tests {
             }
             Err(e) => panic!("capture_screen failed on unlocked desktop: {e:?}"),
         }
+    }
+
+    #[test]
+    fn compute_range_step_supports_fractional_sliders_and_clamps_to_bounds() {
+        // Fractional slider [0.0, 1.0] with small_change = 0.05
+        let up = compute_range_step(0.25, 0.05, Some(0.0), Some(1.0), true);
+        assert!((up - 0.30).abs() < 1e-9, "got {up}");
+        let down = compute_range_step(0.25, 0.05, Some(0.0), Some(1.0), false);
+        assert!((down - 0.20).abs() < 1e-9, "got {down}");
+
+        // Clamping at upper and lower bounds
+        assert_eq!(compute_range_step(0.98, 0.05, Some(0.0), Some(1.0), true), 1.0);
+        assert_eq!(compute_range_step(0.02, 0.05, Some(0.0), Some(1.0), false), 0.0);
+
+        // Zero/invalid small_change falls back to 1.0 and still clamps to [min, max]
+        assert_eq!(compute_range_step(0.5, 0.0, Some(0.0), Some(1.0), true), 1.0);
+        assert_eq!(compute_range_step(5.0, 0.0, Some(0.0), Some(10.0), true), 6.0);
+    }
+
+    #[test]
+    fn preview_for_error_redacts_secrets_and_geometry_helpers_do_not_overflow() {
+        let redacted = preview_for_error("Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig");
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+
+        let redacted_key = preview_for_error("token sk-proj-abcdef1234567890abcdef1234567890");
+        assert!(!redacted_key.contains("sk-proj-abcdef"));
+
+        // Extreme i32 inputs must not panic/overflow
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let _ = compensate_dwm_frame_rect(i32::MAX, i32::MIN, i32::MAX, i32::MAX, rect, rect);
+        let (ax, ay) = map_virtual_screen_point(i32::MAX, i32::MIN, i32::MIN, i32::MAX, 1920, 1080);
+        assert!((0..=65535).contains(&ax));
+        assert!((0..=65535).contains(&ay));
+    }
+
+    #[test]
+    fn scoped_input_monitor_supports_nesting_and_double_esc_latches_kill_switch() {
+        let latch = Arc::new(AtomicBool::new(false));
+        let mut outer = ScopedInputMonitor::start_with_kill_latch(Some(Arc::clone(&latch)))
+            .expect("outer monitor");
+        {
+            let inner = ScopedInputMonitor::start_with_kill_latch(None).expect("inner monitor");
+            drop(inner);
+        }
+        // After dropping the inner monitor, the outer monitor must STILL receive events!
+        hooks::forward_hook_event(UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t_ms: 100,
+        });
+        hooks::forward_hook_event(UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t_ms: 250,
+        });
+        let err = outer.check_user_takeover().unwrap_err();
+        assert!(err.message.contains("Emergency stop"), "unexpected: {}", err.message);
+        assert!(latch.load(Ordering::Acquire), "KillAll must set kill_latched!");
+        drop(outer);
     }
 }

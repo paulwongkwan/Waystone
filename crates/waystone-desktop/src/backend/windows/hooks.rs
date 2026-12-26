@@ -80,20 +80,28 @@ impl Drop for HeldModifiersGuard {
     }
 }
 
-pub(super) static HOOK_SINK: OnceLock<Mutex<Option<mpsc::Sender<UserEvent>>>> = OnceLock::new();
+type HookSinkList = Vec<(u64, mpsc::Sender<UserEvent>)>;
+
+pub(super) static NEXT_HOOK_SUB_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static HOOK_SINKS: OnceLock<Mutex<HookSinkList>> = OnceLock::new();
 pub(super) static HOOK_CLOCK: OnceLock<Instant> = OnceLock::new();
-pub(super) static HOOK_LOST: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn hook_now_ms() -> u64 {
     HOOK_CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+pub(super) fn remove_hook_subscriber(sub_id: u64) {
+    if let Some(sinks) = HOOK_SINKS.get() {
+        if let Ok(mut guard) = sinks.lock() {
+            guard.retain(|(id, _)| *id != sub_id);
+        }
+    }
+}
+
 pub(super) fn forward_hook_event(ev: UserEvent) {
-    if let Some(sink) = HOOK_SINK.get() {
-        if let Ok(guard) = sink.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(ev);
-            }
+    if let Some(sinks) = HOOK_SINKS.get() {
+        if let Ok(mut guard) = sinks.lock() {
+            guard.retain(|(_, tx)| tx.send(ev).is_ok());
         }
     }
 }
@@ -146,24 +154,42 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 /// Scoped low-level keyboard/mouse monitor active only during multi-step operations.
-/// Zero background threads when idle.
+/// Zero background threads when idle. Supports nested monitors via unique subscriber IDs.
 pub struct ScopedInputMonitor {
+    sub_id: u64,
     rx: mpsc::Receiver<UserEvent>,
     thread_id: u32,
     arbiter: InputArbiter,
+    hook_lost: Arc<AtomicBool>,
+    kill_latched: Option<Arc<AtomicBool>>,
 }
 
 impl ScopedInputMonitor {
+    #[allow(dead_code)]
     pub fn start() -> Option<Self> {
+        Self::start_with_kill_latch(None)
+    }
+
+    pub fn start_with_kill_latch(kill_latched: Option<Arc<AtomicBool>>) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
-        let sink = HOOK_SINK.get_or_init(|| Mutex::new(None));
-        *sink.lock().ok()? = Some(tx);
-        HOOK_LOST.store(false, Ordering::SeqCst);
+        let sub_id = NEXT_HOOK_SUB_ID.fetch_add(1, Ordering::Relaxed);
+        let sinks = HOOK_SINKS.get_or_init(|| Mutex::new(Vec::new()));
+        {
+            let mut guard = sinks.lock().ok()?;
+            guard.push((sub_id, tx));
+        }
         hook_now_ms();
+        let hook_lost = Arc::new(AtomicBool::new(false));
+        let hook_lost_thread = Arc::clone(&hook_lost);
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_thread = Arc::clone(&abort);
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
-        std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("waystone-desktop-monitor".into())
             .spawn(move || unsafe {
+                if abort_thread.load(Ordering::Acquire) {
+                    return;
+                }
                 let module = GetModuleHandleW(None)
                     .ok()
                     .map(|m| windows::Win32::Foundation::HINSTANCE(m.0))
@@ -183,18 +209,32 @@ impl ScopedInputMonitor {
                         return;
                     }
                 };
+                if abort_thread.load(Ordering::Acquire) {
+                    let _ = UnhookWindowsHookEx(kb);
+                    let _ = UnhookWindowsHookEx(ms);
+                    return;
+                }
                 let mut msg = MSG::default();
                 // Force creation of the thread message queue BEFORE signaling readiness so
                 // an immediate Drop -> PostThreadMessageW(WM_QUIT) can never be lost.
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                let _ = ready_tx.send(Some(GetCurrentThreadId()));
+                if ready_tx.send(Some(GetCurrentThreadId())).is_err()
+                    || abort_thread.load(Ordering::Acquire)
+                {
+                    let _ = UnhookWindowsHookEx(kb);
+                    let _ = UnhookWindowsHookEx(ms);
+                    return;
+                }
                 loop {
+                    if abort_thread.load(Ordering::Acquire) {
+                        break;
+                    }
                     let gm = GetMessageW(&mut msg, None, 0, 0).0;
                     if gm == 0 {
                         break;
                     }
                     if gm == -1 {
-                        HOOK_LOST.store(true, Ordering::SeqCst);
+                        hook_lost_thread.store(true, Ordering::SeqCst);
                         break;
                     }
                     let _ = TranslateMessage(&msg);
@@ -202,13 +242,35 @@ impl ScopedInputMonitor {
                 }
                 let _ = UnhookWindowsHookEx(kb);
                 let _ = UnhookWindowsHookEx(ms);
-            })
-            .ok()?;
-        let thread_id = ready_rx.recv_timeout(Duration::from_millis(500)).ok()??;
+            });
+        if spawn_res.is_err() {
+            remove_hook_subscriber(sub_id);
+            return None;
+        }
+        let thread_id = match ready_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Some(tid)) => tid,
+            Ok(None) => {
+                remove_hook_subscriber(sub_id);
+                return None;
+            }
+            Err(_) => {
+                abort.store(true, Ordering::Release);
+                if let Ok(Some(tid)) = ready_rx.try_recv() {
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                remove_hook_subscriber(sub_id);
+                return None;
+            }
+        };
         Some(Self {
+            sub_id,
             rx,
             thread_id,
             arbiter: InputArbiter::new(),
+            hook_lost,
+            kill_latched,
         })
     }
 
@@ -217,25 +279,32 @@ impl ScopedInputMonitor {
     }
 
     pub fn check_user_takeover(&mut self) -> Result<(), DesktopError> {
-        if HOOK_LOST.swap(false, Ordering::SeqCst) {
+        if self.hook_lost.swap(false, Ordering::SeqCst) {
             return Err(DesktopError::action_failed(
                 "Aborted: input safety hook stopped unexpectedly.",
             ));
         }
+        let mut interrupted = false;
         while let Ok(ev) = self.rx.try_recv() {
             match self.arbiter.observe(ev, true) {
                 ArbiterDecision::Ignore => {}
                 ArbiterDecision::Interrupt => {
-                    return Err(DesktopError::action_failed(
-                        "Interrupted by user mouse/keyboard input.",
-                    ));
+                    interrupted = true;
                 }
                 ArbiterDecision::KillAll => {
+                    if let Some(ref latch) = self.kill_latched {
+                        latch.store(true, Ordering::Release);
+                    }
                     return Err(DesktopError::action_failed(
                         "Emergency stop: Esc pressed twice by user.",
                     ));
                 }
             }
+        }
+        if interrupted {
+            return Err(DesktopError::action_failed(
+                "Interrupted by user mouse/keyboard input.",
+            ));
         }
         Ok(())
     }
@@ -243,16 +312,7 @@ impl ScopedInputMonitor {
 
 impl Drop for ScopedInputMonitor {
     fn drop(&mut self) {
-        if let Some(sink) = HOOK_SINK.get() {
-            if let Ok(mut g) = sink.lock() {
-                if let Some(ref tx) = *g {
-                    // Only clear if our receiver is still the active sink (prevents nested clobber).
-                    if tx.send(UserEvent { kind: UserEventKind::KeyUp, tag: EVENT_TAG, t_ms: 0 }).is_err() {
-                        *g = None;
-                    }
-                }
-            }
-        }
+        remove_hook_subscriber(self.sub_id);
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }

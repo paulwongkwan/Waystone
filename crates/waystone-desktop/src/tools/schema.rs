@@ -376,7 +376,9 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "duration_ms": { "type": "integer", "minimum": 250, "maximum": 30000, "description": "Auto-fade duration in ms (default 4000)" },
                     "items": {
                         "type": "array",
-                        "description": "Annotation shapes to render on-screen",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "description": "Annotation shapes to render on-screen (1..=64)",
                         "items": {
                             "type": "object",
                             "properties": {

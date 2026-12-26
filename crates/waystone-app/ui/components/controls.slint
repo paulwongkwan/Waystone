@@ -687,6 +687,7 @@ export component PluginServerCard inherits Rectangle {
     in property <color> ok-fg;
     in property <color> info-bg;
     in property <color> info-fg;
+    in property <length> window-width: 1000px;
     in property <color> warn-bg;
     in property <color> warn-fg;
     in property <color> err-bg;
@@ -706,9 +707,9 @@ export component PluginServerCard inherits Rectangle {
     callback delete-custom-plugin(string);
     callback toggle-plugin-keep-warm(string, bool);
 
-    property <bool> compact-header: root.width < 760px;
-    property <bool> compact-actions: root.width < (root.is-my-catalog && root.p.requires-oauth && root.p.oauth-signed-in ? 900px : 780px);
-    property <bool> ultra-compact: root.width < 510px;
+    property <bool> compact-header: root.window-width < 1020px;
+    property <bool> compact-actions: root.window-width < (root.is-my-catalog && root.p.requires-oauth && root.p.oauth-signed-in ? 1140px : 1040px);
+    property <bool> ultra-compact: root.window-width < 780px;
     property <bool> has-auth-actions: p.requires-oauth || p.has-secret-key || p.is-filesystem || p.has-setup-instructions;
     property <bool> has-status-badges: (!is-my-catalog && !p.runtime-found)
         || (is-my-catalog && p.running && p.runtime-label != "Built-in" && p.runtime-label != "Remote")
@@ -769,7 +770,7 @@ export component PluginServerCard inherits Rectangle {
                         neutral-bg: root.neutral-bg;
                         neutral-fg: root.neutral-fg;
                     }
-                    if root.width >= 920px && root.has-status-badges : PluginStatusBadges {
+                    if root.window-width >= 1180px && root.has-status-badges : PluginStatusBadges {
                         p: root.p;
                         is-my-catalog: root.is-my-catalog;
                         ok-bg: root.ok-bg;
@@ -780,7 +781,7 @@ export component PluginServerCard inherits Rectangle {
                         err-fg: root.err-fg;
                     }
                 }
-                if !root.compact-header && root.width < 920px && root.has-status-badges : PluginStatusBadges {
+                if !root.compact-header && root.window-width < 1180px && root.has-status-badges : PluginStatusBadges {
                     p: root.p;
                     is-my-catalog: root.is-my-catalog;
                     ok-bg: root.ok-bg;
@@ -930,6 +931,7 @@ export component PluginServerCard inherits Rectangle {
 
 export component AgentClientCard inherits Rectangle {
     in property <AgentRow> agent;
+    in property <length> window-width: 1000px;
     in property <bool> is-dark;
     in property <int> guidance-skill-stub-tokens;
     in property <int> guidance-rule-tokens;
@@ -952,8 +954,8 @@ export component AgentClientCard inherits Rectangle {
     callback set-agent-guidance-mode(string, string);
     callback open-agent-config(string);
 
-    property <bool> compact-card: self.width < 660px;
-    property <bool> narrow-guidance: self.width < 460px;
+    property <bool> compact-card: root.window-width < 940px;
+    property <bool> narrow-guidance: root.window-width < 760px;
 
     vertical-stretch: 0;
     border-radius: 10px;

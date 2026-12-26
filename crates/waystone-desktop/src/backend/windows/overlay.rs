@@ -89,6 +89,16 @@ pub fn annotate_screen(
                     item.width.map(|w| w * bounds.width / 1000.0).unwrap_or(48.0),
                     item.height.map(|h| h * bounds.height / 1000.0).unwrap_or(48.0),
                 ),
+                crate::model::CoordSpace::Screenshot => {
+                    let (scx, scy) = img_meta
+                        .as_ref()
+                        .map(|m| (m.scale_x.max(0.01), m.scale_y.max(0.01)))
+                        .unwrap_or((1.0, 1.0));
+                    (
+                        item.width.map(|w| w * scx).unwrap_or(48.0),
+                        item.height.map(|h| h * scy).unwrap_or(48.0),
+                    )
+                }
                 _ => (item.width.unwrap_or(48.0), item.height.unwrap_or(48.0)),
             };
             Rect {
@@ -177,13 +187,14 @@ pub fn annotate_screen(
                 ..Default::default()
             };
             if let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
                 if !bits.is_null() {
                     std::ptr::copy_nonoverlapping(
                         canvas.bgra.as_ptr(),
                         bits as *mut u8,
                         canvas.bgra.len(),
                     );
-                    let old = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+                    let _sel_guard = SelectedObjGuard::select(mem_dc, HGDIOBJ(hbmp.0));
                     let pt_dst = POINT { x: ox, y: oy };
                     let sz = SIZE {
                         cx: canvas.width as i32,
@@ -208,9 +219,7 @@ pub fn annotate_screen(
                         ULW_ALPHA,
                     );
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    SelectObject(mem_dc, old);
                 }
-                let _ = DeleteObject(HGDIOBJ(hbmp.0));
             }
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);

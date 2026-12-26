@@ -335,6 +335,11 @@ pub fn resolve_point_to_screen(
     bounds: Rect,
     image_meta: Option<&ImageMeta>,
 ) -> Result<(f64, f64), DesktopError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(DesktopError::invalid_args(
+            "Coordinates `x` and `y` must be finite numbers",
+        ));
+    }
     match coord_space {
         CoordSpace::Window => Ok((bounds.x + x, bounds.y + y)),
         CoordSpace::Screen => Ok((x, y)),
@@ -731,5 +736,28 @@ mod tests {
         store.register_aliases(9001, &["chrome".into(), "chromium\0Chromium".into()]);
         assert_eq!(store.get("chrome").unwrap().window_id, 9001);
         assert_eq!(store.get("chromium").unwrap().window_id, 9001);
+    }
+
+    #[test]
+    fn resolve_point_to_screen_rejects_non_finite_coords() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 800.0,
+        };
+        for space in [
+            CoordSpace::Window,
+            CoordSpace::Screen,
+            CoordSpace::Normalized,
+            CoordSpace::Screenshot,
+        ] {
+            assert!(resolve_point_to_screen(f64::NAN, 10.0, space, None, bounds, None).is_err());
+            assert!(resolve_point_to_screen(10.0, f64::INFINITY, space, None, bounds, None).is_err());
+            assert!(
+                resolve_point_to_screen(f64::NEG_INFINITY, 10.0, space, None, bounds, None)
+                    .is_err()
+            );
+        }
     }
 }

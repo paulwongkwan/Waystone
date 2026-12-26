@@ -164,6 +164,12 @@ pub enum SkillResolution {
     NotFound,
 }
 
+fn parse_json_string_vec(raw: Option<String>) -> Vec<String> {
+    raw.as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Clone)]
 pub struct SkillCatalog {
     db: Database,
@@ -211,11 +217,23 @@ impl SkillCatalog {
                 |r| r.get(0),
             )?;
             let total = total_i64.max(0) as usize;
+            if offset >= total {
+                let freshness = Database::read_freshness_conn(c)?;
+                return Ok(SkillListResponse {
+                    items: Vec::new(),
+                    total,
+                    page,
+                    page_size,
+                    has_more: false,
+                    freshness,
+                });
+            }
 
             let list_sql = format!(
                 "SELECT s.qualified_name, s.name, s.owner, s.description, s.category,
                         s.version, s.license, s.plugin_id, s.source, s.source_url, s.available,
-                        s.usage_count, s.last_used_at, s.updated_at
+                        s.usage_count, s.last_used_at, s.updated_at,
+                        s.requires_plugins, s.requires_tools, s.homepage_url, s.pinned_commit
                  FROM skills s
                  WHERE {where_sql}
                  ORDER BY {order_sql}
@@ -224,7 +242,7 @@ impl SkillCatalog {
 
             let mut page_params = bind_vals.clone();
             page_params.push(SqlValue::Integer(page_size as i64));
-            page_params.push(SqlValue::Integer(offset as i64));
+            page_params.push(SqlValue::Integer(offset.min(i64::MAX as usize) as i64));
 
             let mut stmt = c.prepare(&list_sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
@@ -243,6 +261,10 @@ impl SkillCatalog {
                     r.get::<_, i64>(11)?.max(0) as u64,
                     r.get::<_, Option<String>>(12)?,
                     r.get::<_, String>(13)?,
+                    r.get::<_, Option<String>>(14)?,
+                    r.get::<_, Option<String>>(15)?,
+                    r.get::<_, Option<String>>(16)?,
+                    r.get::<_, Option<String>>(17)?,
                 ))
             })?;
 
@@ -270,6 +292,10 @@ impl SkillCatalog {
                 usage_count,
                 last_used_at,
                 updated_at,
+                requires_plugins_raw,
+                requires_tools_raw,
+                homepage_url,
+                pinned_commit,
             ) in raw_items
             {
                 let tags = tags_map.get(&qualified_name).cloned().unwrap_or_default();
@@ -289,10 +315,10 @@ impl SkillCatalog {
                     usage_count,
                     last_used_at,
                     updated_at,
-                    requires_plugins: Vec::new(),
-                    requires_tools: Vec::new(),
-                    homepage_url: None,
-                    pinned_commit: None,
+                    requires_plugins: parse_json_string_vec(requires_plugins_raw),
+                    requires_tools: parse_json_string_vec(requires_tools_raw),
+                    homepage_url,
+                    pinned_commit,
                 });
             }
 
@@ -340,7 +366,8 @@ impl SkillCatalog {
             let row = c.query_row(
                 "SELECT qualified_name, name, owner, description, category, version, license,
                         plugin_id, source, source_url, skill_path, inline_content, available,
-                        usage_count, last_used_at, last_synced_at, updated_at
+                        usage_count, last_used_at, last_synced_at, updated_at,
+                        requires_plugins, requires_tools, homepage_url, pinned_commit
                  FROM skills WHERE qualified_name=?1",
                 params![qualified_name],
                 |r| {
@@ -362,6 +389,10 @@ impl SkillCatalog {
                         r.get::<_, Option<String>>(14)?,
                         r.get::<_, Option<String>>(15)?,
                         r.get::<_, String>(16)?,
+                        r.get::<_, Option<String>>(17)?,
+                        r.get::<_, Option<String>>(18)?,
+                        r.get::<_, Option<String>>(19)?,
+                        r.get::<_, Option<String>>(20)?,
                     ))
                 },
             )?;
@@ -384,6 +415,10 @@ impl SkillCatalog {
                 last_used_at,
                 last_synced_at,
                 updated_at,
+                requires_plugins_raw,
+                requires_tools_raw,
+                homepage_url,
+                pinned_commit,
             ) = row;
 
             let tags = Database::get_skill_tags(c, &qname)?;
@@ -392,7 +427,12 @@ impl SkillCatalog {
 
             let content = if include_content {
                 if let Some(ref p) = skill_path {
-                    std::fs::read_to_string(p).ok().or(inline_content)
+                    crate::parser::read_file_to_string_capped(
+                        std::path::Path::new(p),
+                        crate::parser::MAX_SKILL_MD_BYTES,
+                    )
+                    .ok()
+                    .or(inline_content)
                 } else {
                     inline_content
                 }
@@ -421,10 +461,10 @@ impl SkillCatalog {
                 files,
                 content,
                 freshness,
-                requires_plugins: Vec::new(),
-                requires_tools: Vec::new(),
-                homepage_url: None,
-                pinned_commit: None,
+                requires_plugins: parse_json_string_vec(requires_plugins_raw),
+                requires_tools: parse_json_string_vec(requires_tools_raw),
+                homepage_url,
+                pinned_commit,
             }))
         })
     }
@@ -672,7 +712,8 @@ impl SkillCatalog {
                 let row = c
                     .query_row(
                         "SELECT qualified_name, name, owner, description, category,
-                                version, license, plugin_id, source, source_url, available
+                                version, license, plugin_id, source, source_url, available,
+                                requires_plugins, requires_tools, homepage_url, pinned_commit
                          FROM skills WHERE qualified_name=?1",
                         params![qname],
                         |r| {
@@ -688,6 +729,10 @@ impl SkillCatalog {
                                 r.get::<_, String>(8)?,
                                 r.get::<_, Option<String>>(9)?,
                                 r.get::<_, i64>(10)? != 0,
+                                r.get::<_, Option<String>>(11)?,
+                                r.get::<_, Option<String>>(12)?,
+                                r.get::<_, Option<String>>(13)?,
+                                r.get::<_, Option<String>>(14)?,
                             ))
                         },
                     )
@@ -711,6 +756,10 @@ impl SkillCatalog {
                         source,
                         source_url,
                         available,
+                        requires_plugins_raw,
+                        requires_tools_raw,
+                        homepage_url,
+                        pinned_commit,
                     )) => {
                         let tags = Database::get_skill_tags(c, &qualified_name)?;
                         let status = if available { "ok" } else { "unavailable" }.to_string();
@@ -730,10 +779,10 @@ impl SkillCatalog {
                                 source,
                                 source_url,
                                 available,
-                                requires_plugins: Vec::new(),
-                                requires_tools: Vec::new(),
-                                homepage_url: None,
-                                pinned_commit: None,
+                                requires_plugins: parse_json_string_vec(requires_plugins_raw),
+                                requires_tools: parse_json_string_vec(requires_tools_raw),
+                                homepage_url,
+                                pinned_commit,
                             }),
                         });
                     }
@@ -836,12 +885,15 @@ fn build_filter_where(filter: &SkillFilter) -> (String, Vec<SqlValue>) {
     let mut clauses = vec!["1=1".to_string()];
     let mut vals: Vec<SqlValue> = Vec::new();
 
+    const MAX_SEARCH_TOKENS: usize = 16;
+    const MAX_FILTER_TAGS: usize = 64;
+
     if let Some(q) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if q.chars().count() > 512 {
             clauses.push("0=1".to_string());
             return (clauses.join(" AND "), vals);
         }
-        for tok in q.split_whitespace() {
+        for tok in q.split_whitespace().take(MAX_SEARCH_TOKENS) {
             let escaped = tok
                 .to_lowercase()
                 .replace('\\', "\\\\")
@@ -858,11 +910,13 @@ fn build_filter_where(filter: &SkillFilter) -> (String, Vec<SqlValue>) {
         }
     }
 
+    let mut seen_tags = HashSet::new();
     let norm_tags: Vec<String> = filter
         .tags
         .iter()
         .map(|t| t.trim().to_lowercase())
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty() && seen_tags.insert(t.clone()))
+        .take(MAX_FILTER_TAGS)
         .collect();
     if !norm_tags.is_empty() {
         let placeholders = std::iter::repeat_n("?", norm_tags.len())
@@ -1251,5 +1305,94 @@ mod tests {
         );
         assert_eq!(cat.read_skill_file(&qname, "/etc/passwd").unwrap(), None);
         assert_eq!(cat.read_skill_file(&qname, "").unwrap(), None);
+    }
+
+    #[test]
+    fn persisted_extra_metadata_columns_round_trip_in_list_get_and_batch() {
+        let db = Database::open_in_memory().unwrap();
+        let entry = SkillIndexEntry {
+            qualified_name: "acme/full-meta".into(),
+            name: "full-meta".into(),
+            owner: "acme".into(),
+            description: "Skill with full metadata".into(),
+            category: Some("dev".into()),
+            tags: vec!["meta".into()],
+            version: Some("2.0".into()),
+            license: Some("MIT".into()),
+            plugin_id: Some("github".into()),
+            requires_plugins: vec!["github".into(), "linear".into()],
+            requires_tools: vec!["github__create_issue".into()],
+            source: "local".into(),
+            source_url: Some("https://example.com/SKILL.md".into()),
+            homepage_url: Some("https://acme.example.com/skills/full-meta".into()),
+            pinned_commit: Some("abc123def456".into()),
+            etag: None,
+            skill_path: None,
+            inline_content: Some("# Full Meta".into()),
+            available: true,
+            files: vec![],
+        };
+        db.upsert_skill(&entry).unwrap();
+        let cat = SkillCatalog::new(db);
+
+        let listed = cat.list_skills(&SkillListQuery::default()).unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].requires_plugins, vec!["github", "linear"]);
+        assert_eq!(listed.items[0].requires_tools, vec!["github__create_issue"]);
+        assert_eq!(
+            listed.items[0].homepage_url.as_deref(),
+            Some("https://acme.example.com/skills/full-meta")
+        );
+        assert_eq!(listed.items[0].pinned_commit.as_deref(), Some("abc123def456"));
+
+        let detail = cat.get_skill("acme/full-meta", true, false).unwrap().unwrap();
+        assert_eq!(detail.requires_plugins, vec!["github", "linear"]);
+        assert_eq!(detail.requires_tools, vec!["github__create_issue"]);
+        assert_eq!(
+            detail.homepage_url.as_deref(),
+            Some("https://acme.example.com/skills/full-meta")
+        );
+        assert_eq!(detail.pinned_commit.as_deref(), Some("abc123def456"));
+
+        let batch = cat.batch_metadata(vec!["acme/full-meta".into()]).unwrap();
+        let meta = batch.items[0].metadata.as_ref().unwrap();
+        assert_eq!(meta.requires_plugins, vec!["github", "linear"]);
+        assert_eq!(meta.requires_tools, vec!["github__create_issue"]);
+        assert_eq!(
+            meta.homepage_url.as_deref(),
+            Some("https://acme.example.com/skills/full-meta")
+        );
+        assert_eq!(meta.pinned_commit.as_deref(), Some("abc123def456"));
+    }
+
+    #[test]
+    fn list_skills_handles_huge_page_offset_and_many_tokens_and_tags() {
+        let cat = seed_catalog();
+        // Huge page number must not wrap offset as negative i64 and return rows
+        let empty = cat
+            .list_skills(&SkillListQuery {
+                page: usize::MAX,
+                page_size: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.total, 4);
+        assert!(!empty.has_more);
+
+        // Many search tokens & many tags should be capped safely without hitting SQLite limits
+        let many_tags: Vec<String> = (0..1000).map(|i| format!("tag{i}")).collect();
+        let many_tokens = (0..100).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" ");
+        let res = cat
+            .list_skills(&SkillListQuery {
+                filter: SkillFilter {
+                    q: Some(many_tokens),
+                    tags: many_tags,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res.total, 0);
     }
 }

@@ -76,6 +76,37 @@ pub(super) fn opt_signed_i64(args: &Value, key: &str) -> Result<Option<i64>, Des
         .ok_or_else(|| DesktopError::invalid_args(format!("`{key}` must be an integer")))
 }
 
+pub(super) fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, DesktopError> {
+    let Some(n) = opt_signed_i64(args, key)? else {
+        return Ok(None);
+    };
+    i32::try_from(n).map(Some).map_err(|_| {
+        DesktopError::invalid_args(format!(
+            "`{key}` ({n}) is out of 32-bit signed integer range"
+        ))
+    })
+}
+
+pub(super) fn opt_u64_clamped(
+    args: &Value,
+    key: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, DesktopError> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = v.as_u64() else {
+        return Err(DesktopError::invalid_args(format!(
+            "`{key}` must be a non-negative integer"
+        )));
+    };
+    Ok(Some(n.clamp(min, max)))
+}
+
 pub(super) fn opt_f64(args: &Value, key: &str) -> Result<Option<f64>, DesktopError> {
     let Some(v) = args.get(key) else {
         return Ok(None);
@@ -155,11 +186,21 @@ pub(super) fn parse_u64_hash(args: &Value, key: &str) -> Result<Option<u64>, Des
         return Ok(Some(n));
     }
     if let Some(s) = v.as_str() {
-        let trimmed = s.trim().trim_start_matches("0x");
-        if let Ok(n) = trimmed.parse::<u64>() {
+        let trimmed = s.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            if let Ok(n) = u64::from_str_radix(hex, 16) {
+                return Ok(Some(n));
+            }
+        } else if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(n) = u64::from_str_radix(trimmed, 16) {
+                return Ok(Some(n));
+            }
+        } else if let Ok(n) = trimmed.parse::<u64>() {
             return Ok(Some(n));
-        }
-        if let Ok(n) = u64::from_str_radix(trimmed, 16) {
+        } else if let Ok(n) = u64::from_str_radix(trimmed, 16) {
             return Ok(Some(n));
         }
     }

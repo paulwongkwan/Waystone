@@ -9,6 +9,14 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
+    pub fn refresh(&self) {
+        if let Ok(guard) = self.handle.lock() {
+            if let Some(ref h) = *guard {
+                let _ = h.update(|_| {});
+            }
+        }
+    }
+
     pub fn remove(&self) {
         if let Ok(mut guard) = self.handle.lock() {
             if let Some(h) = guard.take() {
@@ -102,11 +110,14 @@ impl ksni::Tray for WaystoneLinuxTray {
 
 fn decode_tray_icon() -> Vec<ksni::Icon> {
     let png_bytes: &[u8] = include_bytes!("../../../../assets/icon.png");
-    let decoder = png::Decoder::new(png_bytes);
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let Ok(mut reader) = decoder.read_info() else {
         return Vec::new();
     };
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let Some(buf_size) = reader.output_buffer_size() else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; buf_size];
     let Ok(info) = reader.next_frame(&mut buf) else {
         return Vec::new();
     };

@@ -75,7 +75,7 @@ begin
   try
     Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
     Http.SetTimeouts(250, 250, 250, 500);
-    Http.Open('POST', 'http://127.0.0.1:41900/app/shutdown', False);
+    Http.Open('POST', 'http://127.0.0.1:18964/app/shutdown', False);
     Http.Send('');
     Sleep(600);
   except
@@ -95,4 +95,12 @@ function InitializeUninstall(): Boolean;
 begin
   StopRunningWaystone();
   Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Waystone');
+  end;
 end;

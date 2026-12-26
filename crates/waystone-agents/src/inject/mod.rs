@@ -11,7 +11,7 @@ use waystone_core::{AgentKind, AgentTransport, AppConfig, PluginManifest};
 
 use crate::detect::{all_agent_kinds, detect_connected_transport, ConfigFormat, WindowsEnvDirs};
 use crate::jsonc::patch_jsonc_server_entry;
-use crate::registry::{agent_spec, agent_spec_with_config};
+use crate::registry::agent_spec_with_config;
 use crate::yaml_patch::patch_yaml_server_entry;
 
 pub use config_io::{list_agent_backups, restore_agent_backup};
@@ -58,7 +58,6 @@ pub fn connect_agent_with_env(
     let url = format!("http://127.0.0.1:{port}/mcp");
 
     with_path_lock(&spec.config_path, || -> Result<()> {
-        backup_if_needed(&spec.config_path)?;
         if let Some(parent) = spec.config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -85,20 +84,23 @@ pub fn connect_agent_with_env(
                     doc[spec.root_key] = Item::Table(tbl);
                 }
 
-                let mut ws_tbl = Table::new();
-                match transport {
-                    AgentTransport::Http => {
-                        ws_tbl["url"] = toml_edit::value(url);
-                    }
-                    AgentTransport::Stdio => {
-                        ws_tbl["command"] =
-                            toml_edit::value(exe_path.to_string_lossy().into_owned());
-                        let mut arr = Array::new();
-                        arr.push("stdio");
-                        ws_tbl["args"] = Item::Value(TomlValue::Array(arr));
-                    }
+                let root_item = doc.get_mut(spec.root_key).with_context(|| {
+                    format!(
+                        "Missing `{}` table in {}",
+                        spec.root_key,
+                        spec.config_path.display()
+                    )
+                })?;
+                if root_item.as_table_like().is_none() {
+                    anyhow::bail!(
+                        "`{}` in {} is not a TOML table",
+                        spec.root_key,
+                        spec.config_path.display()
+                    );
                 }
-                if let Some(tbl) = doc[spec.root_key].as_table_like_mut() {
+
+                let is_inline = root_item.is_inline_table();
+                if let Some(tbl) = root_item.as_table_like_mut() {
                     let stale: Vec<String> = tbl
                         .iter()
                         .filter(|(k, _)| k.eq_ignore_ascii_case("waystone"))
@@ -107,8 +109,41 @@ pub fn connect_agent_with_env(
                     for k in stale {
                         tbl.remove(&k);
                     }
+                    if is_inline {
+                        let mut ws_inline = toml_edit::InlineTable::new();
+                        match transport {
+                            AgentTransport::Http => {
+                                ws_inline.insert("url", TomlValue::from(url));
+                            }
+                            AgentTransport::Stdio => {
+                                ws_inline.insert(
+                                    "command",
+                                    TomlValue::from(exe_path.to_string_lossy().into_owned()),
+                                );
+                                let mut arr = Array::new();
+                                arr.push("stdio");
+                                ws_inline.insert("args", TomlValue::Array(arr));
+                            }
+                        }
+                        tbl.insert("waystone", Item::Value(TomlValue::InlineTable(ws_inline)));
+                    } else {
+                        let mut ws_tbl = Table::new();
+                        match transport {
+                            AgentTransport::Http => {
+                                ws_tbl["url"] = toml_edit::value(url);
+                            }
+                            AgentTransport::Stdio => {
+                                ws_tbl["command"] =
+                                    toml_edit::value(exe_path.to_string_lossy().into_owned());
+                                let mut arr = Array::new();
+                                arr.push("stdio");
+                                ws_tbl["args"] = Item::Value(TomlValue::Array(arr));
+                            }
+                        }
+                        tbl.insert("waystone", Item::Table(ws_tbl));
+                    }
                 }
-                doc[spec.root_key]["waystone"] = Item::Table(ws_tbl);
+                backup_if_needed(&spec.config_path)?;
                 atomic_write(&spec.config_path, &doc.to_string())?;
             }
             ConfigFormat::Yaml => {
@@ -123,6 +158,7 @@ pub fn connect_agent_with_env(
                     Some((exe_path, port, transport)),
                 )
                 .with_context(|| format!("Invalid YAML in {}", spec.config_path.display()))?;
+                backup_if_needed(&spec.config_path)?;
                 atomic_write(&spec.config_path, &patched)?;
             }
             ConfigFormat::Json => {
@@ -134,6 +170,7 @@ pub fn connect_agent_with_env(
                 let entry = build_json_entry(kind, exe_path, port, transport);
                 let patched = patch_jsonc_server_entry(&existing_raw, spec.root_key, Some(&entry))
                     .with_context(|| format!("Invalid JSON/JSONC in {}", spec.config_path.display()))?;
+                backup_if_needed(&spec.config_path)?;
                 atomic_write(&spec.config_path, &patched)?;
             }
         }
@@ -167,7 +204,6 @@ pub fn disconnect_agent_with_config_env(
     let spec = agent_spec_with_config(kind, config, env);
     if spec.config_path.exists() {
         with_path_lock(&spec.config_path, || -> Result<()> {
-            backup_if_needed(&spec.config_path)?;
             match spec.format {
                 ConfigFormat::Toml => {
                     let raw_file = std::fs::read_to_string(&spec.config_path)?;
@@ -188,6 +224,7 @@ pub fn disconnect_agent_with_config_env(
                                 for k in stale {
                                     tbl.remove(&k);
                                 }
+                                backup_if_needed(&spec.config_path)?;
                                 atomic_write(&spec.config_path, &doc.to_string())?;
                             }
                         }
@@ -201,6 +238,7 @@ pub fn disconnect_agent_with_config_env(
                                 || format!("Invalid YAML in {}", spec.config_path.display()),
                             )?;
                         if patched != raw_file {
+                            backup_if_needed(&spec.config_path)?;
                             atomic_write(&spec.config_path, &patched)?;
                         }
                     }
@@ -213,6 +251,7 @@ pub fn disconnect_agent_with_config_env(
                                 format!("Invalid JSON/JSONC in {}", spec.config_path.display())
                             })?;
                         if patched != raw_file {
+                            backup_if_needed(&spec.config_path)?;
                             atomic_write(&spec.config_path, &patched)?;
                         }
                     }
@@ -228,7 +267,7 @@ pub fn disconnect_agent_with_config_env(
         if other == kind {
             continue;
         }
-        let other_spec = agent_spec(other, env);
+        let other_spec = agent_spec_with_config(other, config, env);
         if detect_connected_transport(&other_spec.config_path, other_spec.root_key, other_spec.format)
             .is_some()
         {
@@ -362,6 +401,7 @@ mod tests {
     use super::*;
     use crate::detect::detect_all_agents_with_env;
     use crate::inject::router::{remove_fenced_section, upsert_fenced_section};
+    use crate::registry::agent_spec;
     use waystone_core::{AgentGuidanceMode, AgentPreference, PluginRuntime};
 
     fn test_env(root: &Path) -> WindowsEnvDirs {
@@ -776,5 +816,124 @@ mod tests {
         assert!(actions
             .iter()
             .any(|(k, a)| *k == AgentKind::Cursor && matches!(a, HealAction::Failed(_))));
+    }
+
+    #[test]
+    fn toml_connect_handles_inline_table_and_rejects_non_table_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+        let cfg = AppConfig::default();
+        let codex_cfg = env.user_profile.join(".codex").join("config.toml");
+        std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+
+        // Non-table `mcp_servers` -> returns Err cleanly (no panic)
+        std::fs::write(&codex_cfg, "mcp_servers = \"not-a-table\"\n").unwrap();
+        let err = connect_agent_with_env(
+            AgentKind::Codex,
+            Path::new("waystone"),
+            41900,
+            AgentTransport::Http,
+            &cfg,
+            &[],
+            &env,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not a TOML table"));
+
+        // Inline table `mcp_servers = { other = ... }` -> inserts `waystone` cleanly (not dropped!)
+        std::fs::write(
+            &codex_cfg,
+            "mcp_servers = { other = { url = \"http://example.com\" } }\n",
+        )
+        .unwrap();
+        connect_agent_with_env(
+            AgentKind::Codex,
+            Path::new("waystone"),
+            41900,
+            AgentTransport::Http,
+            &cfg,
+            &[],
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_connected_transport(&codex_cfg, "mcp_servers", ConfigFormat::Toml),
+            Some(AgentTransport::Http)
+        );
+        let content = std::fs::read_to_string(&codex_cfg).unwrap();
+        assert!(content.contains("other"));
+        assert!(content.contains("waystone"));
+        assert!(content.contains("http://127.0.0.1:41900/mcp"));
+    }
+
+    #[test]
+    fn disconnect_skips_backup_when_noop_and_respects_other_agent_config_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path());
+
+        // Disconnect when `waystone` is absent must NOT create unnecessary backups
+        let cursor_cfg = env.user_profile.join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cursor_cfg, r#"{ "mcpServers": { "other": { "url": "http://x" } } }"#)
+            .unwrap();
+        disconnect_agent_with_env(AgentKind::Cursor, &env).unwrap();
+        assert!(list_agent_backups(&cursor_cfg).is_empty());
+
+        // Shared router skill (`~/.agents/skills/waystone-gateway/SKILL.md`) between Codex and FreebuffCli:
+        // FreebuffCli uses a custom config_path_override. Disconnecting Codex must preserve the shared skill!
+        let custom_fb = dir.path().join("custom_freebuff.json");
+        let mut cfg = AppConfig::default();
+        cfg.agent_prefs.insert(
+            AgentKind::FreebuffCli.as_str().into(),
+            AgentPreference {
+                transport: AgentTransport::Http,
+                install_router_skill: true,
+                guidance_mode: Some(AgentGuidanceMode::SkillOnly),
+                connected: Some(true),
+                config_path_override: Some(custom_fb.to_string_lossy().into_owned()),
+            },
+        );
+        connect_agent_with_env(
+            AgentKind::Codex,
+            Path::new("waystone"),
+            41900,
+            AgentTransport::Http,
+            &cfg,
+            &[],
+            &env,
+        )
+        .unwrap();
+        connect_agent_with_env(
+            AgentKind::FreebuffCli,
+            Path::new("waystone"),
+            41900,
+            AgentTransport::Http,
+            &cfg,
+            &[],
+            &env,
+        )
+        .unwrap();
+        let shared_skill = env
+            .user_profile
+            .join(".agents")
+            .join("skills")
+            .join("waystone-gateway")
+            .join("SKILL.md");
+        assert!(shared_skill.is_file());
+
+        disconnect_agent_with_config_env(AgentKind::Codex, &cfg, &env).unwrap();
+        assert!(
+            shared_skill.is_file(),
+            "Shared router skill must stay intact when FreebuffCli is connected via config_path_override"
+        );
+    }
+
+    #[test]
+    fn upsert_fenced_section_does_not_append_second_block_on_unclosed_start_marker() {
+        let unclosed = "User header\n<!-- waystone:rule:start -->\nImportant user notes\n";
+        let result = upsert_fenced_section(unclosed, "# Waystone Rule\n- Active MCPs: none\n");
+        assert_eq!(result, unclosed);
+        assert_eq!(result.matches(WAYSTONE_RULE_START).count(), 1);
+        assert_eq!(result.matches(WAYSTONE_RULE_END).count(), 0);
     }
 }

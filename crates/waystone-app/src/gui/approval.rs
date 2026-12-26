@@ -18,6 +18,9 @@ fn show_approval_in_ui(ui_weak: &slint::Weak<WaystoneWindow>, req: PendingApprov
     let ui_w = ui_weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = ui_w.upgrade() {
+            if w.get_approval_modal_open() {
+                return;
+            }
             w.set_pending_approval(approval_row_from(req));
             w.set_approval_modal_open(true);
             restore_and_focus_window(&ui_w);
@@ -37,12 +40,12 @@ pub fn wire_approval_callbacks(w: &WaystoneWindow, ctx: GuiContext) {
                         show_approval_in_ui(&ui_weak, req);
                     }
                     Ok(ApprovalEvent::Expired { id }) => {
-                        let next = gw.approval_broker().next_pending();
                         let ui_w = ui_weak.clone();
+                        let gw_ui = gw.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = ui_w.upgrade() {
                                 if w.get_pending_approval().id.as_str() == id.as_str() {
-                                    if let Some(req) = next {
+                                    if let Some(req) = gw_ui.approval_broker().next_pending() {
                                         w.set_pending_approval(approval_row_from(req));
                                         w.set_approval_modal_open(true);
                                     } else {
@@ -53,16 +56,24 @@ pub fn wire_approval_callbacks(w: &WaystoneWindow, ctx: GuiContext) {
                         });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if let Some(req) = gw.approval_broker().next_pending() {
-                            show_approval_in_ui(&ui_weak, req);
-                        } else {
-                            let ui_w = ui_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = ui_w.upgrade() {
-                                    w.set_approval_modal_open(false);
+                        let ui_w = ui_weak.clone();
+                        let gw_ui = gw.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_w.upgrade() {
+                                match gw_ui.approval_broker().next_pending() {
+                                    Some(req) => {
+                                        if !w.get_approval_modal_open() {
+                                            w.set_pending_approval(approval_row_from(req));
+                                            w.set_approval_modal_open(true);
+                                            restore_and_focus_window(&ui_w);
+                                        }
+                                    }
+                                    None => {
+                                        w.set_approval_modal_open(false);
+                                    }
                                 }
-                            });
-                        }
+                            }
+                        });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -77,21 +88,17 @@ pub fn wire_approval_callbacks(w: &WaystoneWindow, ctx: GuiContext) {
             _ => ApprovalDecision::Deny,
         };
         ctx.gateway.approval_broker().resolve(id.as_str(), decision);
-        if let Some(next) = ctx.gateway.approval_broker().next_pending() {
-            let ui_w = ctx.ui_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = ui_w.upgrade() {
+        let ui_w = ctx.ui_weak.clone();
+        let gw_ui = ctx.gateway.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = ui_w.upgrade() {
+                if let Some(next) = gw_ui.approval_broker().next_pending() {
                     w.set_pending_approval(approval_row_from(next));
                     w.set_approval_modal_open(true);
-                }
-            });
-        } else {
-            let ui_w = ctx.ui_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = ui_w.upgrade() {
+                } else {
                     w.set_approval_modal_open(false);
                 }
-            });
-        }
+            }
+        });
     });
 }

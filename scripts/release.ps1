@@ -34,9 +34,17 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
-$Version = $Version.Trim().TrimStart("v")
+$Version = $Version.Trim().TrimStart([char[]]@('v', 'V'))
 $Tag = "v$Version"
 Write-Host "Preparing release $Tag (current: v$currentVersion)..."
+
+if (-not $DryRun) {
+    $dirty = git -c safe.directory='*' status --porcelain -- ':!.agents'
+    if ($LASTEXITCODE -ne 0) { throw "git status failed" }
+    if ($dirty) {
+        throw "Working tree has uncommitted changes. Commit or stash them before running release.ps1."
+    }
+}
 
 function Update-TextFile {
     param(
@@ -111,7 +119,16 @@ if ($existingTag) {
     throw "Git tag $Tag already exists locally."
 }
 
-git -c safe.directory='*' add -- . ':!.agents'
+$releaseFiles = @(
+    "crates/waystone-core/src/lib.rs",
+    "crates/waystone-app/ui/app.slint",
+    "installer/waystone.iss",
+    "scripts/build-installer.ps1",
+    "scripts/build-linux.sh",
+    "scripts/build-macos-dmg.sh"
+)
+
+git -c safe.directory='*' add -- @releaseFiles
 if ($LASTEXITCODE -ne 0) { throw "git add failed" }
 
 $staged = git -c safe.directory='*' diff --cached --name-only

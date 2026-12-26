@@ -1,11 +1,30 @@
 use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Duration;
 use waystone_core::{Database, SkillIndexEntry};
 
 use crate::parser::parse_skill_dir;
+
+fn dir_source_key(dir: &str) -> String {
+    let root = PathBuf::from(dir.trim());
+    let lossy = root.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) {
+        format!("dir:{}", lossy.to_lowercase())
+    } else {
+        format!("dir:{lossy}")
+    }
+}
+
+fn dir_eq(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
 
 /// Live handle for dynamically watching/unwatching skill directories at runtime.
 pub struct SkillWatcherHandle {
@@ -20,8 +39,8 @@ impl SkillWatcherHandle {
             return;
         }
         {
-            let mut list = self.dirs.write().unwrap();
-            if !list.iter().any(|d| d.eq_ignore_ascii_case(trimmed)) {
+            let mut list = self.dirs.write().unwrap_or_else(|e| e.into_inner());
+            if !list.iter().any(|d| dir_eq(d, trimmed)) {
                 list.push(trimmed.to_string());
             }
         }
@@ -39,8 +58,8 @@ impl SkillWatcherHandle {
             return;
         }
         {
-            let mut list = self.dirs.write().unwrap();
-            list.retain(|d| !d.eq_ignore_ascii_case(trimmed));
+            let mut list = self.dirs.write().unwrap_or_else(|e| e.into_inner());
+            list.retain(|d| !dir_eq(d, trimmed));
         }
         if let Ok(mut w) = self.watcher.lock() {
             let _ = w.unwatch(Path::new(trimmed));
@@ -50,8 +69,7 @@ impl SkillWatcherHandle {
 
 /// Removes all indexed skills belonging to a watched directory and bumps catalog freshness.
 pub fn remove_watched_directory(db: &Database, dir: &str) -> Result<()> {
-    let root = PathBuf::from(dir.trim());
-    let source_key = format!("dir:{}", root.to_string_lossy().to_lowercase());
+    let source_key = dir_source_key(dir);
     db.remove_skills_by_source_not_in(&source_key, &[])?;
     db.bump_catalog_revision(None)?;
     Ok(())
@@ -80,8 +98,12 @@ pub fn sync_skill_directories(db: &Database, dirs: &[String]) -> Result<usize> {
     let _ = db.delete_skill("waystone/waystone-gateway");
 
     for raw_dir in dirs {
-        let root = PathBuf::from(raw_dir);
-        let source_key = format!("dir:{}", root.to_string_lossy().to_lowercase());
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let root = PathBuf::from(trimmed);
+        let source_key = dir_source_key(trimmed);
         if !root.exists() || !root.is_dir() {
             db.remove_skills_by_source_not_in(&source_key, &[])?;
             continue;
@@ -89,7 +111,17 @@ pub fn sync_skill_directories(db: &Database, dirs: &[String]) -> Result<usize> {
         active_sources += 1;
         let mut found_qnames = Vec::new();
         let mut parse_failed = false;
-        scan_dir_recursive(&root, &root, &source_key, db, &mut found_qnames, &mut parse_failed)?;
+        let mut visited_dirs = HashSet::new();
+        scan_dir_recursive(
+            &root,
+            &root,
+            &source_key,
+            db,
+            &mut found_qnames,
+            &mut parse_failed,
+            &mut visited_dirs,
+            0,
+        )?;
         // A transiently unparsable SKILL.md (e.g. mid-save) must not delete indexed rows,
         // otherwise the user's enabled/disabled choice would be lost.
         if !parse_failed {
@@ -102,6 +134,7 @@ pub fn sync_skill_directories(db: &Database, dirs: &[String]) -> Result<usize> {
     Ok(total_indexed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_dir_recursive(
     root: &Path,
     current: &Path,
@@ -109,7 +142,18 @@ fn scan_dir_recursive(
     db: &Database,
     found_qnames: &mut Vec<String>,
     parse_failed: &mut bool,
+    visited_dirs: &mut HashSet<PathBuf>,
+    depth: usize,
 ) -> Result<()> {
+    const MAX_SCAN_DEPTH: usize = 16;
+    if depth > MAX_SCAN_DEPTH {
+        return Ok(());
+    }
+    if let Ok(canon) = std::fs::canonicalize(current) {
+        if !visited_dirs.insert(canon) {
+            return Ok(());
+        }
+    }
     if is_managed_router_skill_dir(current) || current.join(".waystone-managed.json").is_file() {
         return Ok(());
     }
@@ -145,15 +189,28 @@ fn scan_dir_recursive(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if !name.starts_with('.')
-                && name != "node_modules"
-                && name != "target"
-                && !is_managed_router_skill_dir(&path)
-            {
-                scan_dir_recursive(root, &path, source_key, db, found_qnames, parse_failed)?;
-            }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !name.starts_with('.')
+            && name != "node_modules"
+            && name != "target"
+            && !is_managed_router_skill_dir(&path)
+        {
+            scan_dir_recursive(
+                root,
+                &path,
+                source_key,
+                db,
+                found_qnames,
+                parse_failed,
+                visited_dirs,
+                depth + 1,
+            )?;
         }
     }
     Ok(())
@@ -180,6 +237,54 @@ pub fn start_skill_watcher(db: Database, dirs: Vec<String>) -> Option<Arc<SkillW
     start_skill_watcher_with_callback(db, dirs, None)
 }
 
+fn strip_watched_root(path: &Path, watched_roots: &[String]) -> PathBuf {
+    for raw in watched_roots {
+        let root = Path::new(raw.trim());
+        if let Ok(rel) = path.strip_prefix(root) {
+            return rel.to_path_buf();
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            let p_comps: Vec<_> = path.components().collect();
+            let r_comps: Vec<_> = root.components().collect();
+            if !r_comps.is_empty()
+                && p_comps.len() >= r_comps.len()
+                && p_comps
+                    .iter()
+                    .zip(r_comps.iter())
+                    .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+            {
+                return p_comps[r_comps.len()..].iter().collect();
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn is_event_ignored(paths: &[PathBuf], watched_roots: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    paths.iter().all(|p| {
+        let rel = strip_watched_root(p, watched_roots);
+        rel.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            matches!(
+                s.as_ref(),
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | "dist"
+                    | "build"
+                    | "__pycache__"
+                    | "venv"
+                    | "vendor"
+                    | ".waystone-managed.json"
+                    | "waystone-gateway"
+            )
+        })
+    })
+}
+
 /// Like [`start_skill_watcher`], but runs `on_synced` after every resync so callers can re-apply
 /// persisted user choices (skill overrides) and refresh their UI.
 pub fn start_skill_watcher_with_callback(
@@ -197,8 +302,8 @@ pub fn start_skill_watcher_with_callback(
             continue;
         }
         {
-            let mut list = dirs_state.write().unwrap();
-            if !list.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            let mut list = dirs_state.write().unwrap_or_else(|e| e.into_inner());
+            if !list.iter().any(|x| dir_eq(x, trimmed)) {
                 list.push(trimmed.to_string());
             }
         }
@@ -218,25 +323,8 @@ pub fn start_skill_watcher_with_callback(
                         if matches!(ev.kind, notify::EventKind::Access(_)) {
                             continue;
                         }
-                        let is_ignored = ev.paths.iter().all(|p| {
-                            p.components().any(|c| {
-                                let s = c.as_os_str().to_string_lossy();
-                                matches!(
-                                    s.as_ref(),
-                                    ".git"
-                                        | "node_modules"
-                                        | "target"
-                                        | "dist"
-                                        | "build"
-                                        | "__pycache__"
-                                        | "venv"
-                                        | "vendor"
-                                        | ".waystone-managed.json"
-                                        | "waystone-gateway"
-                                )
-                            })
-                        });
-                        if is_ignored && !ev.paths.is_empty() {
+                        let roots_snapshot = dirs_bg.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        if is_event_ignored(&ev.paths, &roots_snapshot) {
                             continue;
                         }
                         // Debounce rapid bursts of file events, capped at 2s total wait.
@@ -378,5 +466,51 @@ mod tests {
             .unwrap();
         assert!(!updated.available);
         assert_eq!(updated.description, "v2 updated");
+    }
+
+    #[test]
+    fn is_event_ignored_strips_watched_root_prefix_before_checking_components() {
+        let root = PathBuf::from("work").join("build").join("skills");
+        let watched = vec![root.to_string_lossy().into_owned()];
+        // Ancestor `build` component is outside watched root -> must NOT be ignored!
+        assert!(!is_event_ignored(
+            &[root.join("my-skill").join("SKILL.md")],
+            &watched
+        ));
+        // `build` component INSIDE watched root -> SHOULD be ignored!
+        assert!(is_event_ignored(
+            &[root.join("my-skill").join("build").join("out.txt")],
+            &watched
+        ));
+    }
+
+    #[test]
+    fn sync_skill_directories_trims_whitespace_and_caps_deep_nesting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let watched = dir.path().join("skills");
+        let shallow = watched.join("ok-skill");
+        std::fs::create_dir_all(&shallow).unwrap();
+        std::fs::write(
+            shallow.join("SKILL.md"),
+            "---\nname: ok-skill\nowner: u\ndescription: ok\n---\n# ok\n",
+        )
+        .unwrap();
+
+        // Build 20 levels deep (> MAX_SCAN_DEPTH 16)
+        let mut deep = watched.clone();
+        for i in 0..20 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(
+            deep.join("SKILL.md"),
+            "---\nname: too-deep\nowner: u\ndescription: deep\n---\n# deep\n",
+        )
+        .unwrap();
+
+        let padded = format!("  {}  ", watched.to_string_lossy());
+        let count = sync_skill_directories(&db, &[padded]).unwrap();
+        assert_eq!(count, 1);
     }
 }

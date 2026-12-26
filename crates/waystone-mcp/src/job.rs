@@ -314,28 +314,30 @@ fn quote_cmd_arg(arg: &str) -> Result<String> {
     if arg.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
         anyhow::bail!("Disallowed control character in stdio command argument");
     }
+    if arg
+        .chars()
+        .any(|c| matches!(c, '%' | '!' | '"' | '&' | '|' | '<' | '>' | '^'))
+    {
+        anyhow::bail!(
+            "Disallowed cmd.exe batch metacharacter in stdio command argument `{arg}`"
+        );
+    }
     if arg.is_empty() {
         return Ok("\"\"".to_string());
     }
-    let needs_quotes = arg.chars().any(|c| {
-        matches!(
-            c,
-            ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')'
-        )
-    });
+    let needs_quotes = arg
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | ',' | ';' | '=' | '(' | ')'));
     if !needs_quotes {
         return Ok(arg.to_string());
     }
-    // Escape `%` and `!` outside quotes / double `"` for cmd.exe safety.
     let mut out = String::with_capacity(arg.len() + 4);
     out.push('"');
-    for ch in arg.chars() {
-        match ch {
-            '"' => out.push_str("\"\""),
-            '%' => out.push_str("%^"),
-            '!' => out.push_str("^!"),
-            _ => out.push(ch),
-        }
+    out.push_str(arg);
+    // Double trailing backslashes so Windows CRT does not escape the closing quote.
+    let trailing_bs = arg.chars().rev().take_while(|&c| c == '\\').count();
+    for _ in 0..trailing_bs {
+        out.push('\\');
     }
     out.push('"');
     Ok(out)
@@ -449,6 +451,7 @@ pub fn spawn_hidden_stdio(
     }
 
     command
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -555,6 +558,36 @@ mod tests {
         let (found_node, found_cli) = resolve_windows_npx_direct(&npx_cmd).unwrap();
         assert_eq!(found_node, node_exe);
         assert_eq!(found_cli, npx_cli);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quote_cmd_arg_quotes_delimiters_and_rejects_batch_metacharacters() {
+        assert_eq!(quote_cmd_arg("--port=8080").unwrap(), "\"--port=8080\"");
+        assert_eq!(quote_cmd_arg("a,b").unwrap(), "\"a,b\"");
+        assert_eq!(quote_cmd_arg("a;b").unwrap(), "\"a;b\"");
+        assert_eq!(quote_cmd_arg("plain-arg").unwrap(), "plain-arg");
+        assert_eq!(quote_cmd_arg("").unwrap(), "\"\"");
+        assert_eq!(
+            quote_cmd_arg("C:\\Program Files\\dir\\").unwrap(),
+            "\"C:\\Program Files\\dir\\\\\""
+        );
+        for unsafe_arg in [
+            "%PATH%",
+            "!VAR!",
+            "foo\"bar",
+            "foo&calc",
+            "foo|bar",
+            "foo>out",
+            "foo<in",
+            "foo^bar",
+            "line\nbreak",
+        ] {
+            assert!(
+                quote_cmd_arg(unsafe_arg).is_err(),
+                "expected rejection for `{unsafe_arg}`"
+            );
+        }
     }
 
     #[cfg(unix)]

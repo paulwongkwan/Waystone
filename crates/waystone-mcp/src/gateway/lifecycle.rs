@@ -83,9 +83,7 @@ impl McpGateway {
             anyhow::bail!("OAuth account `{acct}` is not connected for `{plugin_id}`");
         }
         self.update_config(|cfg| {
-            cfg.plugins
-                .entry(plugin_id.to_string())
-                .or_default()
+            self.plugin_entry_preserving_default(cfg, plugin_id)
                 .active_oauth_account = Some(acct.clone());
         })?;
         self.append_plugin_log(plugin_id, format!("Switched active OAuth account to `{acct}`"));
@@ -105,7 +103,7 @@ impl McpGateway {
         if removed {
             let remaining = self.vault.list_oauth_accounts(plugin_id);
             let _ = self.update_config(|cfg| {
-                let entry = cfg.plugins.entry(plugin_id.to_string()).or_default();
+                let entry = self.plugin_entry_preserving_default(cfg, plugin_id);
                 if entry.active_oauth_account.as_deref() == Some(acct.as_str()) {
                     entry.active_oauth_account = remaining.first().cloned();
                 }
@@ -264,12 +262,23 @@ impl McpGateway {
     }
 
     pub async fn stop_stdio_plugin(&self, plugin_id: &str) {
+        let spawn_lock = self.spawn_lock_for(plugin_id).await;
+        let _spawn_guard = spawn_lock.lock().await;
         let removed = {
             let mut pool = self.stdio_pool.lock().await;
             pool.remove(plugin_id)
         };
         if let Some(entry) = removed {
             entry.client.shutdown().await;
+        }
+    }
+
+    pub(super) async fn touch_stdio_last_used(&self, plugin_id: &str, client: &Arc<StdioClient>) {
+        let mut pool = self.stdio_pool.lock().await;
+        if let Some(entry) = pool.get_mut(plugin_id) {
+            if Arc::ptr_eq(&entry.client, client) {
+                entry.last_used = Instant::now();
+            }
         }
     }
 
@@ -290,69 +299,87 @@ impl McpGateway {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             loop {
                 interval.tick().await;
-                let cfg = gw.config_snapshot();
-                let ttl = Duration::from_secs(cfg.idle_timeout_secs.max(30));
-                let mut to_stop = Vec::new();
-                let mut to_respawn = Vec::new();
-                {
-                    let mut pool = gw.stdio_pool.lock().await;
-                    let ids: Vec<String> = pool.keys().cloned().collect();
-                    for id in ids {
-                        let keep_warm = cfg.plugins.get(&id).map(|c| c.keep_warm).unwrap_or(false);
-                        let enabled = cfg.plugins.get(&id).map(|c| c.enabled).unwrap_or(false);
-                        if let Some(entry) = pool.get(&id) {
-                            let alive = entry.client.is_alive().await;
-                            let expired = !keep_warm && entry.last_used.elapsed() >= ttl;
-                            if !alive || expired {
-                                if let Some(removed) = pool.remove(&id) {
-                                    if !alive && keep_warm && enabled {
-                                        to_respawn.push(id.clone());
-                                    }
-                                    to_stop.push((id, removed));
-                                }
+                gw.run_idle_reaper_pass().await;
+            }
+        });
+    }
+
+    /// Single reaper pass: evicts dead or idle (and non-busy) stdio processes and retries
+    /// any enabled `keep_warm` stdio plugins whose process is down or absent from the pool.
+    pub(crate) async fn run_idle_reaper_pass(&self) {
+        let cfg = self.config_snapshot();
+        let ttl = Duration::from_secs(cfg.idle_timeout_secs.max(30));
+        let mut to_stop = Vec::new();
+        let mut to_respawn = Vec::new();
+        {
+            let mut pool = self.stdio_pool.lock().await;
+            let ids: Vec<String> = pool.keys().cloned().collect();
+            for id in ids {
+                let keep_warm = cfg.plugins.get(&id).map(|c| c.keep_warm).unwrap_or(false);
+                let enabled = cfg.plugins.get(&id).map(|c| c.enabled).unwrap_or(false);
+                if let Some(entry) = pool.get(&id) {
+                    let alive = entry.client.is_alive().await;
+                    let has_inflight = Arc::strong_count(&entry.client) > 1;
+                    let expired = !keep_warm && !has_inflight && entry.last_used.elapsed() >= ttl;
+                    if !alive || expired {
+                        if let Some(removed) = pool.remove(&id) {
+                            if !alive && keep_warm && enabled {
+                                to_respawn.push(id.clone());
                             }
-                        }
-                    }
-                }
-                for (id, entry) in to_stop {
-                    tracing::info!("Stopping stdio MCP plugin `{id}` (idle or exited)");
-                    entry.client.shutdown().await;
-                }
-                for id in to_respawn {
-                    let now = Instant::now();
-                    let due = {
-                        let backoff = gw.respawn_backoff.read().unwrap_or_else(|e| e.into_inner());
-                        backoff
-                            .get(&id)
-                            .map(|b| now >= b.next_retry_at)
-                            .unwrap_or(true)
-                    };
-                    if !due {
-                        continue;
-                    }
-                    tracing::info!("Respawning keep-warm stdio MCP plugin `{id}`");
-                    match gw.refresh_plugin_tools(&id).await {
-                        Ok(_) => {
-                            gw.clear_respawn_backoff(&id);
-                        }
-                        Err(err) => {
-                            let mut backoff = gw.write_backoff();
-                            let entry = backoff.entry(id.clone()).or_insert(RespawnBackoff {
-                                consecutive_failures: 0,
-                                next_retry_at: now,
-                            });
-                            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                            let delay = keep_warm_backoff_secs(entry.consecutive_failures);
-                            entry.next_retry_at = now + Duration::from_secs(delay);
-                            tracing::warn!(
-                                "Keep-warm respawn of `{id}` failed (attempt {}): {err}; next retry in {delay}s",
-                                entry.consecutive_failures
-                            );
+                            to_stop.push((id, removed));
                         }
                     }
                 }
             }
-        });
+            // Also check enabled keep_warm stdio manifests absent from stdio_pool so backoff retries run.
+            for m in self.all_manifests_from_cfg(&cfg) {
+                if matches!(m.runtime, PluginRuntime::Stdio { .. })
+                    && cfg.is_plugin_enabled(&m.id, m.default_enabled)
+                    && cfg.plugins.get(&m.id).is_some_and(|c| c.keep_warm)
+                    && !pool.contains_key(&m.id)
+                    && !to_respawn.contains(&m.id)
+                {
+                    to_respawn.push(m.id);
+                }
+            }
+        }
+        for (id, entry) in to_stop {
+            tracing::info!("Stopping stdio MCP plugin `{id}` (idle or exited)");
+            entry.client.shutdown().await;
+        }
+        for id in to_respawn {
+            let now = Instant::now();
+            let due = {
+                let backoff = self.respawn_backoff.read().unwrap_or_else(|e| e.into_inner());
+                backoff
+                    .get(&id)
+                    .map(|b| now >= b.next_retry_at)
+                    .unwrap_or(true)
+            };
+            if !due {
+                continue;
+            }
+            tracing::info!("Respawning keep-warm stdio MCP plugin `{id}`");
+            match self.refresh_plugin_tools(&id).await {
+                Ok(_) => {
+                    self.clear_respawn_backoff(&id);
+                }
+                Err(err) => {
+                    let mut backoff = self.write_backoff();
+                    let entry = backoff.entry(id.clone()).or_insert(RespawnBackoff {
+                        consecutive_failures: 0,
+                        next_retry_at: now,
+                    });
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    let delay = keep_warm_backoff_secs(entry.consecutive_failures);
+                    entry.next_retry_at = now + Duration::from_secs(delay);
+                    tracing::warn!(
+                        "Keep-warm respawn of `{id}` failed (attempt {}): {err}; next retry in {delay}s",
+                        entry.consecutive_failures
+                    );
+                }
+            }
+        }
     }
 
     /// Starts every enabled stdio server flagged `keep_warm` (used at startup and by the UI).
@@ -400,14 +427,21 @@ impl McpGateway {
             PluginRuntime::Builtin => self.builtin_tools_for(&manifest.id),
             PluginRuntime::Stdio { .. } => {
                 let client = self.get_or_spawn_stdio(&manifest, &user_cfg).await?;
-                client.list_tools().await?
+                let res = client.list_tools().await;
+                self.touch_stdio_last_used(&manifest.id, &client).await;
+                res?
             }
             PluginRuntime::RemoteHttp { url, auth_mode } => {
                 let auth = self.resolve_http_auth(&manifest.id, auth_mode).await?;
                 let lang = self.accept_language();
+                let allow_private = self.config_snapshot().allow_private_remote_mcp;
                 self.with_oauth_retry(&manifest.id, url, auth_mode, auth.as_ref(), |a| {
                     let http_client = &self.http_client;
-                    async move { http_client.list_tools_with_lang(url, a.as_ref(), Some(lang)).await }
+                    async move {
+                        http_client
+                            .list_tools_with_options(url, a.as_ref(), Some(lang), allow_private)
+                            .await
+                    }
                 })
                 .await?
             }
@@ -489,6 +523,13 @@ impl McpGateway {
         let spawn_lock = self.spawn_lock_for(&manifest.id).await;
         let _spawn_guard = spawn_lock.lock().await;
 
+        if !self
+            .config_snapshot()
+            .is_plugin_enabled(&manifest.id, manifest.default_enabled)
+        {
+            anyhow::bail!("Plugin `{}` is disabled", manifest.id);
+        }
+
         let stale = {
             let mut pool = self.stdio_pool.lock().await;
             if let Some(existing) = pool.get_mut(&manifest.id) {
@@ -543,6 +584,16 @@ impl McpGateway {
                 return Err(err);
             }
         };
+
+        // Re-check enabled state before inserting into the pool so a concurrent disable
+        // cannot leak a freshly spawned child process.
+        if !self
+            .config_snapshot()
+            .is_plugin_enabled(&manifest.id, manifest.default_enabled)
+        {
+            client.shutdown().await;
+            anyhow::bail!("Plugin `{}` was disabled during startup", manifest.id);
+        }
 
         let replaced = {
             let mut pool = self.stdio_pool.lock().await;

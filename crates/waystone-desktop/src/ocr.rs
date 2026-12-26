@@ -1,6 +1,10 @@
 use crate::image_enc::encode_png_bytes;
 use crate::model::{ElementRecord, Rect};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const TESSERACT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs optional OS-native / `tesseract` CLI OCR over an RGBA8 buffer and returns `OcrText`
 /// `ElementRecord`s in window-relative coordinates. Returns `Vec::new()` gracefully when no
@@ -13,7 +17,10 @@ pub fn recognize_text_from_rgba(
     window_id: i64,
     start_index: usize,
 ) -> Vec<ElementRecord> {
-    if width < 8 || height < 8 || rgba.len() < (width as usize) * (height as usize) * 4 {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if width < 8 || height < 8 || expected.is_none_or(|need| rgba.len() < need) {
         return Vec::new();
     }
     let Ok(png) = encode_png_bytes(rgba, width, height) else {
@@ -46,19 +53,57 @@ fn run_tesseract_tsv(
     }
     let tmp = TempPngFile(path);
     let mut cmd = Command::new("tesseract");
-    cmd.arg(&tmp.0).arg("stdout").arg("--psm").arg("6").arg("tsv");
+    cmd.arg(&tmp.0)
+        .arg("stdout")
+        .arg("--psm")
+        .arg("6")
+        .arg("tsv")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let Ok(out) = cmd.output() else {
+    let Ok(mut child) = cmd.spawn() else {
         return Vec::new();
     };
-    if !out.status.success() {
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + TESSERACT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
         return Vec::new();
     }
-    let tsv = String::from_utf8_lossy(&out.stdout);
+    let tsv = String::from_utf8_lossy(&stdout_bytes);
     let sx = if img_w > 0 {
         window_bounds.width / img_w as f64
     } else {
@@ -98,13 +143,14 @@ pub fn parse_tesseract_tsv(
         if w <= 0.0 || h <= 0.0 {
             continue;
         }
+        let redacted = crate::model::redact_secrets_in_text(text);
         records.push(ElementRecord {
             index: start_index + records.len(),
             element_id: format!("ocr:{idx}"),
             runtime_id: Vec::new(),
             automation_id: String::new(),
-            name: text.to_string(),
-            name_digest: crate::model::name_digest(text),
+            name: redacted.as_ref().to_string(),
+            name_digest: crate::model::name_digest(redacted.as_ref()),
             role: "OcrText".to_string(),
             class_name: String::new(),
             value: None,
@@ -150,5 +196,24 @@ mod tests {
         assert_eq!(recs[0].role, "OcrText");
         assert_eq!(recs[0].name, "Continue");
         assert_eq!(recs[0].bounds.unwrap().x, 110.0);
+    }
+
+    #[test]
+    fn ocr_tsv_redacts_secrets() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t10\t20\t200\t18\t95.0\tsk-ws-secret1234567890\n\
+                   5\t1\t1\t1\t1\t2\t10\t45\t200\t18\t95.0\thttps://alice:hunter2@example.com\n";
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let recs = parse_tesseract_tsv(tsv, bounds, 1.0, 1.0, 1, 1);
+        assert_eq!(recs.len(), 2);
+        assert!(!recs[0].name.contains("secret1234567890"));
+        assert!(recs[0].name.contains("[REDACTED]"));
+        assert!(!recs[1].name.contains("hunter2"));
+        assert!(recs[1].name.contains("[REDACTED]"));
     }
 }

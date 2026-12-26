@@ -26,6 +26,8 @@ pub struct AppState {
     pub sessions: Arc<mcp_routes::SessionRegistry>,
 }
 
+const LOCAL_AUTH_VAULT_KEY: &str = "waystone_local_auth_token";
+
 impl AppState {
     pub fn new(
         gateway: Arc<McpGateway>,
@@ -35,43 +37,89 @@ impl AppState {
         let (shutdown_tx, _) = watch::channel(false);
         let local_auth_token = std::env::var("WAYSTONE_LOCAL_AUTH_TOKEN")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .or_else(|| {
                 if gateway.config_snapshot().require_local_auth {
-                    Some(uuid::Uuid::new_v4().to_string())
+                    if let Some(existing) = gateway
+                        .vault()
+                        .get(LOCAL_AUTH_VAULT_KEY)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(existing)
+                    } else {
+                        let generated = uuid::Uuid::new_v4().to_string();
+                        if let Err(err) = gateway.vault().set(LOCAL_AUTH_VAULT_KEY, &generated) {
+                            tracing::warn!(
+                                "Failed to persist generated local auth token to SecretVault: {err}"
+                            );
+                        }
+                        Some(generated)
+                    }
                 } else {
                     None
                 }
             });
+        let sessions = Arc::new(mcp_routes::SessionRegistry::new());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut plugins_rx = gateway.subscribe_plugins_changed();
+            let mut shutdown_rx = shutdown_tx.subscribe();
+            let sessions_bg = Arc::clone(&sessions);
+            handle.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.wait_for(|&v| v) => {
+                            let _ = res;
+                            break;
+                        }
+                        recv = plugins_rx.recv() => {
+                            match recv {
+                                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    sessions_bg.publish_list_changed();
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
         Self {
             gateway,
             oauth_events,
             show_events,
             shutdown_tx,
             local_auth_token,
-            sessions: Arc::new(mcp_routes::SessionRegistry::new()),
+            sessions,
         }
     }
 }
 
 fn is_allowed_host(headers: &HeaderMap) -> bool {
-    let Some(host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    let Some(host_val) = headers.get(header::HOST) else {
         return true;
     };
+    let Ok(host_raw) = host_val.to_str() else {
+        return false;
+    };
     let host = host_raw.trim();
-    if host.is_empty() {
+    if host.is_empty() || host.contains('@') {
         return false;
     }
-    let host_no_port = if host.starts_with('[') {
-        host.split(']')
-            .next()
-            .map(|s| format!("{s}]"))
-            .unwrap_or_default()
-    } else {
-        host.split(':').next().unwrap_or("").to_string()
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
     };
+    let expected = match authority.port() {
+        Some(port) => format!("{}:{}", authority.host(), port.as_str()),
+        None => authority.host().to_string(),
+    };
+    if !host.eq_ignore_ascii_case(&expected) {
+        return false;
+    }
     matches!(
-        host_no_port.to_ascii_lowercase().as_str(),
+        authority.host().to_ascii_lowercase().as_str(),
         "localhost" | "127.0.0.1" | "[::1]"
     )
 }
@@ -224,11 +272,16 @@ pub struct ServerHandles {
     pub show_events: broadcast::Sender<()>,
     pub shutdown_tx: watch::Sender<bool>,
     pub task: tokio::task::JoinHandle<()>,
+    local_auth_token: Option<String>,
 }
 
 impl ServerHandles {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn local_auth_token(&self) -> Option<&str> {
+        self.local_auth_token.as_deref()
     }
 }
 
@@ -236,6 +289,7 @@ pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<Serv
     let (oauth_tx, _) = broadcast::channel(32);
     let (show_tx, _) = broadcast::channel(16);
     let state = AppState::new(gateway, oauth_tx.clone(), show_tx.clone());
+    let local_auth_token = state.local_auth_token.clone();
     let shutdown_tx = state.shutdown_tx.clone();
     let mut shutdown_rx = shutdown_tx.subscribe();
     let app = build_router(state);
@@ -258,6 +312,7 @@ pub async fn serve_localhost(gateway: Arc<McpGateway>, port: u16) -> Result<Serv
         show_events: show_tx,
         shutdown_tx,
         task,
+        local_auth_token,
     })
 }
 
@@ -306,6 +361,91 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), handles.task)
             .await
             .expect("server did not shut down in time")
+            .unwrap();
+    }
+
+    #[test]
+    fn is_allowed_host_fails_closed_on_invalid_utf8_and_malformed_authorities() {
+        let mut h = HeaderMap::new();
+        assert!(is_allowed_host(&h)); // absent Host allowed
+
+        for ok_host in ["localhost", "localhost:47200", "127.0.0.1:47200", "[::1]:47200", "[::1]"] {
+            h.insert(header::HOST, ok_host.parse().unwrap());
+            assert!(is_allowed_host(&h), "expected allowed: {ok_host}");
+        }
+
+        for bad_host in [
+            "[::1].evil.com",
+            "localhost:80@evil.com",
+            "evil.com",
+            "localhost.evil.com:47200",
+            "",
+        ] {
+            h.insert(header::HOST, bad_host.parse().unwrap());
+            assert!(!is_allowed_host(&h), "expected rejected: {bad_host}");
+        }
+
+        // Non-UTF-8 bytes in Host header must fail closed
+        h.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_bytes(b"local\xffhost").unwrap(),
+        );
+        assert!(!is_allowed_host(&h));
+    }
+
+    #[tokio::test]
+    async fn require_local_auth_persists_token_in_vault_and_exposes_it_on_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("secrets.bin");
+        let db1 = Database::open_in_memory().unwrap();
+        let vault1 = SecretVault::open_path(vault_path.clone()).unwrap();
+        let cfg = AppConfig {
+            require_local_auth: true,
+            ..Default::default()
+        };
+        let gw1 = McpGateway::new(db1, cfg.clone(), vault1).unwrap();
+        let h1 = serve_localhost(gw1, 0).await.unwrap();
+        let tok1 = h1
+            .local_auth_token()
+            .expect("expected generated local auth token")
+            .to_string();
+        assert!(!tok1.is_empty());
+        h1.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h1.task).await;
+
+        // Re-opening with same vault reuses the persisted token (unless env overrides)
+        let db2 = Database::open_in_memory().unwrap();
+        let vault2 = SecretVault::open_path(vault_path).unwrap();
+        let gw2 = McpGateway::new(db2, cfg, vault2).unwrap();
+        let h2 = serve_localhost(gw2, 0).await.unwrap();
+        assert_eq!(h2.local_auth_token(), Some(tok1.as_str()));
+        h2.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h2.task).await;
+    }
+
+    #[tokio::test]
+    async fn serve_localhost_shuts_down_promptly_with_active_sse_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+        let handles = serve_localhost(gw, 0).await.unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{}/mcp", handles.addr))
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // Keep SSE response open while shutting down the server
+        let _keep_open = resp;
+        handles.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), handles.task)
+            .await
+            .expect("server hung waiting for active SSE stream to close")
             .unwrap();
     }
 }

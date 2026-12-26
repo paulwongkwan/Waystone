@@ -14,56 +14,44 @@ thread_local! {
 /// Thread-safe handle wrapping macOS NSStatusBar lifetime.
 pub struct TrayHandle {
     removed: Arc<AtomicBool>,
+    state_provider: Arc<dyn Fn() -> TrayMenuState + Send + Sync>,
 }
 
 impl TrayHandle {
+    pub fn refresh(&self) {
+        if self.removed.load(Ordering::Relaxed) {
+            return;
+        }
+        let state = (self.state_provider)();
+        let _ = slint::invoke_from_event_loop(move || {
+            MACOS_TRAY.with(|cell| {
+                if let Some(ref tray) = *cell.borrow() {
+                    let menu = build_macos_menu(&state);
+                    tray.set_menu(Some(Box::new(menu)));
+                }
+            });
+        });
+    }
+
     pub fn remove(&self) {
         if !self.removed.swap(true, Ordering::Relaxed) {
-            let _ = slint::invoke_from_event_loop(|| {
+            let res = slint::invoke_from_event_loop(|| {
                 MACOS_TRAY.with(|cell| {
                     cell.borrow_mut().take();
                 });
             });
-        }
-    }
-}
-
-impl Drop for TrayHandle {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
-fn decode_tray_icon() -> Option<Icon> {
-    let png_bytes: &[u8] = include_bytes!("../../../../assets/icon.png");
-    let decoder = png::Decoder::new(png_bytes);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
-        png::ColorType::Rgb => {
-            let src = &buf[..info.buffer_size()];
-            let mut out = Vec::with_capacity((src.len() / 3) * 4);
-            for &[r, g, b] in src.as_chunks::<3>().0 {
-                out.extend_from_slice(&[r, g, b, 255]);
+            if res.is_err() {
+                MACOS_TRAY.with(|cell| {
+                    cell.borrow_mut().take();
+                });
             }
-            out
         }
-        _ => return None,
-    };
-    Icon::from_rgba(rgba, info.width, info.height).ok()
+    }
 }
 
-/// Initializes a native macOS `NSStatusBar` icon + menu on the main thread.
-pub fn spawn_macos_tray(
-    tx: Sender<TrayEvent>,
-    state_provider: impl Fn() -> TrayMenuState + Send + Sync + 'static,
-) -> TrayHandle {
-    let state = state_provider();
+fn build_macos_menu(state: &TrayMenuState) -> Menu {
     let menu = Menu::new();
-
-    for entry in build_tray_menu_items(&state) {
+    for entry in build_tray_menu_items(state) {
         match entry {
             TrayMenuEntry::Separator => {
                 let _ = menu.append(&PredefinedMenuItem::separator());
@@ -88,6 +76,45 @@ pub fn spawn_macos_tray(
             }
         }
     }
+    menu
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn decode_tray_icon() -> Option<Icon> {
+    let png_bytes: &[u8] = include_bytes!("../../../../assets/icon.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => {
+            let src = &buf[..info.buffer_size()];
+            let mut out = Vec::with_capacity((src.len() / 3) * 4);
+            for &[r, g, b] in src.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
+/// Initializes a native macOS `NSStatusBar` icon + menu on the main thread.
+pub fn spawn_macos_tray(
+    tx: Sender<TrayEvent>,
+    state_provider: impl Fn() -> TrayMenuState + Send + Sync + 'static,
+) -> TrayHandle {
+    let state_provider: Arc<dyn Fn() -> TrayMenuState + Send + Sync> = Arc::new(state_provider);
+    let state = state_provider();
+    let menu = build_macos_menu(&state);
 
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -122,5 +149,8 @@ pub fn spawn_macos_tray(
             }
         });
 
-    TrayHandle { removed }
+    TrayHandle {
+        removed,
+        state_provider,
+    }
 }

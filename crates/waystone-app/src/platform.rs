@@ -259,26 +259,41 @@ pub fn current_working_set_mb() -> f64 {
 pub fn copy_to_clipboard(text: &str) -> Result<()> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
         use windows::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
         };
         use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
         const CF_UNICODETEXT_ID: u32 = 13;
 
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         let bytes = wide.len() * 2;
         unsafe {
             OpenClipboard(None).map_err(|e| anyhow::anyhow!("OpenClipboard failed: {e}"))?;
-            let _ = EmptyClipboard();
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
+            let _guard = ClipboardGuard;
+            EmptyClipboard().map_err(|e| anyhow::anyhow!("EmptyClipboard failed: {e}"))?;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes)
+                .map_err(|e| anyhow::anyhow!("GlobalAlloc failed: {e}"))?;
             let ptr = GlobalLock(hmem) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0));
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+                anyhow::bail!("GlobalLock returned null");
             }
-            let _ = CloseClipboard();
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0)) {
+                let _ = GlobalFree(hmem);
+                anyhow::bail!("SetClipboardData failed: {e}");
+            }
         }
         Ok(())
     }
@@ -292,7 +307,10 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(text.as_bytes())?;
         }
-        let _ = child.wait();
+        let status = child.wait()?;
+        if !status.success() {
+            anyhow::bail!("pbcopy exited with status {status}");
+        }
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -341,8 +359,8 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
         use windows::Win32::System::Registry::{
-            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-            KEY_SET_VALUE, REG_SZ,
+            RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         };
 
         let subkey: Vec<u16> = std::ffi::OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
@@ -356,15 +374,19 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 
         unsafe {
             let mut hkey = HKEY::default();
-            let status = RegOpenKeyExW(
+            let status = RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey.as_ptr()),
                 0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
+                None,
                 &mut hkey,
+                None,
             );
             if status != ERROR_SUCCESS {
-                anyhow::bail!("RegOpenKeyExW failed with status {}", status.0);
+                anyhow::bail!("RegCreateKeyExW failed with status {}", status.0);
             }
 
             let op_res = if enabled {
@@ -448,6 +470,7 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let config_root = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| waystone_core::home_dir().map(|h| h.join(".config")))
             .ok_or_else(|| anyhow::anyhow!("Cannot resolve XDG_CONFIG_HOME or HOME for autostart"))?;
@@ -458,13 +481,13 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from)
                 .unwrap_or(std::env::current_exe()?);
-            let exe_escaped = exe.to_string_lossy().replace('"', "\\\"");
+            let exec_line = format_linux_desktop_exec(&exe.to_string_lossy())?;
             let desktop = format!(
                 "[Desktop Entry]\n\
                  Type=Application\n\
                  Name=Waystone\n\
                  Comment=Skill & MCP Gateway\n\
-                 Exec=\"{exe_escaped}\" --minimized\n\
+                 Exec={exec_line}\n\
                  Icon=waystone\n\
                  Terminal=false\n\
                  Categories=Development;Utility;\n\
@@ -481,5 +504,44 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     {
         let _ = enabled;
         Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_linux_desktop_exec(exe: &str) -> Result<String> {
+    if exe.contains(['\r', '\n', '\0']) {
+        anyhow::bail!("Executable path contains illegal control characters");
+    }
+    let mut escaped = String::with_capacity(exe.len() + 8);
+    for ch in exe.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '`' => escaped.push_str("\\`"),
+            '$' => escaped.push_str("\\$"),
+            '%' => escaped.push_str("%%"),
+            other => escaped.push(other),
+        }
+    }
+    Ok(format!("\"{escaped}\" --minimized"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_linux_desktop_exec_escapes_special_chars_and_rejects_control_chars() {
+        assert_eq!(
+            format_linux_desktop_exec("/opt/waystone/waystone").unwrap(),
+            "\"/opt/waystone/waystone\" --minimized"
+        );
+        assert_eq!(
+            format_linux_desktop_exec(r#"/home/u/a"b`c$d\e%f/waystone"#).unwrap(),
+            r#""/home/u/a\"b\`c\$d\\e%%f/waystone" --minimized"#
+        );
+        assert!(format_linux_desktop_exec("/tmp/bad\nExec=evil").is_err());
+        assert!(format_linux_desktop_exec("/tmp/bad\rpath").is_err());
+        assert!(format_linux_desktop_exec("/tmp/bad\0path").is_err());
     }
 }

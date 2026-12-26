@@ -91,7 +91,7 @@ pub(crate) fn backup_if_needed(path: &Path) -> Result<()> {
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let prefix = rotated_backup_prefix(path);
     if let Some(parent) = path.parent() {
-        let rotated_path = parent.join(format!("{prefix}{ts:016}-{seq}"));
+        let rotated_path = parent.join(format!("{prefix}{ts:016}-{seq:08}"));
         std::fs::copy(path, &rotated_path).with_context(|| {
             format!(
                 "Failed to create backup {} from {}",
@@ -152,7 +152,24 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
         .unwrap_or_else(|| Path::new("."))
         .join(format!("{file_name}.waystone-{pid}-{seq}.tmp"));
 
-    std::fs::write(&tmp, content.as_bytes())?;
+    #[cfg(unix)]
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        if let Some(perms) = existing_perms {
+            let _ = f.set_permissions(perms);
+        }
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
 
     let mut last_err = None;
     for attempt in 0..4u32 {
@@ -161,8 +178,7 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<()> {
             Err(err)
                 if attempt < 3
                     && (err.kind() == std::io::ErrorKind::PermissionDenied
-                        || err.raw_os_error() == Some(32)
-                        || err.raw_os_error() == Some(5)) =>
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
             {
                 last_err = Some(err);
                 std::thread::sleep(Duration::from_millis(25 * u64::from(attempt + 1)));
@@ -189,4 +205,24 @@ pub(crate) fn atomic_write_if_changed(path: &Path, content: &str) -> Result<bool
     }
     atomic_write(path, content)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotating_backups_zero_pad_sequence_numbers_for_chronological_sort() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("settings.json");
+        for i in 0..12 {
+            std::fs::write(&cfg, format!("{{\"v\":{i}}}")).unwrap();
+            backup_if_needed(&cfg).unwrap();
+        }
+        let backups = list_agent_backups(&cfg);
+        assert!(backups.len() >= 5);
+        // Latest rotated backup must be the final version written (v=11), not v=9!
+        let latest_content = std::fs::read_to_string(&backups[0]).unwrap();
+        assert_eq!(latest_content, "{\"v\":11}");
+    }
 }

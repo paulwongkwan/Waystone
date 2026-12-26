@@ -83,17 +83,27 @@ fn tokenize_tool_name(tool_name: &str) -> Vec<String> {
     tokens
 }
 
+fn is_disallowed_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_this_network = octets[0] == 0; // 0.0.0.0/8
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64; // 100.64.0.0/10
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || is_this_network
+        || is_cgnat
+}
+
 pub fn is_disallowed_remote_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
         IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ipv4(mapped);
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -112,9 +122,10 @@ pub fn validate_remote_mcp_url(raw: &str, allow_private: bool) -> Result<Url> {
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("Remote MCP URL missing host"))?;
     let host_unbracketed = host.trim_matches(['[', ']']);
+    let host_norm = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
     let parsed_ip = host_unbracketed.parse::<IpAddr>().ok();
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host.to_ascii_lowercase().ends_with(".localhost")
+    let is_loopback = host_norm == "localhost"
+        || host_norm.ends_with(".localhost")
         || parsed_ip.is_some_and(|ip| ip.is_loopback());
 
     match parsed.scheme() {
@@ -126,7 +137,11 @@ pub fn validate_remote_mcp_url(raw: &str, allow_private: bool) -> Result<Url> {
     }
 
     if !allow_private && !is_loopback {
-        if host.ends_with(".local") || host.ends_with(".internal") {
+        if host_norm == "local"
+            || host_norm.ends_with(".local")
+            || host_norm == "internal"
+            || host_norm.ends_with(".internal")
+        {
             anyhow::bail!(
                 "Remote MCP URL targets a local/internal host (`{host}`). Enable \"Allow private / LAN HTTP URLs for agent-added custom MCP plugins\" (`allow_private_remote_mcp`) in Settings to allow LAN/internal hosts."
             );
@@ -181,5 +196,25 @@ mod tests {
                 "expected allowed when allow_private=true: {url}"
             );
         }
+
+        // IPv4-mapped IPv6, CGNAT, 0.0.0.0/8, multicast, trailing-dot .local/.internal
+        for url in [
+            "https://[::ffff:169.254.169.254]/latest",
+            "https://[::ffff:127.0.0.1]/mcp",
+            "https://[::ffff:10.0.0.1]/mcp",
+            "https://100.64.0.1/mcp",
+            "https://100.127.255.254/mcp",
+            "https://0.1.2.3/mcp",
+            "https://224.0.0.1/mcp",
+            "https://nas.local./mcp",
+            "https://metadata.google.internal./mcp",
+        ] {
+            assert!(
+                validate_remote_mcp_url(url, false).is_err(),
+                "expected SSRF target rejected: {url}"
+            );
+        }
+        // Trailing-dot localhost still recognized as loopback
+        assert!(validate_remote_mcp_url("http://localhost.:8080/mcp", false).is_ok());
     }
 }

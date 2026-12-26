@@ -5,6 +5,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -13,12 +14,19 @@ use std::sync::{
     RwLock,
 };
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use waystone_mcp::protocol::JsonRpcRequest;
 
 use crate::AppState;
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const MAX_BATCH_SIZE: usize = 64;
+const MAX_BATCH_CONCURRENCY: usize = 8;
+const MAX_TRACKED_SESSIONS: usize = 1024;
+const MAX_TERMINATED_SESSIONS: usize = 1024;
+const MAX_SESSION_ID_LEN: usize = 128;
+const MAX_LAST_EVENT_ID_LEN: usize = 32;
 const LIST_CHANGED_METHODS: [&str; 3] = [
     "notifications/tools/list_changed",
     "notifications/prompts/list_changed",
@@ -30,15 +38,30 @@ pub struct SessionRegistry {
     terminated: RwLock<HashMap<String, Instant>>,
     next_event_id: AtomicU64,
     recent_events: RwLock<VecDeque<(u64, String)>>,
+    sse_tx: broadcast::Sender<(u64, String)>,
 }
 
 impl SessionRegistry {
     pub fn new() -> Self {
+        let (sse_tx, _) = broadcast::channel(128);
         Self {
             sessions: RwLock::new(HashMap::new()),
             terminated: RwLock::new(HashMap::new()),
             next_event_id: AtomicU64::new(1),
             recent_events: RwLock::new(VecDeque::with_capacity(64)),
+            sse_tx,
+        }
+    }
+
+    pub fn subscribe_sse(&self) -> broadcast::Receiver<(u64, String)> {
+        self.sse_tx.subscribe()
+    }
+
+    pub fn publish_list_changed(&self) {
+        for method in LIST_CHANGED_METHODS {
+            let payload = json!({ "jsonrpc": "2.0", "method": method }).to_string();
+            let eid = self.record_event(payload.clone());
+            let _ = self.sse_tx.send((eid, payload));
         }
     }
 
@@ -46,17 +69,41 @@ impl SessionRegistry {
         if let Ok(mut guard) = self.sessions.write() {
             let now = Instant::now();
             guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
+            if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(session_id) {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
             guard.insert(session_id.to_string(), now);
         }
     }
 
     pub fn terminate(&self, session_id: &str) {
-        if let Ok(mut guard) = self.sessions.write() {
-            guard.remove(session_id);
+        let existed = self
+            .sessions
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(session_id))
+            .is_some();
+        if !existed {
+            return;
         }
         if let Ok(mut tguard) = self.terminated.write() {
             let now = Instant::now();
             tguard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600));
+            if tguard.len() >= MAX_TERMINATED_SESSIONS && !tguard.contains_key(session_id) {
+                if let Some(oldest) = tguard
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    tguard.remove(&oldest);
+                }
+            }
             tguard.insert(session_id.to_string(), now);
         }
     }
@@ -115,8 +162,11 @@ pub fn router() -> Router<AppState> {
 }
 
 pub(crate) fn is_allowed_origin(headers: &HeaderMap) -> bool {
-    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
         return true;
+    };
+    let Ok(origin_raw) = origin_val.to_str() else {
+        return false;
     };
     let trimmed = origin_raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
@@ -134,13 +184,21 @@ pub(crate) fn is_allowed_origin(headers: &HeaderMap) -> bool {
     )
 }
 
-fn extract_session_id(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(MCP_SESSION_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+fn extract_session_id(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+    let Some(val) = headers.get(MCP_SESSION_ID_HEADER) else {
+        return Ok(None);
+    };
+    let Ok(s) = val.to_str() else {
+        return Err("Invalid Mcp-Session-Id header");
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_SESSION_ID_LEN {
+        return Err("Mcp-Session-Id header exceeds maximum length");
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -155,7 +213,10 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
         .unwrap_or(false);
 
     if wants_sse {
-        let incoming_session = extract_session_id(&headers);
+        let incoming_session = match extract_session_id(&headers) {
+            Ok(s) => s,
+            Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+        };
         if let Some(ref sid) = incoming_session {
             if state.sessions.is_terminated(sid) {
                 return (StatusCode::NOT_FOUND, "Session terminated").into_response();
@@ -166,7 +227,9 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
         if let Some(last_id) = headers
             .get("last-event-id")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(str::trim)
+            .filter(|s| s.len() <= MAX_LAST_EVENT_ID_LEN)
+            .and_then(|s| s.parse::<u64>().ok())
         {
             for (eid, payload) in state.sessions.replay_after(last_id) {
                 pending.push_back(
@@ -177,36 +240,42 @@ async fn mcp_get_handler(State(state): State<AppState>, headers: HeaderMap) -> R
                 );
             }
         }
-        let rx = state.gateway.subscribe_plugins_changed();
-        let sessions = state.sessions.clone();
+        let sse_rx = state.sessions.subscribe_sse();
+        let shutdown_rx = state.shutdown_tx.subscribe();
         let stream = futures_util::stream::unfold(
-            (rx, pending, sessions),
-            |(mut rx, mut pending, sessions)| async move {
+            (sse_rx, shutdown_rx, pending),
+            |(mut sse_rx, mut shutdown_rx, mut pending)| async move {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
                 if let Some(ev) = pending.pop_front() {
-                    return Some((Ok::<Event, Infallible>(ev), (rx, pending, sessions)));
+                    return Some((Ok::<Event, Infallible>(ev), (sse_rx, shutdown_rx, pending)));
                 }
                 loop {
-                    match rx.recv().await {
-                        Ok(()) | Err(RecvError::Lagged(_)) => {
-                            for method in LIST_CHANGED_METHODS {
-                                let payload =
-                                    json!({ "jsonrpc": "2.0", "method": method }).to_string();
-                                let eid = sessions.record_event(payload.clone());
-                                pending.push_back(
+                    let next_event = tokio::select! {
+                        biased;
+                        res = shutdown_rx.wait_for(|&v| v) => {
+                            let _ = res;
+                            break None;
+                        }
+                        recv = sse_rx.recv() => {
+                            match recv {
+                                Ok((eid, payload)) => Some(
                                     Event::default()
                                         .id(eid.to_string())
                                         .event("message")
                                         .data(payload),
-                                );
-                            }
-                            if let Some(ev) = pending.pop_front() {
-                                return Some((
-                                    Ok::<Event, Infallible>(ev),
-                                    (rx, pending, sessions),
-                                ));
+                                ),
+                                Err(RecvError::Lagged(_)) => None,
+                                Err(RecvError::Closed) => break None,
                             }
                         }
-                        Err(RecvError::Closed) => return None,
+                    };
+                    if let Some(ev) = next_event {
+                        break Some((
+                            Ok::<Event, Infallible>(ev),
+                            (sse_rx, shutdown_rx, pending),
+                        ));
                     }
                 }
             },
@@ -244,7 +313,10 @@ async fn mcp_delete_handler(State(state): State<AppState>, headers: HeaderMap) -
     if !is_allowed_origin(&headers) {
         return StatusCode::FORBIDDEN;
     }
-    if let Some(sid) = extract_session_id(&headers) {
+    let Ok(sid_opt) = extract_session_id(&headers) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if let Some(sid) = sid_opt {
         state.sessions.terminate(&sid);
         state.gateway.scratchpad().clear_session(&sid);
     }
@@ -284,7 +356,10 @@ async fn mcp_post_handler(
         )
             .into_response();
     }
-    let incoming_session = extract_session_id(&headers);
+    let incoming_session = match extract_session_id(&headers) {
+        Ok(s) => s,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
     if let Some(ref sid) = incoming_session {
         if state.sessions.is_terminated(sid) {
             return (StatusCode::NOT_FOUND, "Session terminated").into_response();
@@ -325,6 +400,21 @@ async fn mcp_post_handler(
                 .into_response();
             return with_session_header(resp, incoming_session.as_deref());
         }
+        if arr.len() > MAX_BATCH_SIZE {
+            let resp = (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("Invalid Request: batch size {} exceeds maximum of {MAX_BATCH_SIZE}", arr.len())
+                    }
+                })),
+            )
+                .into_response();
+            return with_session_header(resp, incoming_session.as_deref());
+        }
         let has_initialize = arr.iter().any(|item| {
             item.get("method")
                 .and_then(|m| m.as_str())
@@ -343,24 +433,25 @@ async fn mcp_post_handler(
         }
         let eff_session = session_id.as_deref().unwrap_or("default");
 
-        let futs = arr.iter().map(|item| {
-            let gw = state.gateway.clone();
-            let item = item.clone();
-            async move {
-                match serde_json::from_value::<JsonRpcRequest>(item.clone()) {
-                    Ok(req) => gw.handle_rpc_in_session(eff_session, req).await,
-                    Err(err) => {
-                        let req_id = item.get("id").cloned();
-                        Some(waystone_mcp::protocol::JsonRpcResponse::err(
-                            req_id,
-                            -32600,
-                            format!("Invalid Request: {err}"),
-                        ))
+        let responses: Vec<_> = futures_util::stream::iter(arr.iter().cloned())
+            .map(|item| {
+                let gw = state.gateway.clone();
+                async move {
+                    match serde_json::from_value::<JsonRpcRequest>(item.clone()) {
+                        Ok(req) => gw.handle_rpc_in_session(eff_session, req).await,
+                        Err(err) => {
+                            let req_id = Some(item.get("id").cloned().unwrap_or(Value::Null));
+                            Some(waystone_mcp::protocol::JsonRpcResponse::err(
+                                req_id,
+                                -32600,
+                                format!("Invalid Request: {err}"),
+                            ))
+                        }
                     }
                 }
-            }
-        });
-        let responses: Vec<_> = futures_util::future::join_all(futs)
+            })
+            .buffered(MAX_BATCH_CONCURRENCY)
+            .collect::<Vec<_>>()
             .await
             .into_iter()
             .flatten()
@@ -761,5 +852,118 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ftp_origin.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn mcp_routes_hardening_batch_caps_sse_dedup_origin_utf8_and_session_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let gw = McpGateway::new(db, AppConfig::default(), vault).unwrap();
+        let (tx, _) = broadcast::channel(8);
+        let (show_tx, _) = broadcast::channel(8);
+        let state = AppState::new(Arc::clone(&gw), tx, show_tx);
+        let app = build_router(state.clone());
+
+        // 1. Non-UTF-8 Origin fails closed
+        let mut bad_origin_hdrs = HeaderMap::new();
+        bad_origin_hdrs.insert(
+            header::ORIGIN,
+            HeaderValue::from_bytes(b"http://local\xffhost").unwrap(),
+        );
+        assert!(!is_allowed_origin(&bad_origin_hdrs));
+
+        // 2. Oversized batch (> MAX_BATCH_SIZE) rejected with 400 and JSON-RPC -32600
+        let huge_batch: Vec<Value> = (0..=MAX_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let huge_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&huge_batch).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(huge_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Batch -32600 error always includes explicit `"id": null`
+        let bad_batch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"[{"not_valid": true}]"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_batch.status(), StatusCode::OK);
+        let b_bytes = bad_batch.into_body().collect().await.unwrap().to_bytes();
+        let b_val: Value = serde_json::from_slice(&b_bytes).unwrap();
+        assert!(b_val[0].as_object().unwrap().contains_key("id"));
+        assert!(b_val[0]["id"].is_null());
+        assert_eq!(b_val[0]["error"]["code"], -32600);
+
+        // 4. DELETE on non-existent session does NOT pollute `terminated`
+        state.sessions.terminate("never-existed");
+        assert!(!state.sessions.is_terminated("never-existed"));
+
+        // 5. Oversized Mcp-Session-Id rejected with 400
+        let long_sid = "x".repeat(MAX_SESSION_ID_LEN + 10);
+        let long_sid_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header(MCP_SESSION_ID_HEADER, long_sid.as_str())
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(long_sid_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Multiple SSE subscribers do NOT duplicate recorded events
+        let _sse1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp")
+                    .header("accept", "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _sse2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp")
+                    .header("accept", "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        gw.notify_plugins_changed();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let recorded = state.sessions.replay_after(0);
+        assert_eq!(
+            recorded.len(),
+            LIST_CHANGED_METHODS.len(),
+            "events must be recorded once regardless of number of SSE listeners"
+        );
     }
 }

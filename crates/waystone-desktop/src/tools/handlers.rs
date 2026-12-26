@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::backend::{self, AnnotateAction, AnnotateParams, AnnotationItem, CaptureScreenParams, ClickParams, ClipboardParams, DesktopConfig, DragParams, FocusWindowParams, GetStateParams, HoverParams, ManageWindowParams, MoveWindowParams, PressKeyParams, QueryParams, ScrollParams, SecondaryActionParams, SetValueParams, TypeTextParams};
@@ -114,8 +115,9 @@ pub(super) async fn finish_action(
         let mut last_snap: Option<crate::model::AppSnapshot> = None;
         loop {
             let p = make_params(true, false);
+            let cfg_p = cfg.clone();
             let s2 = Arc::clone(&session);
-            match run_desktop_blocking(move || backend::get_app_state(&p, &s2)).await {
+            match run_desktop_blocking(move || backend::get_app_state(&p, &cfg_p, &s2)).await {
                 Ok(Ok(mut snap)) => {
                     let h = snap.tree_hash;
                     if receipt
@@ -139,8 +141,12 @@ pub(super) async fn finish_action(
                         finalize_outcome(&mut receipt);
                         if include_screenshot && snap.screenshot_base64.is_none() {
                             let p2 = make_params(false, true);
+                            let cfg_p2 = cfg.clone();
                             let s3 = Arc::clone(&session);
-                            if let Ok(Ok(shot_snap)) = run_desktop_blocking(move || backend::get_app_state(&p2, &s3)).await {
+                            if let Ok(Ok(shot_snap)) =
+                                run_desktop_blocking(move || backend::get_app_state(&p2, &cfg_p2, &s3))
+                                    .await
+                            {
                                 snap.screenshot_base64 = shot_snap.screenshot_base64;
                                 snap.image_meta = shot_snap.image_meta;
                             }
@@ -184,8 +190,9 @@ pub(super) async fn finish_action(
     }
 
     let params = make_params(true, include_screenshot);
+    let cfg_p = cfg.clone();
     let s2 = Arc::clone(&session);
-    match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
+    match run_desktop_blocking(move || backend::get_app_state(&params, &cfg_p, &s2)).await {
         Ok(Ok(snap)) => {
             if receipt.allow_hash_verification
                 && receipt.delivery == DeliveryStatus::DeliveredUnverified
@@ -238,18 +245,22 @@ fn summarize_tool_result(res: &DesktopToolResult) -> String {
 pub async fn execute_tool(
     tool_name: &str,
     args: Value,
-    cfg: DesktopConfig,
+    mut cfg: DesktopConfig,
     session: Arc<SessionStore>,
+    kill_latched: Arc<AtomicBool>,
 ) -> DesktopToolResult {
+    if cfg.kill_latched.is_none() {
+        cfg.kill_latched = Some(Arc::clone(&kill_latched));
+    }
     if tool_name == "get_action_log" {
-        return execute_tool_inner(tool_name, args, cfg, session).await;
+        return execute_tool_inner(tool_name, args, cfg, session, kill_latched).await;
     }
     let start_t = Instant::now();
     let trace_app = opt_str(&args, "app").unwrap_or_default();
     let arg_wid = opt_i64(&args, "window_id").ok().flatten();
     let clip_action = (tool_name == "clipboard")
         .then(|| opt_str(&args, "action").unwrap_or_default().to_ascii_lowercase());
-    let res = execute_tool_inner(tool_name, args, cfg, session).await;
+    let res = execute_tool_inner(tool_name, args, cfg, session, kill_latched).await;
     let trace_wid = res
         .structured_content
         .as_ref()
@@ -291,6 +302,7 @@ async fn execute_tool_inner(
     args: Value,
     cfg: DesktopConfig,
     session: Arc<SessionStore>,
+    kill_latched: Arc<AtomicBool>,
 ) -> DesktopToolResult {
     match tool_name {
         "list_displays" => {
@@ -312,20 +324,18 @@ async fn execute_tool_inner(
         }
         "capture_screen" => {
             let display = opt_str(&args, "display");
-            let max_image_edge = args
-                .get("max_image_edge")
-                .and_then(|v| v.as_u64())
-                .map(|v| (v as u32).clamp(256, 4096))
-                .unwrap_or(cfg.default_max_image_edge);
+            let max_image_edge = match opt_u64_clamped(&args, "max_image_edge", 256, 4096) {
+                Ok(v) => v.map(|n| n as u32).unwrap_or(cfg.default_max_image_edge),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let image_format = match ImageFormat::parse(opt_str(&args, "image_format").as_deref()) {
                 Ok(f) => f,
                 Err(e) => return DesktopToolResult::from_error(&DesktopError::invalid_args(e.to_string())),
             };
-            let max_image_bytes = args
-                .get("max_image_bytes")
-                .and_then(|v| v.as_u64())
-                .map(|v| (v as usize).clamp(16_384, 2_000_000))
-                .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+            let max_image_bytes = match opt_u64_clamped(&args, "max_image_bytes", 16_384, 2_000_000) {
+                Ok(v) => v.map(|n| n as usize).unwrap_or(DEFAULT_MAX_IMAGE_BYTES),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let region = if let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) {
                 let (Some(x), Some(y), Some(w), Some(h)) = (
                     reg_val.get("x").and_then(|v| v.as_f64()),
@@ -450,9 +460,13 @@ async fn execute_tool_inner(
                 .get("include_screenshot")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if !include_ax && !include_screenshot {
+            let include_ocr = args
+                .get("include_ocr")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !include_ax && !include_screenshot && !include_ocr {
                 return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                    "At least one of `include_ax` or `include_screenshot` must be true",
+                    "At least one of `include_ax`, `include_screenshot`, or `include_ocr` must be true",
                 ));
             }
             let text_limit = match parse_text_limit(&args) {
@@ -479,20 +493,18 @@ async fn execute_tool_inner(
                 Ok(None) => 64,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let max_image_edge = args
-                .get("max_image_edge")
-                .and_then(|v| v.as_u64())
-                .map(|v| (v as u32).clamp(256, 4096))
-                .unwrap_or(cfg.default_max_image_edge);
+            let max_image_edge = match opt_u64_clamped(&args, "max_image_edge", 256, 4096) {
+                Ok(v) => v.map(|n| n as u32).unwrap_or(cfg.default_max_image_edge),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let image_format = match ImageFormat::parse(opt_str(&args, "image_format").as_deref()) {
                 Ok(f) => f,
                 Err(e) => return DesktopToolResult::from_error(&DesktopError::invalid_args(e.to_string())),
             };
-            let max_image_bytes = args
-                .get("max_image_bytes")
-                .and_then(|v| v.as_u64())
-                .map(|v| (v as usize).clamp(16_384, 2_000_000))
-                .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+            let max_image_bytes = match opt_u64_clamped(&args, "max_image_bytes", 16_384, 2_000_000) {
+                Ok(v) => v.map(|n| n as usize).unwrap_or(DEFAULT_MAX_IMAGE_BYTES),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let region = if let Some(reg_val) = args.get("region").filter(|v| !v.is_null()) {
                 let Some(obj) = reg_val.as_object() else {
                     return DesktopToolResult::from_error(&DesktopError::invalid_args(
@@ -546,10 +558,6 @@ async fn execute_tool_inner(
                 .get("interactive_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let include_ocr = args
-                .get("include_ocr")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let diff_crop = args
                 .get("diff_crop")
                 .and_then(|v| v.as_bool())
@@ -575,8 +583,9 @@ async fn execute_tool_inner(
                 include_ocr,
                 diff_crop,
             };
+            let cfg2 = cfg.clone();
             let s2 = Arc::clone(&session);
-            match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
+            match run_desktop_blocking(move || backend::get_app_state(&params, &cfg2, &s2)).await {
                 Ok(Ok(snap)) => snapshot_to_result(snap, None),
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
@@ -601,8 +610,9 @@ async fn execute_tool_inner(
                 exact: args.get("exact").and_then(|v| v.as_bool()).unwrap_or(false),
                 limit,
             };
+            let cfg2 = cfg.clone();
             let s2 = Arc::clone(&session);
-            match run_desktop_blocking(move || backend::query_elements(&params, &s2)).await {
+            match run_desktop_blocking(move || backend::query_elements(&params, &cfg2, &s2)).await {
                 Ok(Ok(res)) => {
                     let wb = res.window_bounds;
                     let matches_json: Vec<Value> = res
@@ -662,27 +672,33 @@ async fn execute_tool_inner(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let absent = args.get("absent").and_then(|v| v.as_bool()).unwrap_or(false);
-            let settle_ms = args
-                .get("settle_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(150)
-                .clamp(50, 5000);
-            let timeout_ms = args
-                .get("timeout_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5000)
-                .clamp(100, 30_000);
+            let settle_ms = match opt_u64_clamped(&args, "settle_ms", 50, 5000) {
+                Ok(v) => v.unwrap_or(150),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let timeout_ms = match opt_u64_clamped(&args, "timeout_ms", 100, 30_000) {
+                Ok(v) => v.unwrap_or(5000),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
 
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let mut last_hash: Option<u64> = None;
             let mut initial_image_hash: Option<String> = None;
+            let mut visual_changed = false;
             let mut steady_since = Instant::now();
+            let has_filter = wait_for_text.is_some() || wait_for_role.is_some();
 
             loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return DesktopToolResult::from_error(&DesktopError::action_failed(format!(
+                        "Timed out after {timeout_ms}ms waiting for state in `{app}`"
+                    )));
+                }
                 let params = GetStateParams {
                     app: app.clone(),
                     window_id,
-                    include_ax: !wait_for_visual_change || wait_for_text.is_some() || wait_for_role.is_some(),
+                    include_ax: !wait_for_visual_change || has_filter,
                     include_screenshot: wait_for_visual_change,
                     text_limit: TextLimit::Default500,
                     max_tree_nodes: 1200,
@@ -699,18 +715,38 @@ async fn execute_tool_inner(
                     include_ocr: false,
                     diff_crop: false,
                 };
+                let cfg_p = cfg.clone();
                 let s2 = Arc::clone(&session);
-                let snap = match run_desktop_blocking(move || backend::get_app_state(&params, &s2)).await {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => return DesktopToolResult::from_error(&e),
-                    Err(e) => return DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
+                let poll_res = tokio::time::timeout(
+                    remaining,
+                    run_desktop_blocking(move || backend::get_app_state(&params, &cfg_p, &s2)),
+                )
+                .await;
+                let snap = match poll_res {
+                    Ok(Ok(Ok(s))) => s,
+                    Ok(Ok(Err(e))) => return DesktopToolResult::from_error(&e),
+                    Ok(Err(e)) => {
+                        return DesktopToolResult::from_error(&DesktopError::action_failed(
+                            e.to_string(),
+                        ))
+                    }
+                    Err(_) => {
+                        return DesktopToolResult::from_error(&DesktopError::action_failed(format!(
+                            "Timed out after {timeout_ms}ms waiting for state in `{app}`"
+                        )))
+                    }
                 };
 
                 if wait_for_visual_change {
+                    if snap.window.is_minimized {
+                        return DesktopToolResult::from_error(&DesktopError::state_unavailable(
+                            "Target window is minimized; cannot wait for visual change.",
+                        ));
+                    }
                     if let Some(ref im) = snap.image_meta {
                         if let Some(ref init_h) = initial_image_hash {
                             if &im.image_hash != init_h && !im.image_hash.is_empty() {
-                                return snapshot_to_result(snap, None);
+                                visual_changed = true;
                             }
                         } else if !im.image_hash.is_empty() {
                             initial_image_hash = Some(im.image_hash.clone());
@@ -718,47 +754,51 @@ async fn execute_tool_inner(
                     }
                 }
 
-                let has_filter = wait_for_text.is_some() || wait_for_role.is_some();
-                if has_filter {
-                    let matched = snap.elements.iter().any(|el| {
-                        let role_ok = wait_for_role
-                            .as_deref()
-                            .map(|r| el.role.eq_ignore_ascii_case(r))
-                            .unwrap_or(true);
-                        let text_ok = wait_for_text
-                            .as_deref()
-                            .map(|t| {
-                                let tl = t.to_ascii_lowercase();
-                                el.name.to_ascii_lowercase().contains(&tl)
-                                    || el
-                                        .value
-                                        .as_deref()
-                                        .map(|v| v.to_ascii_lowercase().contains(&tl))
-                                        .unwrap_or(false)
-                            })
-                            .unwrap_or(true);
-                        role_ok && text_ok
-                    });
-                    if (!absent && matched) || (absent && !matched) {
+                if has_filter || wait_for_visual_change {
+                    let filter_ok = if has_filter {
+                        let matched = snap.elements.iter().any(|el| {
+                            let role_ok = wait_for_role
+                                .as_deref()
+                                .map(|r| el.role.eq_ignore_ascii_case(r))
+                                .unwrap_or(true);
+                            let text_ok = wait_for_text
+                                .as_deref()
+                                .map(|t| {
+                                    let tl = t.to_ascii_lowercase();
+                                    el.name.to_ascii_lowercase().contains(&tl)
+                                        || el
+                                            .value
+                                            .as_deref()
+                                            .map(|v| v.to_ascii_lowercase().contains(&tl))
+                                            .unwrap_or(false)
+                                })
+                                .unwrap_or(true);
+                            role_ok && text_ok
+                        });
+                        (!absent && matched) || (absent && !matched)
+                    } else {
+                        true
+                    };
+                    let visual_ok = !wait_for_visual_change || visual_changed;
+                    if filter_ok && visual_ok {
                         return snapshot_to_result(snap, None);
                     }
-                } else if !wait_for_visual_change {
-                    if last_hash == Some(snap.tree_hash) {
-                        if steady_since.elapsed() >= Duration::from_millis(settle_ms) {
-                            return snapshot_to_result(snap, None);
-                        }
-                    } else {
-                        last_hash = Some(snap.tree_hash);
-                        steady_since = Instant::now();
+                } else if last_hash == Some(snap.tree_hash) {
+                    if steady_since.elapsed() >= Duration::from_millis(settle_ms) {
+                        return snapshot_to_result(snap, None);
                     }
+                } else {
+                    last_hash = Some(snap.tree_hash);
+                    steady_since = Instant::now();
                 }
 
-                if Instant::now() >= deadline {
+                let rem_after = deadline.saturating_duration_since(Instant::now());
+                if rem_after.is_zero() {
                     return DesktopToolResult::from_error(&DesktopError::action_failed(format!(
                         "Timed out after {timeout_ms}ms waiting for state in `{app}`"
                     )));
                 }
-                tokio::time::sleep(Duration::from_millis(45)).await;
+                tokio::time::sleep(rem_after.min(Duration::from_millis(45))).await;
             }
         }
         "click" => {
@@ -917,6 +957,18 @@ async fn execute_tool_inner(
                 x.map(|v| v.round() as i64),
                 y.map(|v| v.round() as i64),
             );
+            let dwell_ms = match opt_u64_clamped(&args, "dwell_ms", 0, 5000) {
+                Ok(v) => v.unwrap_or(0),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let hover_method = opt_str(&args, "hover_method")
+                .unwrap_or_else(|| "auto".into())
+                .to_ascii_lowercase();
+            if !matches!(hover_method.as_str(), "auto" | "app_post" | "global") {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                    "`hover_method` must be `auto`, `app_post`, or `global` (got `{hover_method}`)"
+                )));
+            }
             let params = HoverParams {
                 app: app.clone(),
                 window_id,
@@ -926,8 +978,8 @@ async fn execute_tool_inner(
                 y,
                 coord_space,
                 screenshot_id,
-                dwell_ms: args.get("dwell_ms").and_then(|v| v.as_u64()).unwrap_or(0),
-                hover_method: opt_str(&args, "hover_method").unwrap_or_else(|| "auto".into()),
+                dwell_ms,
+                hover_method,
             };
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
@@ -945,14 +997,14 @@ async fn execute_tool_inner(
             };
             let element_id = opt_str(&args, "element_id");
             let element_index = match opt_usize(&args, "element_index") {
-                Ok(Some(v)) => v,
-                Ok(None) if element_id.is_some() => 0,
-                _ => {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "Provide `element_id` or `element_index`",
-                    ))
-                }
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
             };
+            if element_index.is_none() && element_id.is_none() {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide `element_id` or `element_index`",
+                ));
+            }
             let action = match req_str(&args, "action") {
                 Ok(a) => a,
                 Err(e) => return DesktopToolResult::from_error(&e),
@@ -969,7 +1021,7 @@ async fn execute_tool_inner(
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
             let sig = format!(
-                "sec:{}:{}:{:?}:{}",
+                "sec:{}:{}:{:?}:{:?}",
                 app, action, element_id, element_index
             );
             let params = SecondaryActionParams {
@@ -1106,16 +1158,14 @@ async fn execute_tool_inner(
                 Ok(m) => m,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let steps = args
-                .get("steps")
-                .and_then(|v| v.as_u64())
-                .map(|s| s.clamp(1, 60) as u32)
-                .unwrap_or(12);
-            let duration_ms = args
-                .get("duration_ms")
-                .and_then(|v| v.as_u64())
-                .map(|d| d.min(5000))
-                .unwrap_or((steps as u64) * 15);
+            let steps = match opt_u64_clamped(&args, "steps", 1, 60) {
+                Ok(v) => v.map(|s| s as u32).unwrap_or(12),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let duration_ms = match opt_u64_clamped(&args, "duration_ms", 0, 5000) {
+                Ok(v) => v.unwrap_or((steps as u64) * 15),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let sig = format!(
                 "drag:{}:{}:{}:{}:{}:{}",
                 app,
@@ -1188,7 +1238,12 @@ async fn execute_tool_inner(
                 .get("confirm")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let sig = format!("type:{}:{}:{:?}", app, text, element_index);
+            let sig = format!(
+                "type:{}:{:016x}:{:?}",
+                app,
+                crate::model::hash_tree_text(&text),
+                element_index
+            );
             let params = TypeTextParams {
                 app: app.clone(),
                 window_id,
@@ -1259,14 +1314,14 @@ async fn execute_tool_inner(
             };
             let element_id = opt_str(&args, "element_id");
             let element_index = match opt_usize(&args, "element_index") {
-                Ok(Some(v)) => v,
-                Ok(None) if element_id.is_some() => 0,
-                _ => {
-                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
-                        "Provide `element_id` or `element_index`",
-                    ))
-                }
+                Ok(v) => v,
+                Err(e) => return DesktopToolResult::from_error(&e),
             };
+            if element_index.is_none() && element_id.is_none() {
+                return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                    "Provide `element_id` or `element_index`",
+                ));
+            }
             let Some(value) = args.get("value").and_then(|v| v.as_str()).map(ToString::to_string) else {
                 return DesktopToolResult::from_error(&DesktopError::invalid_args(
                     "Missing required argument `value`",
@@ -1283,7 +1338,12 @@ async fn execute_tool_inner(
                 .get("confirm")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let sig = format!("setval:{}:{}:{}", app, element_index, value);
+            let sig = format!(
+                "setval:{}:{:?}:{:016x}",
+                app,
+                element_index,
+                crate::model::hash_tree_text(&value)
+            );
             let params = SetValueParams {
                 app: app.clone(),
                 window_id,
@@ -1327,22 +1387,34 @@ async fn execute_tool_inner(
                 Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let x = match opt_signed_i64(&args, "x") {
-                Ok(v) => v.map(|n| n as i32),
+            let x = match opt_i32(&args, "x") {
+                Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let y = match opt_signed_i64(&args, "y") {
-                Ok(v) => v.map(|n| n as i32),
+            let y = match opt_i32(&args, "y") {
+                Ok(v) => v,
                 Err(e) => return DesktopToolResult::from_error(&e),
             };
-            let width = args
-                .get("width")
-                .and_then(|v| v.as_i64())
-                .map(|w| w.max(120) as i32);
-            let height = args
-                .get("height")
-                .and_then(|v| v.as_i64())
-                .map(|h| h.max(80) as i32);
+            let width = match opt_i32(&args, "width") {
+                Ok(Some(w)) if w > 0 => Some(w.clamp(120, 32_768)),
+                Ok(Some(_)) => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`width` must be a positive integer",
+                    ))
+                }
+                Ok(None) => None,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
+            let height = match opt_i32(&args, "height") {
+                Ok(Some(h)) if h > 0 => Some(h.clamp(80, 32_768)),
+                Ok(Some(_)) => {
+                    return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                        "`height` must be a positive integer",
+                    ))
+                }
+                Ok(None) => None,
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             if x.is_none() && y.is_none() && width.is_none() && height.is_none() {
                 return DesktopToolResult::from_error(&DesktopError::invalid_args(
                     "Provide at least one of `x`, `y`, `width`, or `height`",
@@ -1384,11 +1456,10 @@ async fn execute_tool_inner(
                     )));
                 }
             };
-            let duration_ms = args
-                .get("duration_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(4000)
-                .clamp(250, 30_000);
+            let duration_ms = match opt_u64_clamped(&args, "duration_ms", 250, 30_000) {
+                Ok(v) => v.unwrap_or(4000),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let default_app = opt_str(&args, "app");
             let default_wid = match opt_i64(&args, "window_id") {
                 Ok(v) => v,
@@ -1396,6 +1467,8 @@ async fn execute_tool_inner(
             };
             let mut items = Vec::new();
             if action == AnnotateAction::Draw {
+                const MAX_ANNOTATE_ITEMS: usize = 64;
+                const MAX_ANNOTATE_COORD: f64 = 100_000.0;
                 let raw_items = args
                     .get("items")
                     .and_then(|v| v.as_array())
@@ -1403,11 +1476,17 @@ async fn execute_tool_inner(
                         DesktopError::invalid_args("`items` array is required when action is `draw`")
                     });
                 let arr = match raw_items {
-                    Ok(a) if !a.is_empty() => a,
-                    Ok(_) => {
+                    Ok(a) if !a.is_empty() && a.len() <= MAX_ANNOTATE_ITEMS => a,
+                    Ok(a) if a.is_empty() => {
                         return DesktopToolResult::from_error(&DesktopError::invalid_args(
                             "`items` must not be empty when action is `draw`",
                         ));
+                    }
+                    Ok(a) => {
+                        return DesktopToolResult::from_error(&DesktopError::invalid_args(format!(
+                            "`items` must contain at most {MAX_ANNOTATE_ITEMS} entries (got {})",
+                            a.len()
+                        )));
                     }
                     Err(e) => return DesktopToolResult::from_error(&e),
                 };
@@ -1425,27 +1504,61 @@ async fn execute_tool_inner(
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     let x = match opt_f64(it, "x") {
+                        Ok(Some(v)) if v.abs() > MAX_ANNOTATE_COORD => {
+                            return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                                format!("`x` ({v}) exceeds allowed coordinate range (-{MAX_ANNOTATE_COORD}..={MAX_ANNOTATE_COORD})"),
+                            ))
+                        }
                         Ok(v) => v,
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     let y = match opt_f64(it, "y") {
+                        Ok(Some(v)) if v.abs() > MAX_ANNOTATE_COORD => {
+                            return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                                format!("`y` ({v}) exceeds allowed coordinate range (-{MAX_ANNOTATE_COORD}..={MAX_ANNOTATE_COORD})"),
+                            ))
+                        }
                         Ok(v) => v,
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     let width = match opt_f64(it, "width") {
+                        Ok(Some(v)) if !(0.0..=MAX_ANNOTATE_COORD).contains(&v) => {
+                            return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                                format!("`width` ({v}) must be between 0 and {MAX_ANNOTATE_COORD}"),
+                            ))
+                        }
                         Ok(v) => v,
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     let height = match opt_f64(it, "height") {
+                        Ok(Some(v)) if !(0.0..=MAX_ANNOTATE_COORD).contains(&v) => {
+                            return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                                format!("`height` ({v}) must be between 0 and {MAX_ANNOTATE_COORD}"),
+                            ))
+                        }
                         Ok(v) => v,
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     let to_x = match opt_f64(it, "to_x") {
+                        Ok(Some(v)) if v.abs() > MAX_ANNOTATE_COORD => {
+                            return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                                format!("`to_x` ({v}) exceeds allowed coordinate range (-{MAX_ANNOTATE_COORD}..={MAX_ANNOTATE_COORD})"),
+                            ))
+                        }
                         Ok(v) => v,
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     let to_y = match opt_f64(it, "to_y") {
+                        Ok(Some(v)) if v.abs() > MAX_ANNOTATE_COORD => {
+                            return DesktopToolResult::from_error(&DesktopError::invalid_args(
+                                format!("`to_y` ({v}) exceeds allowed coordinate range (-{MAX_ANNOTATE_COORD}..={MAX_ANNOTATE_COORD})"),
+                            ))
+                        }
                         Ok(v) => v,
+                        Err(e) => return DesktopToolResult::from_error(&e),
+                    };
+                    let step = match opt_u64_clamped(it, "step", 1, u32::MAX as u64) {
+                        Ok(v) => v.map(|n| n as u32),
                         Err(e) => return DesktopToolResult::from_error(&e),
                     };
                     items.push(AnnotationItem {
@@ -1456,7 +1569,7 @@ async fn execute_tool_inner(
                         shape: AnnotationShape::parse(opt_str(it, "shape").as_deref()),
                         label: opt_str(it, "label"),
                         color: opt_str(it, "color"),
-                        step: it.get("step").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        step,
                         x,
                         y,
                         width,
@@ -1553,18 +1666,20 @@ async fn execute_tool_inner(
             }
         }
         "get_action_log" => {
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| n.clamp(1, 200) as usize)
-                .unwrap_or(50);
+            let limit = match opt_u64_clamped(&args, "limit", 1, 200) {
+                Ok(v) => v.map(|n| n as usize).unwrap_or(50),
+                Err(e) => return DesktopToolResult::from_error(&e),
+            };
             let entries = trace::recent_traces(limit);
             let body = serde_json::to_string(&json!({ "entries": entries }))
                 .unwrap_or_else(|_| "{\"entries\":[]}".into());
             DesktopToolResult::ok_text(body)
         }
-        "reset_kill_switch" => DesktopToolResult::ok_text("Kill switch reset."),
-        "batch_actions" => execute_batch_actions(args, cfg, session).await,
+        "reset_kill_switch" => {
+            kill_latched.store(false, Ordering::Release);
+            DesktopToolResult::ok_text("Kill switch reset.")
+        }
+        "batch_actions" => execute_batch_actions(args, cfg, session, kill_latched).await,
         other => DesktopToolResult::from_error(&DesktopError::not_supported(format!("Unknown Desktop Pilot tool `{other}`"))),
     }
 }

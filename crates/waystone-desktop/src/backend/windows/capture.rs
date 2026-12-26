@@ -78,7 +78,7 @@ pub fn capture_screen(
         let (hbmp, bits_ptr) =
             create_top_down_dib(mem_dc.0, blt_w, blt_h).map_err(DesktopError::state_unavailable)?;
         let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
-        let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+        let _sel_guard = unsafe { SelectedObjGuard::select(mem_dc.0, HGDIOBJ(hbmp.0)) };
         let blt_ok = unsafe {
             BitBlt(
                 mem_dc.0,
@@ -93,7 +93,6 @@ pub fn capture_screen(
             )
         };
         if blt_ok.is_err() {
-            unsafe { SelectObject(mem_dc.0, old_obj) };
             return Err(DesktopError::state_unavailable(
                 "BitBlt desktop capture failed (workstation may be locked or on the secure desktop)",
             ));
@@ -110,7 +109,6 @@ pub fn capture_screen(
             None,
             true,
         );
-        unsafe { SelectObject(mem_dc.0, old_obj) };
         enc_res.map(|(b64, mut meta)| {
             if is_reg {
                 meta.offset_x += reg_off_x;
@@ -193,7 +191,7 @@ pub(super) fn capture_window_print_bgra(hwnd: HWND, w: u32, h: u32) -> Result<Ve
     }
     let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, w, h)?;
     let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
-    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let _sel_guard = unsafe { SelectedObjGuard::select(mem_dc.0, HGDIOBJ(hbmp.0)) };
     let mut pw_ok = unsafe { PrintWindow(hwnd, mem_dc.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() };
     let byte_len = (w as usize) * (h as usize) * 4;
     if pw_ok {
@@ -203,11 +201,9 @@ pub(super) fn capture_window_print_bgra(hwnd: HWND, w: u32, h: u32) -> Result<Ve
         }
     }
     if !pw_ok {
-        unsafe { SelectObject(mem_dc.0, old_obj) };
         return Err("PrintWindow returned empty/failed".to_string());
     }
     let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
-    unsafe { SelectObject(mem_dc.0, old_obj) };
     Ok(bgra)
 }
 
@@ -286,7 +282,7 @@ pub(super) fn sample_live_cell_luma(hwnd: HWND, sx: i32, sy: i32, win_bounds: Re
     }
     let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, cell_w, cell_h).ok()?;
     let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
-    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let _sel_guard = unsafe { SelectedObjGuard::select(mem_dc.0, HGDIOBJ(hbmp.0)) };
     let ok = unsafe {
         BitBlt(
             mem_dc.0,
@@ -301,7 +297,6 @@ pub(super) fn sample_live_cell_luma(hwnd: HWND, sx: i32, sy: i32, win_bounds: Re
         )
     };
     if ok.is_err() || unsafe { !IsWindow(hwnd).as_bool() } {
-        unsafe { SelectObject(mem_dc.0, old_obj) };
         return None;
     }
     let byte_len = (cell_w as usize) * (cell_h as usize) * 4;
@@ -315,7 +310,6 @@ pub(super) fn sample_live_cell_luma(hwnd: HWND, sx: i32, sy: i32, win_bounds: Re
         sum += (r * 30 + g * 59 + b * 11) / 100;
         cnt += 1;
     }
-    unsafe { SelectObject(mem_dc.0, old_obj) };
     Some((sum / cnt.max(1)) as u8)
 }
 
@@ -355,6 +349,117 @@ pub(super) fn is_window_unoccluded_on_screen(hwnd: HWND, bounds: Rect) -> bool {
     true
 }
 
+fn offset_rects(rects: &[Rect], ox: f64, oy: f64) -> Vec<Rect> {
+    rects
+        .iter()
+        .map(|r| Rect {
+            x: r.x - ox,
+            y: r.y - oy,
+            width: r.width,
+            height: r.height,
+        })
+        .collect()
+}
+
+pub(super) fn capture_window_raw_bgra(
+    hwnd: HWND,
+    bounds: Rect,
+    private_window_only: bool,
+    mask_rects: &[Rect],
+) -> Result<(Vec<u8>, u32, u32, f64, f64), String> {
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+    if screen_dc.0.is_invalid() {
+        return Err("GetDC(NULL) failed".to_string());
+    }
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+    if mem_dc.0.is_invalid() {
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+    let full_w = (bounds.width.round() as i32).clamp(1, 8192) as u32;
+    let full_h = (bounds.height.round() as i32).clamp(1, 8192) as u32;
+    if !private_window_only && full_w >= 24 && full_h >= 24 && is_window_unoccluded_on_screen(hwnd, bounds) {
+        if let Ok((hbmp, bits_ptr)) = create_top_down_dib(mem_dc.0, full_w, full_h) {
+            let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+            let _sel_guard = unsafe { SelectedObjGuard::select(mem_dc.0, HGDIOBJ(hbmp.0)) };
+            let blt_ok = unsafe {
+                BitBlt(
+                    mem_dc.0,
+                    0,
+                    0,
+                    full_w as i32,
+                    full_h as i32,
+                    screen_dc.0,
+                    bounds.x.round() as i32,
+                    bounds.y.round() as i32,
+                    SRCCOPY,
+                )
+            };
+            if blt_ok.is_ok() {
+                let byte_len = (full_w as usize) * (full_h as usize) * 4;
+                let mut bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
+                if !mask_rects.is_empty() {
+                    crate::image_enc::mask_password_rects(&mut bgra, full_w, full_h, mask_rects);
+                }
+                return Ok((bgra, full_w, full_h, 0.0, 0.0));
+            }
+        }
+    }
+    if full_w >= 24 && full_h >= 24 {
+        if let Ok(mut bgra) = capture_window_print_bgra(hwnd, full_w, full_h) {
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut bgra, full_w, full_h, mask_rects);
+            }
+            return Ok((bgra, full_w, full_h, 0.0, 0.0));
+        }
+    }
+    if private_window_only {
+        return Err("Private window capture failed (PrintWindow unavailable; BitBlt fallback disabled in private_window_only mode)".to_string());
+    }
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+
+    let left = (bounds.x.round() as i32).max(vx);
+    let top = (bounds.y.round() as i32).max(vy);
+    let right = ((bounds.x + bounds.width).round() as i32).min(vx.saturating_add(vw));
+    let bottom = ((bounds.y + bounds.height).round() as i32).min(vy.saturating_add(vh));
+    let w = right.saturating_sub(left).max(0) as u32;
+    let h = bottom.saturating_sub(top).max(0) as u32;
+    if w < 24 || h < 24 {
+        return Err(format!("Window bounds are off-screen or too small ({w}x{h})"));
+    }
+    let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, w, h)?;
+    let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
+    let _sel_guard = unsafe { SelectedObjGuard::select(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let blt_ok = unsafe {
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            screen_dc.0,
+            left,
+            top,
+            SRCCOPY,
+        )
+    };
+    if blt_ok.is_err() {
+        return Err("PrintWindow and BitBlt both failed".to_string());
+    }
+    let byte_len = (w as usize) * (h as usize) * 4;
+    let mut bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
+    let cap_off_x = (left as f64) - bounds.x;
+    let cap_off_y = (top as f64) - bounds.y;
+    if !mask_rects.is_empty() {
+        let adj_masks = offset_rects(mask_rects, cap_off_x, cap_off_y);
+        crate::image_enc::mask_password_rects(&mut bgra, w, h, &adj_masks);
+    }
+    Ok((bgra, w, h, cap_off_x, cap_off_y))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn capture_window_image(
     hwnd: HWND,
     bounds: Rect,
@@ -363,6 +468,7 @@ pub(super) fn capture_window_image(
     max_bytes: usize,
     region: Option<Rect>,
     private_window_only: bool,
+    mask_rects: &[Rect],
 ) -> Result<(String, ImageMeta), String> {
     let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
     if screen_dc.0.is_invalid() {
@@ -395,7 +501,7 @@ pub(super) fn capture_window_image(
         };
         if let Ok((hbmp, bits_ptr)) = create_top_down_dib(mem_dc.0, blt_w, blt_h) {
             let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
-            let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+            let _sel_guard = unsafe { SelectedObjGuard::select(mem_dc.0, HGDIOBJ(hbmp.0)) };
             let blt_ok = unsafe {
                 BitBlt(
                     mem_dc.0,
@@ -411,9 +517,14 @@ pub(super) fn capture_window_image(
             };
             if blt_ok.is_ok() {
                 let byte_len = (blt_w as usize) * (blt_h as usize) * 4;
-                let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+                let slice_mut =
+                    unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
+                if !mask_rects.is_empty() {
+                    let adj_masks = offset_rects(mask_rects, reg_ox, reg_oy);
+                    crate::image_enc::mask_password_rects(slice_mut, blt_w, blt_h, &adj_masks);
+                }
                 let res = capture_slice_to_encoded_image(
-                    slice,
+                    slice_mut,
                     blt_w,
                     blt_h,
                     max_edge,
@@ -422,7 +533,6 @@ pub(super) fn capture_window_image(
                     None,
                     true,
                 );
-                unsafe { SelectObject(mem_dc.0, old_obj) };
                 if let Ok((b64, mut meta)) = res {
                     if is_reg {
                         meta.offset_x += reg_ox;
@@ -431,15 +541,16 @@ pub(super) fn capture_window_image(
                     }
                     return Ok((b64, meta));
                 }
-            } else {
-                unsafe { SelectObject(mem_dc.0, old_obj) };
             }
         }
     }
 
     // PrintWindow fallback for occluded, off-screen, or private_window_only captures.
     if full_w >= 24 && full_h >= 24 {
-        if let Ok(bgra) = capture_window_print_bgra(hwnd, full_w, full_h) {
+        if let Ok(mut bgra) = capture_window_print_bgra(hwnd, full_w, full_h) {
+            if !mask_rects.is_empty() {
+                crate::image_enc::mask_password_rects(&mut bgra, full_w, full_h, mask_rects);
+            }
             return capture_to_encoded_image(
                 bgra,
                 full_w,
@@ -465,17 +576,17 @@ pub(super) fn capture_window_image(
 
     let left = (bounds.x.round() as i32).max(vx);
     let top = (bounds.y.round() as i32).max(vy);
-    let right = ((bounds.x + bounds.width).round() as i32).min(vx + vw);
-    let bottom = ((bounds.y + bounds.height).round() as i32).min(vy + vh);
-    let w = (right - left).max(0) as u32;
-    let h = (bottom - top).max(0) as u32;
+    let right = ((bounds.x + bounds.width).round() as i32).min(vx.saturating_add(vw));
+    let bottom = ((bounds.y + bounds.height).round() as i32).min(vy.saturating_add(vh));
+    let w = right.saturating_sub(left).max(0) as u32;
+    let h = bottom.saturating_sub(top).max(0) as u32;
     if w < 24 || h < 24 {
         return Err(format!("Window bounds are off-screen or too small ({w}x{h})"));
     }
 
     let (hbmp, bits_ptr) = create_top_down_dib(mem_dc.0, w, h)?;
     let _bmp_guard = GdiObjGuard(HGDIOBJ(hbmp.0));
-    let old_obj = unsafe { SelectObject(mem_dc.0, HGDIOBJ(hbmp.0)) };
+    let _sel_guard = unsafe { SelectedObjGuard::select(mem_dc.0, HGDIOBJ(hbmp.0)) };
     let blt_ok = unsafe {
         BitBlt(
             mem_dc.0,
@@ -490,15 +601,17 @@ pub(super) fn capture_window_image(
         )
     };
     if blt_ok.is_err() {
-        unsafe { SelectObject(mem_dc.0, old_obj) };
         return Err("PrintWindow and BitBlt both failed".to_string());
     }
     let byte_len = (w as usize) * (h as usize) * 4;
-    let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
-    unsafe { SelectObject(mem_dc.0, old_obj) };
+    let mut bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
 
     let cap_off_x = (left as f64) - bounds.x;
     let cap_off_y = (top as f64) - bounds.y;
+    if !mask_rects.is_empty() {
+        let adj_masks = offset_rects(mask_rects, cap_off_x, cap_off_y);
+        crate::image_enc::mask_password_rects(&mut bgra, w, h, &adj_masks);
+    }
     let adj_region = region.map(|r| Rect {
         x: r.x - cap_off_x,
         y: r.y - cap_off_y,
@@ -542,14 +655,15 @@ pub(super) fn warm_chromium_accessibility(hwnd: HWND) {
 
 pub fn get_app_state(
     params: &GetStateParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<AppSnapshot, DesktopError> {
     ensure_per_monitor_dpi_aware();
     let _com = ComGuard::init()?;
     let mut win = resolve_target_window(&params.app, params.window_id)?;
     assert_window_responds(win.hwnd, &params.app)?;
-    if safety::is_sensitive_app_denylist(&win.exe_stem, &win.title, &[])
-        && crate::backend::DesktopConfig::default().safety_mode.is_active()
+    if cfg.safety_mode.is_active()
+        && safety::is_sensitive_app_denylist(&win.exe_stem, &win.title, &cfg.sensitive_app_denylist)
     {
         return Err(DesktopError::perm_denied(
             "[SafetyGate] Capture blocked for sensitive credential/security application.",
@@ -742,7 +856,7 @@ pub fn get_app_state(
                 lines.push(format!(
                     "\nPopup window [{}] \"{}\":",
                     hwnd_to_i64(pop_hwnd),
-                    pop_title
+                    redact_secrets_in_text(&pop_title)
                 ));
                 for (mut el, sig) in deduped {
                     if elements.len() >= params.max_tree_nodes {
@@ -810,7 +924,7 @@ pub fn get_app_state(
         win.title = redact_secrets_in_text(&fresh_title).into_owned();
         if let Some(root_el) = elements.first_mut() {
             if root_el.index == 1 && root_el.role == "Window" {
-                let limited = limit_text(&fresh_title, params.text_limit);
+                let limited = limit_text(&win.title, params.text_limit);
                 if root_el.name != limited {
                     root_el.name = limited;
                     root_el.name_digest = name_digest(&root_el.name);
@@ -822,11 +936,170 @@ pub fn get_app_state(
         }
     }
 
+    let prev_cached = session.get_by_window_id(wid);
+    let password_mask_rects: Vec<Rect> = if cfg.safety_mode.is_active() {
+        let src_els: &[ElementRecord] = if !elements.is_empty() {
+            &elements
+        } else if let Some(ref prev) = prev_cached {
+            &prev.elements
+        } else {
+            &[]
+        };
+        src_els
+            .iter()
+            .filter(|e| e.is_password)
+            .filter_map(|e| e.bounds)
+            .map(|b| Rect {
+                x: b.x - win.bounds.x,
+                y: b.y - win.bounds.y,
+                width: b.width,
+                height: b.height,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let want_diff_crop = params.diff_crop
+        && params.include_screenshot
+        && params.region.is_none()
+        && params.since_image_hash.is_some();
+    let need_raw_pixels = params.include_ocr || want_diff_crop;
+
     let mut image_meta = None;
     let mut screenshot_base64 = None;
-    if params.include_screenshot {
+    let mut ocr_added = false;
+    if params.include_screenshot || params.include_ocr {
         if win.is_minimized {
-            note_parts.push("Window is minimized; screenshot skipped.".into());
+            if params.include_screenshot {
+                note_parts.push("Window is minimized; screenshot skipped.".into());
+            }
+            if params.include_ocr {
+                note_parts.push("Window is minimized; OCR skipped.".into());
+            }
+        } else if need_raw_pixels {
+            match capture_window_raw_bgra(
+                win.hwnd,
+                win.bounds,
+                params.private_window_only,
+                &password_mask_rects,
+            ) {
+                Ok((bgra, cap_w, cap_h, cap_ox, cap_oy)) => {
+                    if params.include_ocr {
+                        let mut rgba = bgra.clone();
+                        crate::image_enc::bgra_to_rgba_in_place(&mut rgba);
+                        let ocr_bounds = Rect {
+                            x: win.bounds.x + cap_ox,
+                            y: win.bounds.y + cap_oy,
+                            width: cap_w as f64,
+                            height: cap_h as f64,
+                        };
+                        let ocr_recs = crate::ocr::recognize_text_from_rgba(
+                            &rgba,
+                            cap_w,
+                            cap_h,
+                            ocr_bounds,
+                            wid,
+                            elements.len() + 1,
+                        );
+                        if !ocr_recs.is_empty() {
+                            ocr_added = true;
+                            for rec in ocr_recs {
+                                lines.push(format_element_line(1, &rec, win.bounds));
+                                elements.push(rec);
+                            }
+                        }
+                    }
+                    if params.include_screenshot {
+                        let adj_region = params.region.map(|r| Rect {
+                            x: r.x - cap_ox,
+                            y: r.y - cap_oy,
+                            width: r.width,
+                            height: r.height,
+                        });
+                        match capture_slice_to_encoded_image(
+                            &bgra,
+                            cap_w,
+                            cap_h,
+                            params.max_image_edge,
+                            params.image_format,
+                            params.max_image_bytes,
+                            adj_region,
+                            true,
+                        ) {
+                            Ok((mut b64, mut meta)) => {
+                                meta.offset_x += cap_ox;
+                                meta.offset_y += cap_oy;
+                                if want_diff_crop {
+                                    if let Some(prev_im) =
+                                        prev_cached.as_ref().and_then(|p| p.image_meta.as_ref())
+                                    {
+                                        let (regions, ratio) =
+                                            crate::image_enc::compute_changed_regions(
+                                                &prev_im.patch_grid,
+                                                &meta.patch_grid,
+                                                meta.width,
+                                                meta.height,
+                                                24,
+                                            );
+                                        if !regions.is_empty() && ratio < 0.75 {
+                                            if let Some(crop_r) =
+                                                crate::image_enc::compute_diff_crop_rect(
+                                                    &regions, &meta, cap_w, cap_h,
+                                                )
+                                            {
+                                                let local_crop = Rect {
+                                                    x: crop_r.x - cap_ox,
+                                                    y: crop_r.y - cap_oy,
+                                                    width: crop_r.width,
+                                                    height: crop_r.height,
+                                                };
+                                                if let Ok((crop_b64, mut crop_meta)) =
+                                                    capture_slice_to_encoded_image(
+                                                        &bgra,
+                                                        cap_w,
+                                                        cap_h,
+                                                        params.max_image_edge,
+                                                        params.image_format,
+                                                        params.max_image_bytes,
+                                                        Some(local_crop),
+                                                        true,
+                                                    )
+                                                {
+                                                    crop_meta.offset_x += cap_ox;
+                                                    crop_meta.offset_y += cap_oy;
+                                                    crop_meta.changed_regions = regions;
+                                                    crop_meta.changed_ratio = Some(ratio);
+                                                    b64 = crop_b64;
+                                                    meta = crop_meta;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                screenshot_base64 = Some(b64);
+                                image_meta = Some(meta);
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if params.region.is_some() {
+                                    return Err(DesktopError::invalid_args(msg));
+                                }
+                                if !params.include_ax && !ocr_added {
+                                    return Err(DesktopError::state_unavailable(msg));
+                                }
+                                note_parts.push(format!("Screenshot unavailable: {msg}"));
+                            }
+                        }
+                    }
+                }
+                Err(msg) => {
+                    if params.include_screenshot && !params.include_ax && !params.include_ocr {
+                        return Err(DesktopError::state_unavailable(msg));
+                    }
+                    note_parts.push(format!("Capture unavailable: {msg}"));
+                }
+            }
         } else {
             match capture_window_image(
                 win.hwnd,
@@ -836,6 +1109,7 @@ pub fn get_app_state(
                 params.max_image_bytes,
                 params.region,
                 params.private_window_only,
+                &password_mask_rects,
             ) {
                 Ok((b64, meta)) => {
                     screenshot_base64 = Some(b64);
@@ -856,9 +1130,8 @@ pub fn get_app_state(
 
     let tree_text = lines.join("\n");
     let tree_hash = hash_tree_text(&tree_text);
-    let prev_cached = session.get_by_window_id(wid);
     if let (Some(ref mut im), Some(ref prev)) = (&mut image_meta, &prev_cached) {
-        if params.since_image_hash.is_some() {
+        if params.since_image_hash.is_some() && im.changed_regions.is_empty() {
             if let Some(ref prev_im) = prev.image_meta {
                 let (regions, ratio) = crate::image_enc::compute_changed_regions(
                     &prev_im.patch_grid,
@@ -920,7 +1193,7 @@ pub fn get_app_state(
     };
 
     let image_meta_arc = image_meta.clone().map(Arc::new);
-    if params.include_ax {
+    if params.include_ax || ocr_added {
         session.put_ax_snapshot(CachedAppState {
             app_key: SessionStore::normalize_key(&params.app),
             app_name: app_display.clone(),
@@ -998,7 +1271,7 @@ pub fn get_app_state(
         elements,
         image_meta,
         screenshot_base64: if unchanged { None } else { screenshot_base64 },
-        ax_included: params.include_ax && !unchanged,
+        ax_included: (params.include_ax || ocr_added) && !unchanged,
         tree_hash,
         truncated: truncated_by_nodes || truncated_by_depth,
         truncated_by_nodes,

@@ -258,6 +258,10 @@ impl SearchIndex {
 
         let q_lower = trimmed.to_lowercase();
         let q_tokens = tokenize(trimmed);
+        if q_tokens.is_empty() {
+            // Punctuation-only queries like "__" or "/" must not match every tool/skill ID.
+            return Vec::new();
+        }
         let meaningful_tokens: Vec<&String> = {
             let non_stop: Vec<&String> = q_tokens.iter().filter(|t| !is_stop_word(t)).collect();
             if non_stop.is_empty() {
@@ -421,5 +425,30 @@ mod tests {
 
         let cjk_hits = rank_documents("筆記", &docs, 5);
         assert_eq!(cjk_hits.first().map(|h| h.id.as_str()), Some("zh__notes"));
+    }
+
+    #[test]
+    fn punctuation_only_queries_return_no_hits() {
+        let docs = vec![
+            SearchCandidate {
+                id: "git__git_diff",
+                name: "git_diff",
+                description: "Inspect repository git diff",
+                tags: &[],
+            },
+            SearchCandidate {
+                id: "owner/my-skill",
+                name: "my-skill",
+                description: "A skill with slash in id",
+                tags: &[],
+            },
+        ];
+        for q in ["__", "/", "---", "...", "!!!", "::"] {
+            let hits = rank_documents(q, &docs, 10);
+            assert!(
+                hits.is_empty(),
+                "Expected 0 hits for punctuation-only query {q:?}, got {hits:?}"
+            );
+        }
     }
 }

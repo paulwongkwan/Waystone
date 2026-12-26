@@ -32,6 +32,8 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
+    pub fn refresh(&self) {}
+
     pub fn remove(&self) {
         if let Ok(mut guard) = self.hwnd.lock() {
             if let Some(raw) = guard.take() {
@@ -153,16 +155,26 @@ pub fn spawn_windows_tray(
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).into() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            delete_tray_icon(hwnd);
             let _ = DestroyWindow(hwnd);
         });
 
     TrayHandle { hwnd: hwnd_holder }
+}
+
+unsafe fn delete_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
 unsafe fn show_tray_popup_menu(hwnd: HWND) {
@@ -220,10 +232,10 @@ unsafe extern "system" fn tray_wnd_proc(
     match msg {
         WM_TRAY_CALLBACK => {
             let ev = lparam.0 as u32;
-            if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP {
-                show_tray_popup_menu(hwnd);
-            } else if ev == WM_LBUTTONDBLCLK {
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 send_tray_event(TrayEvent::ShowWindow);
+            } else if ev == WM_RBUTTONUP {
+                show_tray_popup_menu(hwnd);
             }
             LRESULT(0)
         }
@@ -232,7 +244,7 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(ev) = command_id_to_event(cmd_id) {
                 send_tray_event(ev);
                 if matches!(ev, TrayEvent::QuitApp) {
-                    PostQuitMessage(0);
+                    let _ = DestroyWindow(hwnd);
                 }
             }
             LRESULT(0)
@@ -242,6 +254,7 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            delete_tray_icon(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }

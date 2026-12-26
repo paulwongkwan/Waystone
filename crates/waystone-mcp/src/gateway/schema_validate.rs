@@ -3,6 +3,8 @@ use std::collections::HashSet;
 
 use crate::ts_schema::resolve_local_ref;
 
+const MAX_SCHEMA_DEPTH: usize = 16;
+
 pub(crate) fn validate_arguments_against_schema(
     schema: &Value,
     args: &Value,
@@ -11,12 +13,28 @@ pub(crate) fn validate_arguments_against_schema(
         return Ok(());
     }
     let mut visited = HashSet::new();
-    validate_json_value_inner(schema, schema, args, "arguments", &mut visited)
+    validate_json_value_inner(schema, schema, args, "arguments", &mut visited, 0)
 }
 
-fn schema_allows_null(root: &Value, schema: &Value) -> bool {
-    let resolved = resolve_local_ref(root, schema).unwrap_or(schema);
-    if let Some(ty) = resolved.get("type") {
+fn schema_allows_null(
+    root: &Value,
+    schema: &Value,
+    visited_refs: &mut HashSet<String>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    if let Some(ref_str) = schema.get("$ref").and_then(|v| v.as_str()) {
+        if !visited_refs.insert(ref_str.to_string()) {
+            return false;
+        }
+        let res = resolve_local_ref(root, schema)
+            .is_some_and(|target| schema_allows_null(root, target, visited_refs, depth + 1));
+        visited_refs.remove(ref_str);
+        return res;
+    }
+    if let Some(ty) = schema.get("type") {
         if ty.as_str() == Some("null") {
             return true;
         }
@@ -27,8 +45,11 @@ fn schema_allows_null(root: &Value, schema: &Value) -> bool {
         }
     }
     for key in ["anyOf", "oneOf"] {
-        if let Some(arr) = resolved.get(key).and_then(|v| v.as_array()) {
-            if arr.iter().any(|sub| schema_allows_null(root, sub)) {
+        if let Some(arr) = schema.get(key).and_then(|v| v.as_array()) {
+            if arr
+                .iter()
+                .any(|sub| schema_allows_null(root, sub, visited_refs, depth + 1))
+            {
                 return true;
             }
         }
@@ -42,14 +63,18 @@ fn validate_json_value_inner(
     val: &Value,
     path: &str,
     visited_refs: &mut HashSet<String>,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return Ok(());
+    }
     if let Some(ref_str) = schema.get("$ref").and_then(|v| v.as_str()) {
         if visited_refs.contains(ref_str) {
             return Ok(());
         }
         if let Some(target) = resolve_local_ref(root, schema) {
             visited_refs.insert(ref_str.to_string());
-            let res = validate_json_value_inner(root, target, val, path, visited_refs);
+            let res = validate_json_value_inner(root, target, val, path, visited_refs, depth + 1);
             visited_refs.remove(ref_str);
             return res;
         }
@@ -61,15 +86,15 @@ fn validate_json_value_inner(
 
     if let Some(all_of) = s_obj.get("allOf").and_then(|v| v.as_array()) {
         for sub in all_of {
-            validate_json_value_inner(root, sub, val, path, visited_refs)?;
+            validate_json_value_inner(root, sub, val, path, visited_refs, depth + 1)?;
         }
     }
 
     if let Some(any_of) = s_obj.get("anyOf").and_then(|v| v.as_array()) {
         if !any_of.is_empty()
-            && !any_of
-                .iter()
-                .any(|sub| validate_json_value_inner(root, sub, val, path, visited_refs).is_ok())
+            && !any_of.iter().any(|sub| {
+                validate_json_value_inner(root, sub, val, path, visited_refs, depth + 1).is_ok()
+            })
         {
             return Err(format!("`{path}` does not match any allowed schema variant"));
         }
@@ -80,7 +105,7 @@ fn validate_json_value_inner(
             let matches = one_of
                 .iter()
                 .filter(|sub| {
-                    validate_json_value_inner(root, sub, val, path, visited_refs).is_ok()
+                    validate_json_value_inner(root, sub, val, path, visited_refs, depth + 1).is_ok()
                 })
                 .count();
             if matches != 1 {
@@ -108,7 +133,7 @@ fn validate_json_value_inner(
         if !allowed.is_empty() {
             let mut matched = false;
             for ty in &allowed {
-                if validate_single_type(root, s_obj, ty, val, path, visited_refs).is_ok() {
+                if validate_single_type(root, s_obj, ty, val, path, visited_refs, depth).is_ok() {
                     matched = true;
                     break;
                 }
@@ -124,9 +149,59 @@ fn validate_json_value_inner(
     }
 
     if let Some(ty) = s_obj.get("type").and_then(|v| v.as_str()) {
-        validate_single_type(root, s_obj, ty, val, path, visited_refs)?;
+        validate_single_type(root, s_obj, ty, val, path, visited_refs, depth)?;
+    } else if let Some(obj) = val.as_object() {
+        validate_object_keywords(root, s_obj, obj, path, visited_refs, depth)?;
     }
 
+    Ok(())
+}
+
+fn validate_object_keywords(
+    root: &Value,
+    s_obj: &serde_json::Map<String, Value>,
+    obj: &serde_json::Map<String, Value>,
+    path: &str,
+    visited_refs: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), String> {
+    let required: HashSet<&str> = s_obj
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    for r in &required {
+        if !obj.contains_key(*r) {
+            return Err(format!("Missing required property `{r}`"));
+        }
+    }
+    let props = s_obj.get("properties").and_then(|v| v.as_object());
+    let forbid_extra = s_obj
+        .get("additionalProperties")
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    if forbid_extra {
+        for k in obj.keys() {
+            if !props.is_some_and(|m| m.contains_key(k)) {
+                return Err(format!("Unknown property `{k}` in `{path}`"));
+            }
+        }
+    }
+    if let Some(props_map) = props {
+        for (k, v) in obj {
+            if let Some(prop_schema) = props_map.get(k) {
+                if v.is_null() {
+                    if required.contains(k.as_str())
+                        && !schema_allows_null(root, prop_schema, visited_refs, depth + 1)
+                    {
+                        return Err(format!("Required property `{k}` cannot be null"));
+                    }
+                    continue;
+                }
+                validate_json_value_inner(root, prop_schema, v, k, visited_refs, depth + 1)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -137,6 +212,7 @@ fn validate_single_type(
     val: &Value,
     path: &str,
     visited_refs: &mut HashSet<String>,
+    depth: usize,
 ) -> Result<(), String> {
     match ty {
         "null" => {
@@ -148,44 +224,7 @@ fn validate_single_type(
             let Some(obj) = val.as_object() else {
                 return Err(format!("`{path}` must be an object"));
             };
-            let required: HashSet<&str> = s_obj
-                .get("required")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
-            for r in &required {
-                if !obj.contains_key(*r) {
-                    return Err(format!("Missing required property `{r}`"));
-                }
-            }
-            let props = s_obj.get("properties").and_then(|v| v.as_object());
-            let forbid_extra = s_obj
-                .get("additionalProperties")
-                .and_then(|v| v.as_bool())
-                == Some(false);
-            if forbid_extra {
-                if let Some(props_map) = props {
-                    for k in obj.keys() {
-                        if !props_map.contains_key(k) {
-                            return Err(format!("Unknown property `{k}` in `{path}`"));
-                        }
-                    }
-                }
-            }
-            if let Some(props_map) = props {
-                for (k, v) in obj {
-                    if let Some(prop_schema) = props_map.get(k) {
-                        if v.is_null() {
-                            if required.contains(k.as_str()) && !schema_allows_null(root, prop_schema)
-                            {
-                                return Err(format!("Required property `{k}` cannot be null"));
-                            }
-                            continue;
-                        }
-                        validate_json_value_inner(root, prop_schema, v, k, visited_refs)?;
-                    }
-                }
-            }
+            validate_object_keywords(root, s_obj, obj, path, visited_refs, depth)?;
         }
         "string" => {
             let Some(s) = val.as_str() else {
@@ -247,11 +286,83 @@ fn validate_single_type(
             if let Some(items_schema) = s_obj.get("items") {
                 for (idx, item) in arr.iter().enumerate() {
                     let item_path = format!("{path}[{idx}]");
-                    validate_json_value_inner(root, items_schema, item, &item_path, visited_refs)?;
+                    validate_json_value_inner(
+                        root,
+                        items_schema,
+                        item,
+                        &item_path,
+                        visited_refs,
+                        depth + 1,
+                    )?;
                 }
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validates_object_keywords_when_type_is_omitted_and_additional_properties_without_properties() {
+        let schema_no_type = json!({
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"],
+            "additionalProperties": false
+        });
+        assert!(validate_arguments_against_schema(&schema_no_type, &json!({})).is_err());
+        assert!(
+            validate_arguments_against_schema(&schema_no_type, &json!({ "name": 123 })).is_err()
+        );
+        assert!(validate_arguments_against_schema(
+            &schema_no_type,
+            &json!({ "name": "ok", "extra": true })
+        )
+        .is_err());
+        assert!(
+            validate_arguments_against_schema(&schema_no_type, &json!({ "name": "ok" })).is_ok()
+        );
+
+        let schema_no_props = json!({
+            "type": "object",
+            "additionalProperties": false
+        });
+        assert!(validate_arguments_against_schema(&schema_no_props, &json!({})).is_ok());
+        assert!(
+            validate_arguments_against_schema(&schema_no_props, &json!({ "any": 1 })).is_err()
+        );
+    }
+
+    #[test]
+    fn cyclic_refs_in_schema_allows_null_and_validation_do_not_overflow() {
+        let cyclic = json!({
+            "$defs": {
+                "Loop": {
+                    "anyOf": [{ "$ref": "#/$defs/Loop" }]
+                }
+            },
+            "type": "object",
+            "properties": {
+                "x": { "$ref": "#/$defs/Loop" }
+            },
+            "required": ["x"]
+        });
+        let err = validate_arguments_against_schema(&cyclic, &json!({ "x": null })).unwrap_err();
+        assert!(err.contains("cannot be null"));
+
+        let mut deep = json!({ "type": "string" });
+        for _ in 0..40 {
+            deep = json!({ "anyOf": [deep] });
+        }
+        let deep_obj = json!({
+            "type": "object",
+            "properties": { "a": deep },
+            "required": ["a"]
+        });
+        assert!(validate_arguments_against_schema(&deep_obj, &json!({ "a": "ok" })).is_ok());
+    }
 }

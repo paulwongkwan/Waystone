@@ -13,11 +13,12 @@ Set-Location $RepoRoot
 $TargetTriple = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { $null }
 
 if (-not $SkipBuild) {
+    $env:WAYSTONE_RELEASE_VERSION = $Version
     if ($TargetTriple) {
-        Write-Host "Building Waystone release binary ($TargetTriple)..."
+        Write-Host "Building Waystone release binary ($TargetTriple, WAYSTONE_RELEASE_VERSION=$Version)..."
         cargo build --release --target $TargetTriple
     } else {
-        Write-Host "Building Waystone release binary..."
+        Write-Host "Building Waystone release binary (WAYSTONE_RELEASE_VERSION=$Version)..."
         cargo build --release
     }
     if ($LASTEXITCODE -ne 0) {
@@ -89,7 +90,8 @@ foreach ($artifact in @($SetupPath, $PortablePath)) {
     $name = [System.IO.Path]::GetFileName($artifact)
     $Lines += "$hash  $name"
 }
-Set-Content -Path $SumsPath -Value ($Lines -join "`r`n") -Encoding UTF8
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($SumsPath, (($Lines -join "`r`n") + "`r`n"), $utf8NoBom)
 
 Write-Host "Installer build complete:"
 Get-ChildItem $DistDir | Format-Table Name, Length, LastWriteTime -AutoSize

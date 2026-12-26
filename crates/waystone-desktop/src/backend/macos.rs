@@ -17,11 +17,11 @@ use crate::keys::{parse_key_spec, Modifier};
 use crate::model::{
     compute_ax_delta_summary, compute_logical_element_id, format_element_line, hash_tree_text,
     is_interactive_or_stateful, is_prunable_wrapper, is_redundant_child_text, limit_text,
-    name_digest, redact_secrets_in_text, ActionReceipt, AppInfo, AppSnapshot, DeliveryStatus,
-    DesktopError, DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect, TextLimit,
-    WindowInfo,
+    name_digest, redact_secrets_in_text, ActionReceipt, AppInfo, AppSnapshot, CoordSpace,
+    DeliveryStatus, DesktopError, DisplayInfo, DisplayLayout, ElementRecord, ImageMeta, Rect,
+    TextLimit, WindowInfo,
 };
-use crate::overlay_render::{parse_color_bgra, AnnotationShape, ResolvedAnnotation};
+use crate::overlay_render::{parse_color_bgra, render_annotations, ResolvedAnnotation};
 use crate::safety::{self, EVENT_TAG};
 use crate::session::{resolve_point_to_screen, CachedAppState, SessionStore};
 
@@ -67,6 +67,8 @@ extern "C" {
     static kCFBooleanFalse: CFTypeRef;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
     fn CFStringCreateWithCString(
         alloc: CFAllocatorRef,
         c_str: *const i8,
@@ -173,6 +175,17 @@ const kCFNumberFloat64Type: i32 = 6;
 const kAXValueCGPointType: u32 = 1;
 const kAXValueCGSizeType: u32 = 2;
 
+const CG_RECT_NULL: CGRect = CGRect {
+    origin: CGPoint {
+        x: f64::INFINITY,
+        y: f64::INFINITY,
+    },
+    size: CGSize {
+        width: 0.0,
+        height: 0.0,
+    },
+};
+
 struct CfGuard(CFTypeRef);
 impl Drop for CfGuard {
     fn drop(&mut self) {
@@ -194,6 +207,9 @@ fn cf_str(s: &str) -> Option<CfGuard> {
 
 fn cf_to_string(r: CFTypeRef) -> Option<String> {
     if r.is_null() {
+        return None;
+    }
+    if unsafe { CFGetTypeID(r) != CFStringGetTypeID() } {
         return None;
     }
     let len = unsafe { CFStringGetLength(r) };
@@ -294,7 +310,7 @@ fn raw_windows() -> Vec<WindowInfo> {
             title: if title.is_empty() { owner.clone() } else { title },
             class_name: owner,
             bounds,
-            is_focused: i == 0,
+            is_focused: out.is_empty(),
             is_minimized: false,
             is_maximized: false,
             is_popup: false,
@@ -471,7 +487,6 @@ fn ax_rect(el: AXUIElementRef) -> Option<Rect> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 const kCGEventSourceStatePrivate: i32 = -1;
 const kCGMouseEventClickState: u32 = 1;
 const kCGEventSourceUserData: u32 = 42;
@@ -706,13 +721,43 @@ fn find_live_ax_element(pid: u32, path: &[i32]) -> Result<CfGuard, DesktopError>
     Ok(cur)
 }
 
-fn cg_image_to_encoded(
-    img: CGImageRef,
-    max_edge: u32,
-    format: ImageFormat,
-    max_bytes: usize,
-    region: Option<Rect>,
-) -> Result<(String, ImageMeta), String> {
+fn live_window_title_for_id(window_id: i64) -> String {
+    raw_windows()
+        .into_iter()
+        .find(|w| w.window_id == window_id)
+        .map(|w| w.title)
+        .unwrap_or_default()
+}
+
+fn check_sensitive_mac(
+    app_name: &str,
+    window_title: &str,
+    cfg: &DesktopConfig,
+    is_capture: bool,
+) -> Result<(), DesktopError> {
+    if !cfg.safety_mode.is_active() {
+        return Ok(());
+    }
+    if safety::is_sensitive_app_denylist(app_name, window_title, &cfg.sensitive_app_denylist) {
+        let kind = if is_capture { "Capture" } else { "Input" };
+        return Err(DesktopError::perm_denied(format!(
+            "[SafetyGate] {kind} blocked for sensitive credential/security application."
+        )));
+    }
+    Ok(())
+}
+
+pub fn check_window_alive(_app: &str, window_id: i64) -> Result<(), DesktopError> {
+    if raw_windows().into_iter().any(|w| w.window_id == window_id) {
+        Ok(())
+    } else {
+        Err(DesktopError::stale(format!(
+            "Window ID {window_id} is no longer open"
+        )))
+    }
+}
+
+fn cg_image_to_bgra(img: CGImageRef, mask_rects: &[Rect]) -> Result<(Vec<u8>, u32, u32), String> {
     if img.is_null() {
         return Err("CGImageRef is null".into());
     }
@@ -722,9 +767,22 @@ fn cg_image_to_encoded(
         unsafe { CGImageRelease(img) };
         return Err(format!("Captured image too small ({w}x{h})"));
     }
+    let bpr = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| {
+            unsafe { CGImageRelease(img) };
+            format!("Captured image width overflow ({w})")
+        })?;
+    let total_bytes = bpr.checked_mul(h as usize).ok_or_else(|| {
+        unsafe { CGImageRelease(img) };
+        format!("Captured image dimensions overflow ({w}x{h})")
+    })?;
     let cs = unsafe { CGColorSpaceCreateDeviceRGB() };
-    let bpr = (w as usize) * 4;
-    let mut bgra = vec![0u8; bpr * (h as usize)];
+    if cs.is_null() {
+        unsafe { CGImageRelease(img) };
+        return Err("CGColorSpaceCreateDeviceRGB returned null".into());
+    }
+    let mut bgra = vec![0u8; total_bytes];
     let ctx = unsafe {
         CGBitmapContextCreate(
             bgra.as_mut_ptr().cast(),
@@ -736,53 +794,98 @@ fn cg_image_to_encoded(
             8194,
         )
     };
-    if !ctx.is_null() {
-        let draw_rect = CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize {
-                width: w as f64,
-                height: h as f64,
-            },
-        };
+    if ctx.is_null() {
         unsafe {
-            CGContextDrawImage(ctx, draw_rect, img);
-            CGContextRelease(ctx);
+            CGColorSpaceRelease(cs);
+            CGImageRelease(img);
         }
+        return Err("CGBitmapContextCreate returned null".into());
     }
+    let draw_rect = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize {
+            width: w as f64,
+            height: h as f64,
+        },
+    };
     unsafe {
+        CGContextDrawImage(ctx, draw_rect, img);
+        CGContextRelease(ctx);
         CGColorSpaceRelease(cs);
         CGImageRelease(img);
     }
-    capture_to_encoded_image(bgra, w, h, max_edge, format, max_bytes, region)
-        .map_err(|e| e.to_string())
+    if !mask_rects.is_empty() {
+        crate::image_enc::mask_password_rects(&mut bgra, w, h, mask_rects);
+    }
+    Ok((bgra, w, h))
 }
 
-fn capture_mac_window(
-    wid: u32,
+fn cg_image_to_encoded(
+    img: CGImageRef,
     max_edge: u32,
     format: ImageFormat,
     max_bytes: usize,
     region: Option<Rect>,
+    mask_rects: &[Rect],
 ) -> Result<(String, ImageMeta), String> {
+    let (bgra, w, h) = cg_image_to_bgra(img, mask_rects)?;
+    capture_to_encoded_image(bgra, w, h, max_edge, format, max_bytes, region)
+        .map_err(|e| e.to_string())
+}
+
+fn capture_mac_window_raw(
+    wid: u32,
+    win_bounds: Rect,
+    mask_rects_window_pts: &[Rect],
+) -> Result<(Vec<u8>, u32, u32), String> {
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         return Err("macOS Screen Recording permission is not granted.".into());
     }
-    let null_rect = CGRect {
-        origin: CGPoint { x: 0.0, y: 0.0 },
-        size: CGSize {
-            width: 0.0,
-            height: 0.0,
-        },
-    };
-    let img = unsafe { CGWindowListCreateImage(null_rect, 8, wid, 1) };
+    let img = unsafe { CGWindowListCreateImage(CG_RECT_NULL, 8, wid, 1) };
     if img.is_null() {
         return Err("CGWindowListCreateImage returned null".into());
     }
-    cg_image_to_encoded(img, max_edge, format, max_bytes, region)
+    let img_w = unsafe { CGImageGetWidth(img) } as f64;
+    let img_h = unsafe { CGImageGetHeight(img) } as f64;
+    let sx = if win_bounds.width > 0.0 {
+        img_w / win_bounds.width
+    } else {
+        1.0
+    };
+    let sy = if win_bounds.height > 0.0 {
+        img_h / win_bounds.height
+    } else {
+        1.0
+    };
+    let scaled_masks: Vec<Rect> = mask_rects_window_pts
+        .iter()
+        .map(|r| Rect {
+            x: r.x * sx,
+            y: r.y * sy,
+            width: r.width * sx,
+            height: r.height * sy,
+        })
+        .collect();
+    cg_image_to_bgra(img, &scaled_masks)
+}
+
+fn capture_mac_window(
+    wid: u32,
+    win_bounds: Rect,
+    max_edge: u32,
+    format: ImageFormat,
+    max_bytes: usize,
+    region: Option<Rect>,
+    mask_rects_window_pts: &[Rect],
+) -> Result<(String, ImageMeta), String> {
+    let (bgra, w, h) = capture_mac_window_raw(wid, win_bounds, mask_rects_window_pts)?;
+    capture_to_encoded_image(bgra, w, h, max_edge, format, max_bytes, region)
+        .map_err(|e| e.to_string())
 }
 
 pub fn get_app_state(
     params: &GetStateParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<AppSnapshot, DesktopError> {
     let win = if let Some(wid) = params.window_id {
@@ -793,6 +896,7 @@ pub fn get_app_state(
     } else {
         list_windows(&params.app, None)?.into_iter().next().unwrap()
     };
+    check_sensitive_mac(&win.class_name, &win.title, cfg, true)?;
 
     let mut elements = Vec::new();
     let mut lines = Vec::new();
@@ -825,23 +929,74 @@ pub fn get_app_state(
                 );
             }
         }
-    } else {
-        session.invalidate_ax(&params.app);
     }
+
+    let prev_cached = session.get_by_window_id(win.window_id);
+    let password_masks: Vec<Rect> = if cfg.safety_mode.is_active() {
+        let src_els: &[ElementRecord] = if !elements.is_empty() {
+            &elements
+        } else if let Some(ref prev) = prev_cached {
+            &prev.elements
+        } else {
+            &[]
+        };
+        src_els
+            .iter()
+            .filter(|e| e.is_password)
+            .filter_map(|e| e.bounds)
+            .map(|b| Rect {
+                x: b.x - win.bounds.x,
+                y: b.y - win.bounds.y,
+                width: b.width,
+                height: b.height,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut image_meta = None;
     let mut screenshot_base64 = None;
-    if params.include_screenshot {
-        match capture_mac_window(
-            win.window_id as u32,
-            params.max_image_edge,
-            params.image_format,
-            params.max_image_bytes,
-            params.region,
-        ) {
-            Ok((b64, meta)) => {
-                screenshot_base64 = Some(b64);
-                image_meta = Some(meta);
+    let mut ocr_added = false;
+    if params.include_screenshot || params.include_ocr {
+        match capture_mac_window_raw(win.window_id as u32, win.bounds, &password_masks) {
+            Ok((bgra, img_w, img_h)) => {
+                if params.include_ocr {
+                    let mut rgba = bgra.clone();
+                    crate::image_enc::bgra_to_rgba_in_place(&mut rgba);
+                    let ocr_recs = crate::ocr::recognize_text_from_rgba(
+                        &rgba,
+                        img_w,
+                        img_h,
+                        win.bounds,
+                        win.window_id,
+                        elements.len() + 1,
+                    );
+                    if !ocr_recs.is_empty() {
+                        ocr_added = true;
+                        for rec in ocr_recs {
+                            lines.push(format_element_line(1, &rec, win.bounds));
+                            elements.push(rec);
+                        }
+                    }
+                }
+                if params.include_screenshot {
+                    match capture_to_encoded_image(
+                        bgra,
+                        img_w,
+                        img_h,
+                        params.max_image_edge,
+                        params.image_format,
+                        params.max_image_bytes,
+                        params.region,
+                    ) {
+                        Ok((b64, meta)) => {
+                            screenshot_base64 = Some(b64);
+                            image_meta = Some(meta);
+                        }
+                        Err(e) => notes.push(e.to_string()),
+                    }
+                }
             }
             Err(e) => notes.push(e),
         }
@@ -849,7 +1004,6 @@ pub fn get_app_state(
 
     let tree_text = lines.join("\n");
     let tree_hash = hash_tree_text(&tree_text);
-    let prev_cached = session.get_by_window_id(win.window_id);
     let ax_delta_summary = if params.include_ax {
         if let Some(req_h) = params.since_tree_hash {
             if req_h == tree_hash {
@@ -867,36 +1021,64 @@ pub fn get_app_state(
         } else {
             prev_cached
                 .as_ref()
+                .filter(|c| c.ax_valid && !c.elements.is_empty())
                 .map(|prev| compute_ax_delta_summary(&prev.elements, &elements))
         }
     } else {
         None
     };
-    let tree_matches = params.since_tree_hash == Some(tree_hash);
-    let image_matches = match (params.since_image_hash.as_deref(), image_meta.as_ref()) {
-        (Some(sh), Some(im)) => !im.image_hash.is_empty() && im.image_hash == sh,
-        (Some(_), None) => false,
-        (None, _) => true,
+    let ax_matches = params
+        .since_tree_hash
+        .is_some_and(|h| params.include_ax && h == tree_hash);
+    let img_matches = match (params.since_image_hash.as_deref(), image_meta.as_ref()) {
+        (Some(sh), Some(im)) => !sh.is_empty() && sh == im.image_hash,
+        (None, None) => true,
+        (None, Some(_)) => !params.include_screenshot,
+        _ => false,
     };
     let unchanged = params.only_if_changed
-        && (params.since_tree_hash.is_some() || params.since_image_hash.is_some())
-        && tree_matches
-        && image_matches;
+        && ((params.since_tree_hash.is_some() && ax_matches && img_matches)
+            || (params.since_tree_hash.is_none()
+                && params.since_image_hash.is_some()
+                && img_matches));
 
-    session.put(CachedAppState {
-        app_key: SessionStore::normalize_key(&params.app),
-        app_name: win.class_name.clone(),
-        pid: win.pid,
-        window_id: win.window_id,
-        window_bounds: win.bounds,
-        image_meta: image_meta.clone().map(Arc::new),
-        elements: Arc::new(elements.clone()),
-        tree_hash,
-        ax_valid: params.include_ax,
-        process_start_time: None,
-        last_unverified_action_sig: None,
-        updated_at: Instant::now(),
-    });
+    let image_meta_arc = image_meta.clone().map(Arc::new);
+    if params.include_ax || ocr_added {
+        session.put_ax_snapshot(CachedAppState {
+            app_key: SessionStore::normalize_key(&params.app),
+            app_name: win.class_name.clone(),
+            pid: win.pid,
+            window_id: win.window_id,
+            window_bounds: win.bounds,
+            image_meta: image_meta_arc,
+            elements: Arc::new(elements.clone()),
+            tree_hash,
+            ax_valid: true,
+            process_start_time: None,
+            last_unverified_action_sig: prev_cached.and_then(|c| c.last_unverified_action_sig),
+            updated_at: Instant::now(),
+        });
+    } else if !session.update_screenshot_only(
+        &params.app,
+        win.window_id,
+        win.bounds,
+        image_meta_arc.clone(),
+    ) {
+        session.put(CachedAppState {
+            app_key: SessionStore::normalize_key(&params.app),
+            app_name: win.class_name.clone(),
+            pid: win.pid,
+            window_id: win.window_id,
+            window_bounds: win.bounds,
+            image_meta: image_meta_arc,
+            elements: Arc::new(Vec::new()),
+            tree_hash: 0,
+            ax_valid: false,
+            process_start_time: None,
+            last_unverified_action_sig: None,
+            updated_at: Instant::now(),
+        });
+    }
 
     if unchanged {
         return Ok(AppSnapshot {
@@ -936,7 +1118,7 @@ pub fn get_app_state(
         elements,
         image_meta,
         screenshot_base64,
-        ax_included: params.include_ax,
+        ax_included: params.include_ax || ocr_added,
         tree_hash,
         unchanged: false,
         ax_delta_summary,
@@ -958,6 +1140,7 @@ pub fn get_app_state(
 
 pub fn query_elements(
     params: &QueryParams,
+    cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<QueryResult, DesktopError> {
     let snap = get_app_state(
@@ -981,6 +1164,7 @@ pub fn query_elements(
             include_ocr: false,
             diff_crop: false,
         },
+        cfg,
         session,
     )?;
     let visited = snap.elements.len();
@@ -1024,15 +1208,26 @@ fn lookup_cached_mac_element<'a>(
     Ok(&cached.elements[idx - 1])
 }
 
+fn resolve_cached_mac(
+    session: &SessionStore,
+    app: &str,
+    window_id: Option<i64>,
+) -> Result<CachedAppState, DesktopError> {
+    window_id
+        .and_then(|wid| session.get_by_window_id(wid))
+        .or_else(|| session.get(app))
+        .ok_or_else(|| DesktopError::stale("Call `get_app_state` first on macOS."))
+}
+
 pub fn click(
     params: &ClickParams,
     cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_ax_permission()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first before clicking on macOS.")
-    })?;
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
+    let live_title = live_window_title_for_id(cached.window_id);
+    check_sensitive_mac(&cached.app_name, &live_title, cfg, false)?;
 
     let mut target_rec: Option<&ElementRecord> = None;
     let (sx, sy) = if params.element_index.is_some() || params.element_id.is_some() {
@@ -1042,7 +1237,7 @@ pub fn click(
             params.element_id.as_deref(),
         )?;
         if cfg.safety_gate {
-            safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+            safety::check_target_element(&rec.role, &rec.name, &live_title, params.confirm)?;
         }
         target_rec = Some(rec);
         rec.bounds
@@ -1063,10 +1258,12 @@ pub fn click(
                 if im.patch_grid.len() == 256 {
                     if let Ok((_, live_im)) = capture_mac_window(
                         cached.window_id as u32,
+                        cached.window_bounds,
                         im.width.max(im.height),
                         ImageFormat::Jpeg,
                         DEFAULT_MAX_IMAGE_BYTES,
                         None,
+                        &[],
                     ) {
                         if live_im.patch_grid.len() == 256 {
                             let nx = ((rx - cached.window_bounds.x) / cached.window_bounds.width.max(1.0)).clamp(0.0, 0.9999);
@@ -1149,9 +1346,7 @@ pub fn hover(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_ax_permission()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first before hovering on macOS.")
-    })?;
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
     let (sx, sy) = if params.element_index.is_some() || params.element_id.is_some() {
         let rec = lookup_cached_mac_element(
             &cached,
@@ -1176,7 +1371,19 @@ pub fn hover(
         ));
     };
 
-    let use_global = cfg.allow_global_input;
+    let hover_method = params.hover_method.trim().to_ascii_lowercase();
+    if !matches!(hover_method.as_str(), "auto" | "app_post" | "global") {
+        return Err(DesktopError::invalid_args(format!(
+            "`hover_method` must be `auto`, `app_post`, or `global` (got `{}`)",
+            params.hover_method
+        )));
+    }
+    if hover_method == "global" && !cfg.allow_global_input {
+        return Err(DesktopError::perm_denied(
+            "hover_method `global` requires WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=1",
+        ));
+    }
+    let use_global = hover_method == "global" || (hover_method == "auto" && cfg.allow_global_input);
     let _src = private_event_source();
     let src_ref = _src.as_ref().map(|g| g.0).unwrap_or(ptr::null());
     let ev = unsafe { CGEventCreateMouseEvent(src_ref, 5, CGPoint { x: sx, y: sy }, 0) };
@@ -1204,16 +1411,16 @@ pub fn perform_secondary_action(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_ax_permission()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first before performing action on macOS.")
-    })?;
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
+    let live_title = live_window_title_for_id(cached.window_id);
+    check_sensitive_mac(&cached.app_name, &live_title, cfg, false)?;
     let rec = lookup_cached_mac_element(
         &cached,
-        Some(params.element_index),
+        params.element_index,
         params.element_id.as_deref(),
     )?;
     if cfg.safety_gate {
-        safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+        safety::check_target_element(&rec.role, &rec.name, &live_title, params.confirm)?;
     }
     let el = find_live_ax_element(cached.pid, &rec.runtime_id)?;
     let act = params.action.trim().to_ascii_lowercase();
@@ -1303,10 +1510,17 @@ pub fn scroll(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_ax_permission()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first before scrolling on macOS.")
-    })?;
-    let (sx, sy) = if let (Some(x), Some(y)) = (params.x, params.y) {
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
+    let (sx, sy) = if params.element_index.is_some() || params.element_id.is_some() {
+        let rec = lookup_cached_mac_element(
+            &cached,
+            params.element_index,
+            params.element_id.as_deref(),
+        )?;
+        rec.bounds
+            .map(|b| b.center())
+            .unwrap_or_else(|| cached.window_bounds.center())
+    } else if let (Some(x), Some(y)) = (params.x, params.y) {
         resolve_point_to_screen(
             x,
             y,
@@ -1370,9 +1584,9 @@ pub fn drag(
             "Drag on macOS requires WAYSTONE_DESKTOP_ALLOW_GLOBAL_INPUT=1",
         ));
     }
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first.")
-    })?;
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
+    let live_title = live_window_title_for_id(cached.window_id);
+    check_sensitive_mac(&cached.app_name, &live_title, cfg, false)?;
     let (fx, fy) = resolve_point_to_screen(
         params.from_x,
         params.from_y,
@@ -1439,15 +1653,10 @@ pub fn type_text(
         ));
     }
     ensure_ax_permission()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first.")
-    })?;
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
+    let live_title = live_window_title_for_id(cached.window_id);
     if cfg.safety_mode.is_active() {
-        if safety::is_sensitive_app_denylist(&cached.app_name, "", &cfg.sensitive_app_denylist) {
-            return Err(DesktopError::perm_denied(
-                "[SafetyGate] Input blocked for sensitive credential/security application.",
-            ));
-        }
+        check_sensitive_mac(&cached.app_name, &live_title, cfg, false)?;
         let is_term = safety::is_terminal_context("", "", &cached.app_name);
         safety::check_type_text(&params.text, is_term, params.confirm)?;
     }
@@ -1472,8 +1681,7 @@ pub fn type_text(
     }
     let _src = private_event_source();
     let src_ref = _src.as_ref().map(|g| g.0).unwrap_or(ptr::null());
-    let utf16: Vec<u16> = params.text.encode_utf16().collect();
-    for chunk in utf16.chunks(20) {
+    for chunk in crate::backend::common::chunk_utf16_no_surrogate_split(&params.text, 20) {
         let ev_d = unsafe { CGEventCreateKeyboardEvent(src_ref, 0, true) };
         if !ev_d.is_null() {
             let _g = CfGuard(ev_d);
@@ -1504,20 +1712,14 @@ pub fn press_key(
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_ax_permission()?;
     let parsed = parse_key_spec(&params.key)?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first.")
-    })?;
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
+    let live_title = live_window_title_for_id(cached.window_id);
     if cfg.safety_mode.is_active() {
-        let is_sensitive = safety::is_sensitive_app_denylist(&cached.app_name, "", &cfg.sensitive_app_denylist);
-        if is_sensitive {
-            return Err(DesktopError::perm_denied(
-                "[SafetyGate] Input blocked for sensitive credential/security application.",
-            ));
-        }
+        check_sensitive_mac(&cached.app_name, &live_title, cfg, false)?;
         let is_term = safety::is_terminal_context("", "", &cached.app_name);
-        safety::check_shortcut_exfiltration(&parsed, is_term || is_sensitive, cfg.safety_mode, params.confirm)?;
+        safety::check_shortcut_exfiltration(&parsed, is_term, cfg.safety_mode, params.confirm)?;
         if cfg.safety_mode.is_strict() {
-            safety::check_press_key(&parsed, None, None, params.confirm)?;
+            safety::check_press_key(&parsed, None, Some(&live_title), params.confirm)?;
         }
     }
     let (kc, needs_shift) = crate::keys::to_macos_keycode_with_shift(parsed.key).ok_or_else(|| {
@@ -1568,19 +1770,21 @@ pub fn set_value(
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
     ensure_ax_permission()?;
-    let cached = session.get(&params.app).ok_or_else(|| {
-        DesktopError::stale("Call `get_app_state` first.")
-    })?;
+    let cached = resolve_cached_mac(session, &params.app, params.window_id)?;
+    let live_title = live_window_title_for_id(cached.window_id);
+    check_sensitive_mac(&cached.app_name, &live_title, cfg, false)?;
     let rec = lookup_cached_mac_element(
         &cached,
-        Some(params.element_index),
+        params.element_index,
         params.element_id.as_deref(),
     )?;
-    if cfg.safety_gate {
-        safety::check_target_element(&rec.role, &rec.name, &cached.app_name, params.confirm)?;
+    if cfg.safety_mode.is_active() {
         if !params.value.is_empty() {
             let is_term = safety::is_terminal_context(&rec.role, &rec.class_name, &cached.app_name);
             safety::check_type_text(&params.value, is_term, params.confirm)?;
+        }
+        if cfg.safety_mode.is_strict() {
+            safety::check_target_element(&rec.role, &rec.name, &live_title, params.confirm)?;
         }
     }
     let el = find_live_ax_element(cached.pid, &rec.runtime_id)?;
@@ -1708,8 +1912,7 @@ pub fn capture_screen(
     let img = if let Some(ref p_app) = params.private_app {
         let wins = list_windows(p_app, None)?;
         let wid = wins[0].window_id as u32;
-        let null_rect = CGRect::default();
-        unsafe { CGWindowListCreateImage(null_rect, 8, wid, 1) }
+        unsafe { CGWindowListCreateImage(CG_RECT_NULL, 8, wid, 1) }
     } else if let Some(did) = target_did {
         let local_rect = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
@@ -1736,6 +1939,7 @@ pub fn capture_screen(
         params.image_format,
         params.max_image_bytes,
         params.region,
+        &[],
     )
     .map_err(DesktopError::state_unavailable)?;
 
@@ -1837,13 +2041,15 @@ pub fn move_window(
     })
 }
 
-static MAC_OVERLAY_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+static MAC_OVERLAY_STATE: Mutex<Option<(std::process::Child, std::path::PathBuf)>> =
+    Mutex::new(None);
 
 pub fn clear_overlays() {
-    if let Ok(mut guard) = MAC_OVERLAY_CHILD.lock() {
-        if let Some(mut old) = guard.take() {
+    if let Ok(mut guard) = MAC_OVERLAY_STATE.lock() {
+        if let Some((mut old, png_path)) = guard.take() {
             let _ = old.kill();
             let _ = old.wait();
+            let _ = std::fs::remove_file(png_path);
         }
     }
 }
@@ -1852,12 +2058,7 @@ pub fn annotate_screen(
     params: &AnnotateParams,
     session: &SessionStore,
 ) -> Result<String, DesktopError> {
-    if let Ok(mut guard) = MAC_OVERLAY_CHILD.lock() {
-        if let Some(mut old) = guard.take() {
-            let _ = old.kill();
-            let _ = old.wait();
-        }
-    }
+    clear_overlays();
     if params.action == AnnotateAction::Clear {
         return Ok("Cleared on-screen annotations.".into());
     }
@@ -1867,7 +2068,7 @@ pub fn annotate_screen(
         ));
     }
     let layout = list_displays()?;
-    let mut items_js = Vec::with_capacity(params.items.len());
+    let mut resolved = Vec::with_capacity(params.items.len());
     for item in &params.items {
         let mut rect_opt = None;
         let (bounds, img_meta) = if item.app.is_some() || item.window_id.is_some() {
@@ -1905,11 +2106,28 @@ pub fn annotate_screen(
                 bounds,
                 img_meta.as_deref(),
             )?;
+            let (sw, sh) = match item.coord_space {
+                CoordSpace::Normalized => (
+                    item.width.map(|w| w * bounds.width / 1000.0).unwrap_or(48.0),
+                    item.height.map(|h| h * bounds.height / 1000.0).unwrap_or(48.0),
+                ),
+                CoordSpace::Screenshot => {
+                    let (scx, scy) = img_meta
+                        .as_ref()
+                        .map(|m| (m.scale_x.max(0.01), m.scale_y.max(0.01)))
+                        .unwrap_or((1.0, 1.0));
+                    (
+                        item.width.map(|w| w * scx).unwrap_or(48.0),
+                        item.height.map(|h| h * scy).unwrap_or(48.0),
+                    )
+                }
+                _ => (item.width.unwrap_or(48.0), item.height.unwrap_or(48.0)),
+            };
             Rect {
                 x: sx,
                 y: sy,
-                width: item.width.unwrap_or(48.0).max(8.0),
-                height: item.height.unwrap_or(48.0).max(8.0),
+                width: sw.max(8.0),
+                height: sh.max(8.0),
             }
         };
         let to_pt = if let (Some(tx), Some(ty)) = (item.to_x, item.to_y) {
@@ -1924,63 +2142,94 @@ pub fn annotate_screen(
         } else {
             None
         };
-        let ann = ResolvedAnnotation {
+        resolved.push(ResolvedAnnotation {
             shape: item.shape,
             rect,
             to_point: to_pt,
             label: item.label.clone(),
             step: item.step,
             color: parse_color_bgra(item.color.as_deref()),
-        };
-        let shape_str = match ann.shape {
-            AnnotationShape::Box => "box",
-            AnnotationShape::Circle => "circle",
-            AnnotationShape::Arrow => "arrow",
-            AnnotationShape::Badge => "badge",
-        };
-        let lbl = ann.label.unwrap_or_default().replace('\\', "\\\\").replace('"', "\\\"");
-        items_js.push(format!(
-            "{{shape:\"{shape_str}\",x:{:.1},y:{:.1},w:{:.1},h:{:.1},r:{:.3},g:{:.3},b:{:.3},a:{:.3},label:\"{lbl}\"}}",
-            ann.rect.x,
-            ann.rect.y,
-            ann.rect.width,
-            ann.rect.height,
-            ann.color[2] as f64 / 255.0,
-            ann.color[1] as f64 / 255.0,
-            ann.color[0] as f64 / 255.0,
-            ann.color[3] as f64 / 255.0,
-        ));
+        });
     }
+
+    let Some((ox, oy, canvas)) = render_annotations(&resolved) else {
+        return Err(DesktopError::invalid_args("No drawable annotations"));
+    };
+    let mut rgba = vec![0u8; canvas.bgra.len()];
+    for (src, dst) in canvas
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0)
+    {
+        let a = src[3];
+        if a == 0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+        } else {
+            let a32 = a as u32;
+            dst[0] = ((src[2] as u32 * 255) / a32).min(255) as u8;
+            dst[1] = ((src[1] as u32 * 255) / a32).min(255) as u8;
+            dst[2] = ((src[0] as u32 * 255) / a32).min(255) as u8;
+            dst[3] = a;
+        }
+    }
+    let png_bytes = crate::image_enc::encode_rgba_png_bytes(&rgba, canvas.width, canvas.height)
+        .map_err(|e| DesktopError::action_failed(format!("Overlay PNG encode failed: {e}")))?;
+
+    static NEXT_OV_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let ov_id = NEXT_OV_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let png_path = std::env::temp_dir().join(format!(
+        "waystone-mac-overlay-{}-{ov_id}.png",
+        std::process::id()
+    ));
+    std::fs::write(&png_path, &png_bytes)
+        .map_err(|e| DesktopError::action_failed(format!("Failed to write overlay PNG: {e}")))?;
+
     let duration_ms = params.duration_ms.clamp(250, 30_000);
-    let vb = layout.virtual_bounds;
-    let items_json = format!("[{}]", items_js.join(","));
-    let jxa = format!(
-        "ObjC.import('Cocoa');ObjC.import('Foundation');\
-         var env=$.NSProcessInfo.processInfo.environment;\
-         var raw=ObjC.unwrap(env.objectForKey('WAYSTONE_ANNOTATE_JSON')||'[]');\
-         var items=JSON.parse(raw);\
-         var win=$.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect({vx},{vy},{vw},{vh}),0,2,false);\
-         win.setOpaque(false);win.setBackgroundColor($.NSColor.clearColor);\
-         win.setIgnoresMouseEvents(true);win.setSharingType(0);win.setLevel(3);\
-         win.orderFrontRegardless();\
-         delay({secs});win.close();",
-        vx = vb.x,
-        vy = vb.y,
-        vw = vb.width,
-        vh = vb.height,
-        secs = (duration_ms as f64) / 1000.0,
-    );
+    let cfg_json = serde_json::to_string(&serde_json::json!({
+        "ox": ox,
+        "oy": oy,
+        "w": canvas.width,
+        "h": canvas.height,
+        "secs": (duration_ms as f64) / 1000.0,
+        "png": png_path.to_string_lossy(),
+    }))
+    .map_err(|e| DesktopError::action_failed(format!("Overlay JSON encode failed: {e}")))?;
+
+    let jxa = "ObjC.import('Cocoa');ObjC.import('Foundation');\
+        var env=$.NSProcessInfo.processInfo.environment;\
+        var cfg=JSON.parse(ObjC.unwrap(env.objectForKey('WAYSTONE_ANNOTATE_JSON')||'{}'));\
+        var mainH=$.NSScreen.screens.objectAtIndex(0).frame.size.height;\
+        var ny=mainH-(cfg.oy+cfg.h);\
+        var win=$.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(cfg.ox,ny,cfg.w,cfg.h),0,2,false);\
+        win.setOpaque(false);win.setBackgroundColor($.NSColor.clearColor);\
+        win.setIgnoresMouseEvents(true);win.setSharingType(0);win.setLevel(3);\
+        var img=$.NSImage.alloc.initWithContentsOfFile(cfg.png);\
+        if(img&&!img.isNil()){\
+          var iv=$.NSImageView.alloc.initWithFrame($.NSMakeRect(0,0,cfg.w,cfg.h));\
+          iv.setImage(img);win.setContentView(iv);\
+        }\
+        win.orderFrontRegardless();\
+        delay(cfg.secs);win.close();\
+        $.NSFileManager.defaultManager.removeItemAtPathError(cfg.png,$());";
+
     let child = std::process::Command::new("osascript")
-        .env("WAYSTONE_ANNOTATE_JSON", items_json)
-        .args(["-l", "JavaScript", "-e", &jxa])
+        .env("WAYSTONE_ANNOTATE_JSON", cfg_json)
+        .args(["-l", "JavaScript", "-e", jxa])
         .spawn()
-        .map_err(|e| DesktopError::action_failed(format!("Failed to launch macOS overlay: {e}")))?;
-    if let Ok(mut guard) = MAC_OVERLAY_CHILD.lock() {
-        *guard = Some(child);
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&png_path);
+            DesktopError::action_failed(format!("Failed to launch macOS overlay: {e}"))
+        })?;
+    if let Ok(mut guard) = MAC_OVERLAY_STATE.lock() {
+        *guard = Some((child, png_path));
     }
     Ok(format!(
         "Rendered {} annotation(s) on-screen for {}ms.",
-        params.items.len(),
+        resolved.len(),
         duration_ms
     ))
 }
@@ -2040,15 +2289,77 @@ pub fn manage_window(
                 session,
             )
         }
-        _ => Ok(ActionReceipt {
-            delivery: DeliveryStatus::DeliveredUnverified,
-            via: format!("manage_window:{}", params.action),
-            message: format!("Requested macOS window action `{}` on [{}].", params.action, win.window_id),
-            window_id: win.window_id,
-            pre_action_tree_hash: None,
-            allow_hash_verification: false,
-            settle_after_action: false,
-        }),
+        "minimize" | "restore" => {
+            ensure_ax_permission()?;
+            let app_el = unsafe { AXUIElementCreateApplication(win.pid as i32) };
+            if app_el.is_null() {
+                return Err(DesktopError::state_unavailable(
+                    "AXUIElementCreateApplication returned null",
+                ));
+            }
+            let _app_g = CfGuard(app_el);
+            let win_el = ax_copy(app_el, "AXFocusedWindow")
+                .or_else(|| ax_copy(app_el, "AXMainWindow"))
+                .ok_or_else(|| DesktopError::stale("No AX window handle found for target app"))?;
+            let attr = cf_str("AXMinimized")
+                .ok_or_else(|| DesktopError::action_failed("cf_str"))?;
+            let val = if params.action == "minimize" {
+                unsafe { kCFBooleanTrue }
+            } else {
+                unsafe { kCFBooleanFalse }
+            };
+            let err = unsafe { AXUIElementSetAttributeValue(win_el.0, attr.0, val) };
+            if err != 0 {
+                return Err(DesktopError::action_failed(format!(
+                    "AXMinimized set failed with AXError {err}"
+                )));
+            }
+            Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredVerified,
+                via: format!("ax:{}", params.action),
+                message: format!("Window [{}] action `{}` completed on macOS.", win.window_id, params.action),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            })
+        }
+        "close" => {
+            ensure_ax_permission()?;
+            let app_el = unsafe { AXUIElementCreateApplication(win.pid as i32) };
+            if app_el.is_null() {
+                return Err(DesktopError::state_unavailable(
+                    "AXUIElementCreateApplication returned null",
+                ));
+            }
+            let _app_g = CfGuard(app_el);
+            let win_el = ax_copy(app_el, "AXFocusedWindow")
+                .or_else(|| ax_copy(app_el, "AXMainWindow"))
+                .ok_or_else(|| DesktopError::stale("No AX window handle found for target app"))?;
+            let close_btn = ax_copy(win_el.0, "AXCloseButton")
+                .ok_or_else(|| DesktopError::not_supported("Window does not expose AXCloseButton"))?;
+            let press = cf_str("AXPress")
+                .ok_or_else(|| DesktopError::action_failed("cf_str"))?;
+            let err = unsafe { AXUIElementPerformAction(close_btn.0, press.0) };
+            if err != 0 {
+                return Err(DesktopError::action_failed(format!(
+                    "AXCloseButton AXPress failed with AXError {err}"
+                )));
+            }
+            session.remove_window(win.window_id);
+            Ok(ActionReceipt {
+                delivery: DeliveryStatus::DeliveredVerified,
+                via: "ax:close".into(),
+                message: format!("Closed window [{}] on macOS.", win.window_id),
+                window_id: win.window_id,
+                pre_action_tree_hash: None,
+                allow_hash_verification: false,
+                settle_after_action: false,
+            })
+        }
+        other => Err(DesktopError::invalid_args(format!(
+            "Unsupported manage_window action `{other}`"
+        ))),
     }
 }
 

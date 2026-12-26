@@ -108,10 +108,10 @@ pub struct McpGateway {
     approval: Arc<ApprovalBroker>,
     metrics: Arc<GatewayMetrics>,
     runtime_cache: RwLock<HashMap<String, (bool, Instant)>>,
-    plugin_sems: AsyncMutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    plugin_sems: AsyncMutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>,
     read_cache: AsyncMutex<HashMap<String, (McpCallToolResult, Instant)>>,
     rate_limits: std::sync::Mutex<HashMap<String, VecDeque<Instant>>>,
-    inflight_cancels: AsyncMutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    inflight_cancels: AsyncMutex<HashMap<(String, String), Arc<std::sync::atomic::AtomicBool>>>,
     log_level: RwLock<String>,
 }
 
@@ -235,11 +235,16 @@ impl McpGateway {
         let limit = max_concurrency.filter(|&n| n > 0)?;
         let sem = {
             let mut guard = self.plugin_sems.lock().await;
-            Arc::clone(
-                guard
-                    .entry(plugin_id.to_string())
-                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit))),
-            )
+            match guard.get(plugin_id) {
+                Some((existing_limit, existing_sem)) if *existing_limit == limit => {
+                    Arc::clone(existing_sem)
+                }
+                _ => {
+                    let fresh = Arc::new(tokio::sync::Semaphore::new(limit));
+                    guard.insert(plugin_id.to_string(), (limit, Arc::clone(&fresh)));
+                    fresh
+                }
+            }
         };
         sem.acquire_owned().await.ok()
     }
@@ -423,6 +428,25 @@ impl McpGateway {
             .is_some_and(|p| p.require_approval_tools.iter().any(|t| t == tool_name))
     }
 
+    pub(super) fn plugin_entry_preserving_default<'a>(
+        &self,
+        cfg: &'a mut AppConfig,
+        plugin_id: &str,
+    ) -> &'a mut waystone_core::PluginUserConfig {
+        let default_enabled = self
+            .all_manifests_from_cfg(cfg)
+            .into_iter()
+            .find(|m| m.id == plugin_id)
+            .map(|m| m.default_enabled)
+            .unwrap_or(false);
+        cfg.plugins
+            .entry(plugin_id.to_string())
+            .or_insert_with(|| waystone_core::PluginUserConfig {
+                enabled: default_enabled,
+                ..Default::default()
+            })
+    }
+
     pub fn set_tool_requires_approval(
         &self,
         plugin_id: &str,
@@ -430,7 +454,7 @@ impl McpGateway {
         require: bool,
     ) -> Result<()> {
         self.update_config(|cfg| {
-            let entry = cfg.plugins.entry(plugin_id.to_string()).or_default();
+            let entry = self.plugin_entry_preserving_default(cfg, plugin_id);
             entry.require_approval_tools.retain(|t| t != tool_name);
             if require {
                 entry.require_approval_tools.push(tool_name.to_string());
@@ -441,7 +465,8 @@ impl McpGateway {
 
     pub fn set_plugin_read_only(&self, plugin_id: &str, read_only: bool) -> Result<()> {
         self.update_config(|cfg| {
-            cfg.plugins.entry(plugin_id.to_string()).or_default().read_only_mode = read_only;
+            self.plugin_entry_preserving_default(cfg, plugin_id)
+                .read_only_mode = read_only;
         })?;
         self.append_plugin_log(
             plugin_id,
@@ -457,7 +482,7 @@ impl McpGateway {
 
     pub fn set_tool_enabled(&self, plugin_id: &str, tool_name: &str, enabled: bool) -> Result<()> {
         self.update_config(|cfg| {
-            let ucfg = cfg.plugins.entry(plugin_id.to_string()).or_default();
+            let ucfg = self.plugin_entry_preserving_default(cfg, plugin_id);
             toggle_vec_item(&mut ucfg.disabled_tools, tool_name, !enabled);
         })?;
         self.append_plugin_log(
@@ -535,11 +560,21 @@ impl McpGateway {
     where
         F: FnOnce(&mut AppConfig),
     {
+        self.try_update_config(|cfg| {
+            f(cfg);
+            Ok(())
+        })
+    }
+
+    pub(super) fn try_update_config<F>(&self, f: F) -> Result<AppConfig>
+    where
+        F: FnOnce(&mut AppConfig) -> Result<()>,
+    {
         // Transactional: mutate a copy, persist it, and only then publish it in memory,
-        // so a failed save never leaves the UI showing state that is not on disk.
+        // so a failed validation or save never leaves the UI showing inconsistent state.
         let mut guard = self.write_config();
         let mut next = guard.clone();
-        f(&mut next);
+        f(&mut next)?;
         if self.persist_config {
             next.save()?;
         }

@@ -22,17 +22,30 @@ pub enum RefreshError {
     Transient(String),
 }
 
-fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+fn is_disallowed_ipv4(v4: std::net::Ipv4Addr, allow_loopback: bool) -> bool {
+    let octets = v4.octets();
+    let is_this_network = octets[0] == 0; // 0.0.0.0/8
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64; // 100.64.0.0/10
+    (!allow_loopback && v4.is_loopback())
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || is_this_network
+        || is_cgnat
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
+        std::net::IpAddr::V4(v4) => is_disallowed_ipv4(v4, allow_loopback),
         std::net::IpAddr::V6(v6) => {
-            v6.is_unspecified()
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                // Always reject IPv4-mapped IPv6 addresses targeting private/loopback/metadata space.
+                return is_disallowed_ipv4(mapped, false);
+            }
+            (!allow_loopback && v6.is_loopback())
+                || v6.is_unspecified()
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
@@ -40,29 +53,55 @@ fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-pub(crate) fn validate_oauth_endpoint_url(raw: &str, label: &str) -> Result<Url> {
+fn is_loopback_host(host: &str) -> bool {
+    let host_unbracketed = host.trim_matches(['[', ']']);
+    let host_norm = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    let parsed_ip = host_unbracketed.parse::<std::net::IpAddr>().ok();
+    host_norm == "localhost"
+        || host_norm.ends_with(".localhost")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn validate_oauth_endpoint_url_policy(
+    raw: &str,
+    label: &str,
+    allow_loopback: bool,
+) -> Result<Url> {
     let parsed = Url::parse(raw).with_context(|| format!("Invalid {label} URL"))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("{label} is missing host"))?;
     let host_unbracketed = host.trim_matches(['[', ']']);
+    let host_norm = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
     let parsed_ip = host_unbracketed.parse::<std::net::IpAddr>().ok();
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host.to_ascii_lowercase().ends_with(".localhost")
-        || parsed_ip.is_some_and(|ip| ip.is_loopback());
+    let is_loopback = is_loopback_host(host);
+    if is_loopback && !allow_loopback {
+        anyhow::bail!("{label} cannot target a loopback host for a non-loopback resource");
+    }
     match parsed.scheme() {
         "https" => {}
-        "http" if is_loopback => {}
+        "http" if is_loopback && allow_loopback => {}
         other => anyhow::bail!("{label} must use https:// (got '{other}')"),
     }
     if !is_loopback {
+        if host_norm == "local"
+            || host_norm.ends_with(".local")
+            || host_norm == "internal"
+            || host_norm.ends_with(".internal")
+        {
+            anyhow::bail!("{label} targets a disallowed local/internal host (`{host}`)");
+        }
         if let Some(ip) = parsed_ip {
-            if is_disallowed_ip(ip) {
+            if is_disallowed_ip(ip, allow_loopback) {
                 anyhow::bail!("{label} targets a disallowed private/link-local IP");
             }
         }
     }
     Ok(parsed)
+}
+
+pub(crate) fn validate_oauth_endpoint_url(raw: &str, label: &str) -> Result<Url> {
+    validate_oauth_endpoint_url_policy(raw, label, true)
 }
 
 async fn read_oauth_body_capped(mut resp: reqwest::Response) -> Result<String> {
@@ -212,14 +251,26 @@ impl OAuthManager {
         configured_token_ep: Option<&str>,
     ) -> Result<String> {
         let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+        let resource_is_loopback = Url::parse(resource_url)
+            .ok()
+            .and_then(|u| u.host_str().map(is_loopback_host))
+            .unwrap_or(false);
         let meta = self
             .discover_auth_server(resource_url, configured_auth_ep, configured_token_ep)
             .await?;
 
-        let parsed_auth_ep =
-            validate_oauth_endpoint_url(&meta.authorization_endpoint, "authorization_endpoint")?;
-        let parsed_token_ep =
-            validate_oauth_endpoint_url(&meta.token_endpoint, "token_endpoint")?;
+        let explicit_endpoints = configured_auth_ep.is_some() && configured_token_ep.is_some();
+        let allow_ep_loopback = explicit_endpoints || resource_is_loopback;
+        let parsed_auth_ep = validate_oauth_endpoint_url_policy(
+            &meta.authorization_endpoint,
+            "authorization_endpoint",
+            allow_ep_loopback,
+        )?;
+        let parsed_token_ep = validate_oauth_endpoint_url_policy(
+            &meta.token_endpoint,
+            "token_endpoint",
+            allow_ep_loopback,
+        )?;
         let is_google_auth = parsed_auth_ep
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
@@ -255,7 +306,7 @@ impl OAuthManager {
         {
             (cid.to_string(), cleaned_secret)
         } else if let Some(reg_ep) = &meta.registration_endpoint {
-            self.register_client(reg_ep, &redirect_uri)
+            self.register_client(reg_ep, &redirect_uri, allow_ep_loopback)
                 .await
                 .unwrap_or_else(|_| ("waystone-desktop".to_string(), None))
         } else {
@@ -441,7 +492,7 @@ impl OAuthManager {
 
         let expires_at_unix = tok
             .expires_in
-            .map(|secs| Utc::now().timestamp() + secs.max(0));
+            .map(|secs| Utc::now().timestamp().saturating_add(secs.max(0)));
         let bundle = OAuthTokenBundle {
             access_token: tok.access_token,
             refresh_token: tok.refresh_token,
@@ -470,7 +521,7 @@ impl OAuthManager {
     fn bundle_needs_refresh(bundle: &OAuthTokenBundle) -> bool {
         bundle
             .expires_at_unix
-            .map(|exp| Utc::now().timestamp() + 60 >= exp)
+            .map(|exp| Utc::now().timestamp().saturating_add(60) >= exp)
             .unwrap_or(false)
     }
 
@@ -499,6 +550,12 @@ impl OAuthManager {
             return Ok(Some(latest.access_token));
         }
 
+        let still_unexpired = latest
+            .expires_at_unix
+            .map(|exp| Utc::now().timestamp() < exp)
+            .unwrap_or(true);
+        let fallback_token = latest.access_token.clone();
+
         match self.perform_token_refresh(plugin_id, account, latest).await {
             Ok(tok) => Ok(Some(tok)),
             Err(RefreshError::Permanent(msg)) => {
@@ -506,7 +563,13 @@ impl OAuthManager {
             }
             Err(RefreshError::Transient(msg)) => {
                 tracing::warn!("Transient OAuth refresh failure for `{plugin_id}`: {msg}");
-                Ok(None)
+                if still_unexpired {
+                    Ok(Some(fallback_token))
+                } else {
+                    anyhow::bail!(
+                        "OAuth token refresh temporarily failed ({msg}); please retry shortly."
+                    )
+                }
             }
         }
     }
@@ -598,7 +661,7 @@ impl OAuthManager {
                             token_type: tok.token_type.or(bundle.token_type),
                             expires_at_unix: tok
                                 .expires_in
-                                .map(|secs| Utc::now().timestamp() + secs.max(0)),
+                                .map(|secs| Utc::now().timestamp().saturating_add(secs.max(0))),
                             scope: tok.scope.or(bundle.scope),
                             client_id: bundle.client_id,
                             client_secret: bundle.client_secret,
@@ -660,6 +723,7 @@ impl OAuthManager {
         }
 
         let parsed = validate_oauth_endpoint_url(resource_url, "remote MCP URL")?;
+        let resource_is_loopback = parsed.host_str().is_some_and(is_loopback_host);
         let origin = format!(
             "{}://{}{}",
             parsed.scheme(),
@@ -679,10 +743,24 @@ impl OAuthManager {
         for prm_url in prm_urls {
             if let Ok(resp) = self.http.get(&prm_url).send().await {
                 if resp.status().is_success() {
-                    if let Ok(prm) = resp.json::<ProtectedResourceMeta>().await {
-                        if !prm.authorization_servers.is_empty() {
-                            issuer_candidates.extend(prm.authorization_servers);
-                            break;
+                    if let Ok(text) = read_oauth_body_capped(resp).await {
+                        if let Ok(prm) = serde_json::from_str::<ProtectedResourceMeta>(&text) {
+                            let valid_servers: Vec<String> = prm
+                                .authorization_servers
+                                .into_iter()
+                                .filter(|iss| {
+                                    validate_oauth_endpoint_url_policy(
+                                        iss,
+                                        "authorization_server",
+                                        resource_is_loopback,
+                                    )
+                                    .is_ok()
+                                })
+                                .collect();
+                            if !valid_servers.is_empty() {
+                                issuer_candidates.extend(valid_servers);
+                                break;
+                            }
                         }
                     }
                 }
@@ -693,6 +771,15 @@ impl OAuthManager {
         // 2. Try RFC 8414 Authorization Server Metadata (path-inserted & root + OIDC fallback)
         for issuer in issuer_candidates {
             let issuer_trimmed = issuer.trim_end_matches('/');
+            if validate_oauth_endpoint_url_policy(
+                issuer_trimmed,
+                "authorization_server",
+                resource_is_loopback,
+            )
+            .is_err()
+            {
+                continue;
+            }
             let mut as_urls = Vec::new();
             if let Ok(iss_parsed) = Url::parse(issuer_trimmed) {
                 let iss_origin = format!(
@@ -717,7 +804,13 @@ impl OAuthManager {
             as_urls.push(format!("{issuer_trimmed}/.well-known/openid-configuration"));
 
             for as_url in as_urls {
-                if validate_oauth_endpoint_url(&as_url, "authorization_server_metadata").is_err() {
+                if validate_oauth_endpoint_url_policy(
+                    &as_url,
+                    "authorization_server_metadata",
+                    resource_is_loopback,
+                )
+                .is_err()
+                {
                     continue;
                 }
                 if let Ok(resp) = self.http.get(&as_url).send().await {
@@ -730,14 +823,25 @@ impl OAuthManager {
                                         continue;
                                     }
                                 }
-                                if validate_oauth_endpoint_url(
-                                    &meta.authorization_endpoint,
-                                    "authorization_endpoint",
-                                )
-                                .is_ok()
-                                    && validate_oauth_endpoint_url(
+                                let reg_ok = meta.registration_endpoint.as_deref().is_none_or(|ep| {
+                                    validate_oauth_endpoint_url_policy(
+                                        ep,
+                                        "registration_endpoint",
+                                        resource_is_loopback,
+                                    )
+                                    .is_ok()
+                                });
+                                if reg_ok
+                                    && validate_oauth_endpoint_url_policy(
+                                        &meta.authorization_endpoint,
+                                        "authorization_endpoint",
+                                        resource_is_loopback,
+                                    )
+                                    .is_ok()
+                                    && validate_oauth_endpoint_url_policy(
                                         &meta.token_endpoint,
                                         "token_endpoint",
+                                        resource_is_loopback,
                                     )
                                     .is_ok()
                                 {
@@ -759,8 +863,13 @@ impl OAuthManager {
         &self,
         registration_endpoint: &str,
         redirect_uri: &str,
+        allow_loopback: bool,
     ) -> Result<(String, Option<String>)> {
-        validate_oauth_endpoint_url(registration_endpoint, "registration_endpoint")?;
+        validate_oauth_endpoint_url_policy(
+            registration_endpoint,
+            "registration_endpoint",
+            allow_loopback,
+        )?;
         let body = serde_json::json!({
             "client_name": "Waystone Gateway",
             "redirect_uris": [redirect_uri],
@@ -1402,5 +1511,102 @@ mod tests {
         assert_eq!(r3.unwrap().as_deref(), Some("tok_refreshed"));
         assert_eq!(r4.unwrap().as_deref(), Some("tok_refreshed"));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn oauth_endpoint_validation_blocks_ssrf_and_loopback_for_remote_resources() {
+        for bad in [
+            "https://[::ffff:169.254.169.254]/token",
+            "https://[::ffff:127.0.0.1]/token",
+            "https://100.64.0.1/token",
+            "https://0.1.2.3/token",
+            "https://224.0.0.1/token",
+            "https://nas.local/token",
+            "https://nas.local./token",
+            "https://metadata.google.internal./token",
+        ] {
+            assert!(
+                validate_oauth_endpoint_url(bad, "ep").is_err(),
+                "expected SSRF target rejected: {bad}"
+            );
+        }
+        // Loopback rejected when allow_loopback = false (e.g. discovered metadata for a non-loopback resource)
+        assert!(validate_oauth_endpoint_url_policy(
+            "http://127.0.0.1:8080/token",
+            "token_endpoint",
+            false
+        )
+        .is_err());
+        assert!(validate_oauth_endpoint_url_policy(
+            "https://localhost./token",
+            "token_endpoint",
+            false
+        )
+        .is_err());
+        assert!(validate_oauth_endpoint_url_policy(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "authorization_endpoint",
+            false
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_error_keeps_unexpired_token_or_errors_when_expired() {
+        use axum::{http::StatusCode, routing::post, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/token",
+            post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "temporary outage") }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        // Token expiring in 30s (within 60s refresh window, still valid!)
+        vault
+            .set_oauth_token(
+                "linear",
+                &OAuthTokenBundle {
+                    access_token: "still_good_tok".into(),
+                    refresh_token: Some("ref_1".into()),
+                    token_type: Some("Bearer".into()),
+                    expires_at_unix: Some(Utc::now().timestamp() + 30),
+                    scope: None,
+                    client_id: Some("cid".into()),
+                    client_secret: None,
+                    token_endpoint: Some(format!("http://{addr}/token")),
+                    account_label: None,
+                },
+            )
+            .unwrap();
+        let mgr = OAuthManager::new(vault.clone());
+        let tok = mgr.get_valid_access_token("linear").await.unwrap();
+        assert_eq!(tok.as_deref(), Some("still_good_tok"));
+
+        // Already expired token -> transient error returned as Err (not Ok(None) "requires login")
+        vault
+            .set_oauth_token(
+                "linear",
+                &OAuthTokenBundle {
+                    access_token: "old_tok".into(),
+                    refresh_token: Some("ref_1".into()),
+                    token_type: Some("Bearer".into()),
+                    expires_at_unix: Some(Utc::now().timestamp() - 30),
+                    scope: None,
+                    client_id: Some("cid".into()),
+                    client_secret: None,
+                    token_endpoint: Some(format!("http://{addr}/token")),
+                    account_label: None,
+                },
+            )
+            .unwrap();
+        let err = mgr.get_valid_access_token("linear").await.unwrap_err();
+        assert!(err.to_string().contains("temporarily failed"));
     }
 }

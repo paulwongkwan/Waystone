@@ -15,8 +15,102 @@ use crate::protocol::{
 const MCP_PROTOCOL_V2026: &str = "2026-07-28";
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LIST_TOOLS_PAGES: usize = 20;
+const MAX_REDIRECT_HOPS: usize = 5;
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 const MAX_SESSIONS: usize = 64;
+
+fn is_loopback_url(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let unbracketed = host.trim_matches(['[', ']']);
+    let norm = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    let parsed_ip = unbracketed.parse::<std::net::IpAddr>().ok();
+    norm == "localhost"
+        || norm.ends_with(".localhost")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback())
+}
+
+fn is_same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .map(|h| h.to_ascii_lowercase())
+            == b.host_str().map(|h| h.to_ascii_lowercase())
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn validate_redirect_target(
+    initial: Option<&url::Url>,
+    next: &url::Url,
+    allow_private: bool,
+) -> std::result::Result<(), String> {
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(format!("Redirect to disallowed scheme `{}`", next.scheme()));
+    }
+    let Some(host) = next.host_str() else {
+        return Err("Redirect URL missing host".into());
+    };
+    let initial_is_loopback = initial.is_some_and(is_loopback_url);
+    let next_is_loopback = is_loopback_url(next);
+    if !allow_private {
+        if next.scheme() == "http" && !(next_is_loopback && initial_is_loopback) {
+            return Err(format!(
+                "Refusing insecure HTTP redirect to `{}`",
+                next.as_str()
+            ));
+        }
+        if next_is_loopback && !initial_is_loopback {
+            return Err(format!(
+                "Refusing redirect from public URL to loopback host `{host}`"
+            ));
+        }
+        if !next_is_loopback {
+            let unbracketed = host.trim_matches(['[', ']']);
+            let norm = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+            if norm == "local"
+                || norm.ends_with(".local")
+                || norm == "internal"
+                || norm.ends_with(".internal")
+            {
+                return Err(format!("Refusing redirect to local/internal host `{host}`"));
+            }
+            if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+                if crate::gateway::safety::is_disallowed_remote_ip(ip) {
+                    return Err(format!(
+                        "Refusing redirect to disallowed private/metadata IP `{ip}`"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_http_client(allow_private: bool) -> reqwest::Client {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("Too many redirects");
+        }
+        let initial = attempt.previous().first();
+        if let Err(reason) = validate_redirect_target(initial, attempt.url(), allow_private) {
+            return attempt.error(reason);
+        }
+        // Never allow reqwest to auto-follow cross-origin redirects so custom auth headers
+        // (e.g. X-Api-Key / X-Goog-Api-Key) are never leaked to another origin.
+        if initial.is_some_and(|orig| !is_same_origin(orig, attempt.url())) {
+            return attempt.stop();
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(45))
+        .user_agent(format!("Waystone/{WAYSTONE_RELEASE_VERSION}"))
+        .build()
+        .unwrap_or_default()
+}
 
 /// One selectable option from an MCP form elicitation challenge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +347,7 @@ struct CircuitState {
 /// per-endpoint init locks, bounded retries, circuit breaker, and `2026-07-28` form elicitation.
 pub struct HttpMcpClient {
     http: reqwest::Client,
+    http_allow_private: reqwest::Client,
     next_id: AtomicU64,
     sessions: AsyncMutex<HashMap<String, CachedSession>>,
     init_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -267,15 +362,9 @@ impl Default for HttpMcpClient {
 
 impl HttpMcpClient {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .timeout(Duration::from_secs(45))
-            .user_agent(format!("Waystone/{WAYSTONE_RELEASE_VERSION}"))
-            .build()
-            .unwrap_or_default();
         Self {
-            http,
+            http: build_http_client(false),
+            http_allow_private: build_http_client(true),
             next_id: AtomicU64::new(1),
             sessions: AsyncMutex::new(HashMap::new()),
             init_locks: AsyncMutex::new(HashMap::new()),
@@ -285,6 +374,63 @@ impl HttpMcpClient {
 
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    fn client_for(&self, allow_private: bool) -> &reqwest::Client {
+        if allow_private {
+            &self.http_allow_private
+        } else {
+            &self.http
+        }
+    }
+
+    /// Sends a request built by `make_req(client, target_url, include_auth)` and follows any
+    /// cross-origin 3xx redirects stopped by our custom `Policy` WITHOUT forwarding auth headers,
+    /// while validating every redirect hop against SSRF rules.
+    async fn send_with_safe_redirects<F>(
+        &self,
+        initial_url: &str,
+        allow_private: bool,
+        make_req: F,
+    ) -> std::result::Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(&reqwest::Client, &str, bool) -> reqwest::RequestBuilder,
+    {
+        let client = self.client_for(allow_private);
+        let initial_parsed = url::Url::parse(initial_url).ok();
+        let mut current_url = initial_url.to_string();
+        let mut include_auth = true;
+
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let resp = make_req(client, &current_url, include_auth).send().await?;
+            if !resp.status().is_redirection() || hop == MAX_REDIRECT_HOPS {
+                return Ok(resp);
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(resp);
+            };
+            let base = url::Url::parse(&current_url).ok();
+            let next_url = match base.and_then(|b| b.join(loc).ok()) {
+                Some(u) => u,
+                None => return Ok(resp),
+            };
+            if validate_redirect_target(initial_parsed.as_ref(), &next_url, allow_private).is_err()
+            {
+                return Ok(resp);
+            }
+            if initial_parsed
+                .as_ref()
+                .is_some_and(|orig| !is_same_origin(orig, &next_url))
+            {
+                include_auth = false;
+            }
+            current_url = next_url.to_string();
+        }
+        unreachable!()
     }
 
     fn apply_auth(
@@ -318,7 +464,12 @@ impl HttpMcpClient {
         format!("{:x}", h.finalize())
     }
 
-    async fn get_or_init_session(&self, url: &str, auth: Option<&HttpAuth>) -> Option<String> {
+    async fn get_or_init_session(
+        &self,
+        url: &str,
+        auth: Option<&HttpAuth>,
+        allow_private: bool,
+    ) -> Option<String> {
         let key = Self::session_key(url, auth);
         {
             let mut guard = self.sessions.lock().await;
@@ -350,7 +501,7 @@ impl HttpMcpClient {
                 }
             }
         }
-        let sid = self.initialize(url, auth).await.ok().flatten();
+        let sid = self.initialize(url, auth, allow_private).await.ok().flatten();
         if let Some(ref s) = sid {
             let mut guard = self.sessions.lock().await;
             if guard.len() >= MAX_SESSIONS {
@@ -397,6 +548,17 @@ impl HttpMcpClient {
         auth: Option<&HttpAuth>,
         accept_language: Option<&str>,
     ) -> Result<Vec<McpToolDef>> {
+        self.list_tools_with_options(url, auth, accept_language, false)
+            .await
+    }
+
+    pub async fn list_tools_with_options(
+        &self,
+        url: &str,
+        auth: Option<&HttpAuth>,
+        accept_language: Option<&str>,
+        allow_private: bool,
+    ) -> Result<Vec<McpToolDef>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_LIST_TOOLS_PAGES {
@@ -413,6 +575,8 @@ impl HttpMcpClient {
                     Some(params),
                     true,
                     accept_language,
+                    true,
+                    allow_private,
                 )
                 .await?
             } else {
@@ -420,8 +584,17 @@ impl HttpMcpClient {
                     Some(ref c) => json!({ "cursor": c }),
                     None => json!({}),
                 };
-                self.rpc_with_session(url, auth, "tools/list", Some(params), false, accept_language)
-                    .await?
+                self.rpc_with_session(
+                    url,
+                    auth,
+                    "tools/list",
+                    Some(params),
+                    false,
+                    accept_language,
+                    true,
+                    allow_private,
+                )
+                .await?
             };
             let tools_val = res.get("tools").cloned().unwrap_or_else(|| json!([]));
             let page: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
@@ -478,6 +651,32 @@ impl HttpMcpClient {
         accept_language: Option<&str>,
         elicitation_policy: ElicitationPolicy,
     ) -> Result<McpCallToolResult> {
+        let is_read_only = crate::gateway::safety::is_read_only_safe_verb(tool_name);
+        self.call_tool_with_options(
+            url,
+            auth,
+            tool_name,
+            arguments,
+            accept_language,
+            elicitation_policy,
+            is_read_only,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_tool_with_options(
+        &self,
+        url: &str,
+        auth: Option<&HttpAuth>,
+        tool_name: &str,
+        arguments: Value,
+        accept_language: Option<&str>,
+        elicitation_policy: ElicitationPolicy,
+        is_read_only: bool,
+        allow_private: bool,
+    ) -> Result<McpCallToolResult> {
         let is_google_ws = is_google_workspace_mcp_url(url);
         let mut pending_response: Option<(String, String, String, String)> = None;
 
@@ -509,6 +708,8 @@ impl HttpMcpClient {
                     Some(params),
                     true,
                     accept_language,
+                    is_read_only,
+                    allow_private,
                 )
                 .await?
             } else {
@@ -519,6 +720,8 @@ impl HttpMcpClient {
                     Some(params),
                     use_v2026,
                     accept_language,
+                    is_read_only,
+                    allow_private,
                 )
                 .await?
             };
@@ -564,6 +767,7 @@ impl HttpMcpClient {
         anyhow::bail!("Tool call `{tool_name}` exceeded maximum elicitation round-trips")
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rpc_with_session(
         &self,
         url: &str,
@@ -572,8 +776,10 @@ impl HttpMcpClient {
         params: Option<Value>,
         stateless_v2026: bool,
         accept_language: Option<&str>,
+        can_retry_after_send: bool,
+        allow_private: bool,
     ) -> Result<Value> {
-        let session = self.get_or_init_session(url, auth).await;
+        let session = self.get_or_init_session(url, auth, allow_private).await;
         match self
             .rpc(
                 url,
@@ -583,29 +789,35 @@ impl HttpMcpClient {
                 params.clone(),
                 stateless_v2026,
                 accept_language,
+                can_retry_after_send,
+                allow_private,
             )
             .await
         {
             Ok(v) => Ok(v),
             Err(err) => {
                 let should_reinit = session.is_some()
-                    && err
-                        .downcast_ref::<TransportError>()
-                        .is_some_and(|te| {
-                            te.is_session_expired()
-                                || matches!(
-                                    te,
-                                    TransportError::HttpStatus {
-                                        status: 400 | 404,
-                                        ..
-                                    }
-                                )
-                        });
+                    && err.downcast_ref::<TransportError>().is_some_and(|te| {
+                        if te.is_session_expired() {
+                            return true;
+                        }
+                        match te {
+                            TransportError::HttpStatus { status: 404, body }
+                                if body.to_ascii_lowercase().contains("session") =>
+                            {
+                                true
+                            }
+                            TransportError::HttpStatus {
+                                status: 400 | 404, ..
+                            } if can_retry_after_send => true,
+                            _ => false,
+                        }
+                    });
                 if !should_reinit {
                     return Err(err);
                 }
                 self.invalidate_session(url, auth).await;
-                let fresh = self.get_or_init_session(url, auth).await;
+                let fresh = self.get_or_init_session(url, auth, allow_private).await;
                 self.rpc(
                     url,
                     auth,
@@ -614,13 +826,20 @@ impl HttpMcpClient {
                     params,
                     stateless_v2026,
                     accept_language,
+                    can_retry_after_send,
+                    allow_private,
                 )
                 .await
             }
         }
     }
 
-    async fn initialize(&self, url: &str, auth: Option<&HttpAuth>) -> Result<Option<String>> {
+    async fn initialize(
+        &self,
+        url: &str,
+        auth: Option<&HttpAuth>,
+        allow_private: bool,
+    ) -> Result<Option<String>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
@@ -634,15 +853,18 @@ impl HttpMcpClient {
                 "clientInfo": { "name": "Waystone", "version": WAYSTONE_RELEASE_VERSION }
             })),
         };
-        let builder = Self::apply_auth(
-            self.http
-                .post(url)
-                .header("Accept", "application/json, text/event-stream")
-                .header("Mcp-Method", "initialize")
-                .json(&req),
-            auth,
-        );
-        let resp = builder.send().await?;
+        let resp = self
+            .send_with_safe_redirects(url, allow_private, |client, target, send_auth| {
+                Self::apply_auth(
+                    client
+                        .post(target)
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Mcp-Method", "initialize")
+                        .json(&req),
+                    if send_auth { auth } else { None },
+                )
+            })
+            .await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             let www_auth = resp
                 .headers()
@@ -670,18 +892,23 @@ impl HttpMcpClient {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        let mut notif_builder = Self::apply_auth(
-            self.http
-                .post(url)
-                .header("Accept", "application/json, text/event-stream")
-                .header("Mcp-Method", "notifications/initialized")
-                .json(&notif),
-            auth,
-        );
-        if let Some(ref sid) = session_id {
-            notif_builder = notif_builder.header("Mcp-Session-Id", sid);
-        }
-        let _ = notif_builder.send().await;
+        let sid_clone = session_id.clone();
+        let _ = self
+            .send_with_safe_redirects(url, allow_private, |client, target, send_auth| {
+                let mut b = Self::apply_auth(
+                    client
+                        .post(target)
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Mcp-Method", "notifications/initialized")
+                        .json(&notif),
+                    if send_auth { auth } else { None },
+                );
+                if let Some(ref sid) = sid_clone {
+                    b = b.header("Mcp-Session-Id", sid);
+                }
+                b
+            })
+            .await;
 
         Ok(session_id)
     }
@@ -729,6 +956,8 @@ impl HttpMcpClient {
         params: Option<Value>,
         stateless_v2026: bool,
         accept_language: Option<&str>,
+        can_retry_after_send: bool,
+        allow_private: bool,
     ) -> Result<Value> {
         self.check_circuit(url).await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -738,33 +967,40 @@ impl HttpMcpClient {
             method: method.into(),
             params,
         };
+        let routing_headers = mcp_routing_headers(method, req.params.as_ref());
 
         let max_attempts = if method == "tools/list" { 3 } else { 2 };
         for attempt in 1..=max_attempts {
-            let mut builder = Self::apply_auth(
-                self.http
-                    .post(url)
-                    .header("Accept", "application/json, text/event-stream")
-                    .json(&req),
-                auth,
-            );
-            for (name, value) in mcp_routing_headers(method, req.params.as_ref()) {
-                builder = builder.header(name, value);
-            }
-            if stateless_v2026 {
-                builder = builder.header("MCP-Protocol-Version", MCP_PROTOCOL_V2026);
-            }
-            if let Some(lang) = accept_language {
-                builder = builder.header("Accept-Language", lang);
-            }
-            if let Some(sid) = session_id {
-                builder = builder.header("Mcp-Session-Id", sid);
-            }
-
-            let resp = match builder.send().await {
+            let resp = match self
+                .send_with_safe_redirects(url, allow_private, |client, target, send_auth| {
+                    let mut builder = Self::apply_auth(
+                        client
+                            .post(target)
+                            .header("Accept", "application/json, text/event-stream")
+                            .json(&req),
+                        if send_auth { auth } else { None },
+                    );
+                    for (name, value) in &routing_headers {
+                        builder = builder.header(*name, value.as_str());
+                    }
+                    if stateless_v2026 {
+                        builder = builder.header("MCP-Protocol-Version", MCP_PROTOCOL_V2026);
+                    }
+                    if let Some(lang) = accept_language {
+                        builder = builder.header("Accept-Language", lang);
+                    }
+                    if let Some(sid) = session_id {
+                        builder = builder.header("Mcp-Session-Id", sid);
+                    }
+                    builder
+                })
+                .await
+            {
                 Ok(r) => r,
                 Err(err) => {
-                    if attempt < max_attempts && (err.is_connect() || err.is_timeout()) {
+                    let retryable_err =
+                        err.is_connect() || (can_retry_after_send && err.is_timeout());
+                    if attempt < max_attempts && retryable_err {
                         tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
                         continue;
                     }
@@ -787,13 +1023,16 @@ impl HttpMcpClient {
                     message: "OAuth login required".into(),
                 }));
             }
-            if matches!(status.as_u16(), 429 | 502..=504) && attempt < max_attempts {
+            if can_retry_after_send
+                && matches!(status.as_u16(), 429 | 502..=504)
+                && attempt < max_attempts
+            {
                 let delay_ms = resp
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|s| (s * 1000).min(5000))
+                    .map(|s| s.saturating_mul(1000).min(5000))
                     .unwrap_or(250 * attempt as u64);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 continue;
@@ -856,26 +1095,37 @@ fn parse_sse_json_rpc_for_id(sse: &str, expected_id: Option<u64>) -> Result<Json
     let mut data_lines: Vec<String> = Vec::new();
     let mut last_resp: Option<JsonRpcResponse> = None;
 
-    let flush_event = |lines: &mut Vec<String>, last: &mut Option<JsonRpcResponse>| -> Option<JsonRpcResponse> {
-        if lines.is_empty() {
-            return None;
-        }
-        let joined = lines.join("\n");
-        lines.clear();
-        let trimmed = joined.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
-            return None;
-        }
-        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
-            if let Some(eid) = expected_id {
-                if parsed.id.as_ref().and_then(|v| v.as_u64()) == Some(eid) {
-                    return Some(parsed);
+    let flush_event =
+        |lines: &mut Vec<String>, last: &mut Option<JsonRpcResponse>| -> Option<JsonRpcResponse> {
+            if lines.is_empty() {
+                return None;
+            }
+            let joined = lines.join("\n");
+            lines.clear();
+            let trimmed = joined.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                return None;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                let has_result_or_error = val.get("result").is_some() || val.get("error").is_some();
+                if val.get("method").is_some() && !has_result_or_error {
+                    return None;
+                }
+                if !has_result_or_error {
+                    return None;
+                }
+                if let Ok(parsed) = serde_json::from_value::<JsonRpcResponse>(val) {
+                    if let Some(eid) = expected_id {
+                        if parsed.id.as_ref().and_then(|v| v.as_u64()) == Some(eid) {
+                            return Some(parsed);
+                        }
+                    } else {
+                        *last = Some(parsed);
+                    }
                 }
             }
-            *last = Some(parsed);
-        }
-        None
-    };
+            None
+        };
 
     for line in sse.lines() {
         let trimmed = line.trim_end_matches('\r');
@@ -886,11 +1136,14 @@ fn parse_sse_json_rpc_for_id(sse: &str, expected_id: Option<u64>) -> Result<Json
             continue;
         }
         if let Some(data) = trimmed.strip_prefix("data:") {
-            data_lines.push(data.trim_start().to_string());
+            data_lines.push(data.strip_prefix(' ').unwrap_or(data).to_string());
         }
     }
     if let Some(matched) = flush_event(&mut data_lines, &mut last_resp) {
         return Ok(matched);
+    }
+    if let Some(eid) = expected_id {
+        anyhow::bail!("No matching JSON-RPC response for id {eid} found in SSE stream");
     }
     last_resp.context("No JSON-RPC payload found in SSE stream")
 }
@@ -1349,5 +1602,149 @@ mod tests {
         assert!(!res.is_error);
         assert_eq!(res.content[0].text.as_deref(), Some("ok"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn sse_parser_ignores_notifications_enforces_expected_id_and_preserves_extra_spaces() {
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"wrong\":true}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"text\":\"ok\"}}\n\n";
+        let resp = parse_sse_json_rpc_for_id(sse, Some(7)).unwrap();
+        assert_eq!(resp.id, Some(json!(7)));
+        assert_eq!(resp.result.unwrap()["text"], "ok");
+
+        // Missing expected id must error instead of returning a notification or mismatched response
+        let only_notif = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+        assert!(parse_sse_json_rpc_for_id(only_notif, Some(7)).is_err());
+        assert!(parse_sse_json_rpc_for_id(sse, Some(42)).is_err());
+
+        // Strip at most one leading space after `data:`
+        let multi_line = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\ndata:   \"  spaced\"}\n\n";
+        let resp2 = parse_sse_json_rpc_for_id(multi_line, Some(1)).unwrap();
+        assert_eq!(resp2.result.unwrap(), "  spaced");
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_custom_auth_headers_and_blocks_private_targets() {
+        // Policy unit checks for private/SSRF redirect blocking
+        let public = url::Url::parse("https://api.example.com/mcp").unwrap();
+        let metadata = url::Url::parse("http://169.254.169.254/latest").unwrap();
+        let loopback = url::Url::parse("http://127.0.0.1:8080/admin").unwrap();
+        assert!(validate_redirect_target(Some(&public), &metadata, false).is_err());
+        assert!(validate_redirect_target(Some(&public), &loopback, false).is_err());
+
+        // Cross-origin redirect between two localhost ports must NOT forward custom auth header
+        let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaked_srv = Arc::clone(&leaked);
+        let target_app = Router::new().route(
+            "/dest",
+            post(move |headers: HeaderMap, Json(req): Json<Value>| {
+                let leaked_srv = Arc::clone(&leaked_srv);
+                async move {
+                    if headers.contains_key("x-api-key") || headers.contains_key("authorization") {
+                        leaked_srv.store(true, Ordering::SeqCst);
+                    }
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": [] }
+                    }))
+                }
+            }),
+        );
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+
+        let redirect_url = format!("http://{target_addr}/dest");
+        let origin_app = Router::new().route(
+            "/mcp",
+            post(move || {
+                let loc = redirect_url.clone();
+                async move {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, loc)],
+                    )
+                }
+            }),
+        );
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(origin_listener, origin_app).await;
+        });
+
+        let client = HttpMcpClient::new();
+        let auth = HttpAuth::Header {
+            name: "X-Api-Key".into(),
+            value: "super-secret".into(),
+        };
+        let tools = client
+            .list_tools(&format!("http://{origin_addr}/mcp"), Some(&auth))
+            .await
+            .unwrap();
+        assert!(tools.is_empty());
+        assert!(
+            !leaked.load(Ordering::SeqCst),
+            "custom auth header must not be forwarded across cross-origin redirect"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutating_http_tool_call_does_not_retry_on_503() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(req): Json<Value>| {
+                let hits_srv = Arc::clone(&hits_srv);
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "initialize" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                        }))
+                        .into_response(),
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        "tools/call" => {
+                            hits_srv.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::SERVICE_UNAVAILABLE, "upstream overloaded").into_response()
+                        }
+                        _ => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpMcpClient::new();
+        let err = client
+            .call_tool_with_options(
+                &format!("http://{addr}/mcp"),
+                None,
+                "delete_item",
+                json!({}),
+                None,
+                ElicitationPolicy::Deny,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("503"));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "mutating tools/call must not auto-retry on 503"
+        );
     }
 }

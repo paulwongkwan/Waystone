@@ -19,6 +19,16 @@ case "$RAW_ARCH" in
     exit 1
     ;;
 esac
+HOST_RAW_ARCH="$(uname -m)"
+case "$HOST_RAW_ARCH" in
+  x86_64|amd64) HOST_ARCH="x86_64" ;;
+  aarch64|arm64) HOST_ARCH="aarch64" ;;
+  *) HOST_ARCH="$HOST_RAW_ARCH" ;;
+esac
+if [[ "$ARCH_NAME" != "$HOST_ARCH" ]]; then
+  echo "Error: requested Linux architecture '$ARCH_NAME' does not match host architecture '$HOST_ARCH' (native build only)." >&2
+  exit 1
+fi
 # Debian versions treat '-' as revision separator; use '~' for prereleases so 0.1.0~beta.9 < 0.1.0
 DEB_VERSION="${VERSION//-/\~}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

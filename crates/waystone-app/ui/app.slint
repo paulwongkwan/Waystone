@@ -380,21 +380,44 @@ export component WaystoneWindow inherits Window {
         height: 100%;
         key-pressed(event) => {
             if (event.modifiers.control) {
-                if (event.text == "1") { root.active-tab = 4; return accept; }
-                if (event.text == "2") { root.active-tab = 2; return accept; }
+                if (event.text == "1") {
+                    if (root.show-plugin-config) { root.show-plugin-config = false; root.plugin-config-drawer-closed(); }
+                    root.show-plugin-tools = false;
+                    root.active-tab = 4;
+                    return accept;
+                }
+                if (event.text == "2") {
+                    if (root.show-plugin-config) { root.show-plugin-config = false; root.plugin-config-drawer-closed(); }
+                    root.show-plugin-tools = false;
+                    root.active-tab = 2;
+                    return accept;
+                }
                 if (event.text == "3") { root.active-tab = 0; return accept; }
                 if (event.text == "4") { root.active-tab = 1; return accept; }
-                if (event.text == "5") { root.active-tab = 3; return accept; }
-                if (event.text == "6") { root.active-tab = 5; return accept; }
+                if (event.text == "5") {
+                    if (root.show-plugin-config) { root.show-plugin-config = false; root.plugin-config-drawer-closed(); }
+                    root.show-plugin-tools = false;
+                    root.active-tab = 3;
+                    return accept;
+                }
+                if (event.text == "6") {
+                    if (root.show-plugin-config) { root.show-plugin-config = false; root.plugin-config-drawer-closed(); }
+                    root.show-plugin-tools = false;
+                    root.active-tab = 5;
+                    return accept;
+                }
             }
             if (event.text == Key.Escape) {
-                if (root.show-plugin-config) { root.show-plugin-config = false; return accept; }
+                if (root.show-plugin-config) {
+                    root.show-plugin-config = false;
+                    root.plugin-config-drawer-closed();
+                    return accept;
+                }
                 if (root.show-plugin-tools) { root.show-plugin-tools = false; return accept; }
                 if (root.confirm-visible) { root.confirm-visible = false; return accept; }
             }
             return reject;
         }
-    }
 
     HorizontalLayout {
         x: 0px;
@@ -466,7 +489,10 @@ export component WaystoneWindow inherits Window {
                     active: root.active-tab == 4;
                     is-dark: root.is-dark;
                     clicked => {
-                        root.show-plugin-config = false;
+                        if (root.show-plugin-config) {
+                            root.show-plugin-config = false;
+                            root.plugin-config-drawer-closed();
+                        }
                         root.show-plugin-tools = false;
                         root.active-tab = 4;
                         root.refresh-all();
@@ -478,7 +504,10 @@ export component WaystoneWindow inherits Window {
                     active: root.active-tab == 2;
                     is-dark: root.is-dark;
                     clicked => {
-                        root.show-plugin-config = false;
+                        if (root.show-plugin-config) {
+                            root.show-plugin-config = false;
+                            root.plugin-config-drawer-closed();
+                        }
                         root.show-plugin-tools = false;
                         root.active-tab = 2;
                         root.rescan-agents();
@@ -504,7 +533,10 @@ export component WaystoneWindow inherits Window {
                     active: root.active-tab == 3;
                     is-dark: root.is-dark;
                     clicked => {
-                        root.show-plugin-config = false;
+                        if (root.show-plugin-config) {
+                            root.show-plugin-config = false;
+                            root.plugin-config-drawer-closed();
+                        }
                         root.show-plugin-tools = false;
                         root.skills-visited = true;
                         root.active-tab = 3;
@@ -516,7 +548,10 @@ export component WaystoneWindow inherits Window {
                     active: root.active-tab == 5;
                     is-dark: root.is-dark;
                     clicked => {
-                        root.show-plugin-config = false;
+                        if (root.show-plugin-config) {
+                            root.show-plugin-config = false;
+                            root.plugin-config-drawer-closed();
+                        }
                         root.show-plugin-tools = false;
                         root.active-tab = 5;
                         root.settings-opened();
@@ -535,7 +570,7 @@ export component WaystoneWindow inherits Window {
                         padding: 9px;
                         spacing: 4px;
                         Text {
-                            text: (Tr.zh-hk ? "發現新版本 v" : "Update Available: v") + root.update-latest-version;
+                            text: (Tr.zh-hk ? "發現新版本 " : "Update Available: ") + root.update-latest-version;
                             font-size: 11px;
                             font-weight: 700;
                             color: root.info-fg;
@@ -667,7 +702,7 @@ export component WaystoneWindow inherits Window {
                                 min-width: 0px;
                                 spacing: 2px;
                                 Text {
-                                    text: (Tr.zh-hk ? "新版本可用：v" : "New release available: v") + root.update-latest-version;
+                                    text: (Tr.zh-hk ? "新版本可用：" : "New release available: ") + root.update-latest-version;
                                     font-size: 12.5px;
                                     font-weight: 700;
                                     color: root.info-fg;
@@ -1167,6 +1202,7 @@ export component WaystoneWindow inherits Window {
 
                             for p in root.plugins : PluginServerCard {
                                 p: p;
+                                window-width: root.width;
                                 is-my-catalog: false;
                                 card-bg: root.card-bg;
                                 card-alt-bg: root.card-alt-bg;
@@ -1282,6 +1318,7 @@ export component WaystoneWindow inherits Window {
 
                             for p in root.active-plugins : PluginServerCard {
                                 p: p;
+                                window-width: root.width;
                                 is-my-catalog: true;
                                 card-bg: root.card-bg;
                                 card-alt-bg: root.card-alt-bg;
@@ -1501,6 +1538,7 @@ export component WaystoneWindow inherits Window {
 
                             for agent in root.agents : AgentClientCard {
                                 agent: agent;
+                                window-width: root.width;
                                 is-dark: root.is-dark;
                                 guidance-skill-stub-tokens: root.guidance-skill-stub-tokens;
                                 guidance-rule-tokens: root.guidance-rule-tokens;
@@ -3266,12 +3304,20 @@ export component WaystoneWindow inherits Window {
                 }
             }
         }
+    }
 
-        ApprovalModal {
-            open: root.approval-modal-open;
-            is-dark: root.is-dark;
-            approval: root.pending-approval;
-            resolve(id, decision) => { root.resolve-approval(id, decision); }
-        }
+    // =========================================================================
+    // INTERACTIVE TOOL APPROVAL MODAL (top-level overlay sibling)
+    // =========================================================================
+    ApprovalModal {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        open: root.approval-modal-open;
+        is-dark: root.is-dark;
+        approval: root.pending-approval;
+        resolve(id, decision) => { root.resolve-approval(id, decision); }
+    }
     }
 }
