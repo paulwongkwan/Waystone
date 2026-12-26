@@ -647,6 +647,15 @@ mod tests {
             updated_at: std::time::Instant::now(),
         });
 
+        let headless_linux = cfg!(target_os = "linux")
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none();
+        let expected_code = if headless_linux {
+            Some("STATE_UNAVAILABLE")
+        } else {
+            Some("STALE")
+        };
+
         let r_sec = exec(
             "perform_secondary_action",
             json!({"app": "staleapp", "window_id": 54321, "element_id": "rt:stale.999", "action": "expand"}),
@@ -657,7 +666,7 @@ mod tests {
         assert!(r_sec.is_error);
         assert_eq!(
             r_sec.structured_content.as_ref().and_then(|v| v["code"].as_str()),
-            Some("STALE")
+            expected_code
         );
 
         let r_val = exec(
@@ -670,7 +679,7 @@ mod tests {
         assert!(r_val.is_error);
         assert_eq!(
             r_val.structured_content.as_ref().and_then(|v| v["code"].as_str()),
-            Some("STALE")
+            expected_code
         );
     }
 

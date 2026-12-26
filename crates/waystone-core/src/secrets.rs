@@ -504,9 +504,23 @@ fn load_or_create_key_file(vault_path: &Path) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn should_use_sandbox_key_file(vault_path: &Path) -> bool {
+    if cfg!(test)
+        || std::env::var_os("WAYSTONE_DATA_DIR").is_some()
+        || std::env::var_os("CI").is_some()
+    {
+        return true;
+    }
+    match crate::config::default_appdata_dir() {
+        Ok(dir) => dir.join("secrets.bin") != vault_path,
+        Err(_) => true,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn load_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
-    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    let use_sandbox_file = should_use_sandbox_key_file(vault_path);
     if !use_sandbox_file {
         const SERVICE: &str = "com.waystone.gateway";
         const ACCOUNT: &str = "vault-master-key";
@@ -529,7 +543,7 @@ fn load_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
 fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
     use rand::RngCore;
 
-    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    let use_sandbox_file = should_use_sandbox_key_file(vault_path);
     if !use_sandbox_file {
         const SERVICE: &str = "com.waystone.gateway";
         const ACCOUNT: &str = "vault-master-key";
@@ -584,7 +598,7 @@ fn encode_hex_key(key: &[u8; 32]) -> String {
 fn load_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
     use std::process::Command;
 
-    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    let use_sandbox_file = should_use_sandbox_key_file(vault_path);
     if use_sandbox_file || vault_path.with_extension("key").exists() {
         return load_key_file(vault_path)?
             .ok_or_else(|| anyhow::anyhow!("Secret vault key file not found"));
@@ -617,7 +631,7 @@ fn load_or_create_unix_key(vault_path: &Path) -> Result<[u8; 32]> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let use_sandbox_file = cfg!(test) || std::env::var_os("WAYSTONE_DATA_DIR").is_some();
+    let use_sandbox_file = should_use_sandbox_key_file(vault_path);
     if use_sandbox_file || vault_path.with_extension("key").exists() {
         return load_or_create_key_file(vault_path);
     }

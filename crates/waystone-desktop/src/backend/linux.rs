@@ -2877,3 +2877,52 @@ pub fn clipboard_op(
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ElementRecord, Rect};
+
+    #[test]
+    fn lookup_cached_linux_element_returns_stale_for_missing_element_id_without_index() {
+        let cached = crate::session::CachedAppState {
+            app_key: "staleapp".into(),
+            app_name: "staleapp".into(),
+            pid: 12345,
+            window_id: 54321,
+            window_bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            image_meta: None,
+            elements: std::sync::Arc::new(vec![ElementRecord {
+                index: 1,
+                element_id: "rt:1.2.3".into(),
+                runtime_id: vec![1, 2, 3],
+                automation_id: String::new(),
+                name: "Input".into(),
+                name_digest: crate::model::name_digest("Input"),
+                role: "Edit".into(),
+                class_name: String::new(),
+                value: None,
+                is_enabled: true,
+                is_focused: false,
+                is_password: false,
+                toggle_state: None,
+                native_hwnd: 0,
+                window_hwnd: 54321,
+                bounds: None,
+                actions: vec!["value".into()],
+            }]),
+            tree_hash: 0xabcd,
+            ax_valid: true,
+            process_start_time: None,
+            last_unverified_action_sig: None,
+            updated_at: std::time::Instant::now(),
+        };
+        let err = lookup_cached_linux_element(&cached, None, Some("rt:stale.999")).unwrap_err();
+        assert_eq!(err.code, crate::model::ErrorCode::Stale);
+    }
+}
