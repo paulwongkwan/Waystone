@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.1.0-beta.25}"
+VERSION="${1:-0.1.0-beta.26}"
 BASE_VER="${VERSION%%[-+]*}"
 if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+) ]]; then
   BUNDLE_NUM="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
