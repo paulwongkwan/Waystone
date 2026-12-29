@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v0.1.0--beta.29-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.29)
+[![Release](https://img.shields.io/badge/release-v1.0.0-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
@@ -18,6 +18,8 @@
 [![AI Clients](https://img.shields.io/badge/AI%20Clients-21%20Supported-0EA5E9?style=for-the-badge)](#-2-connect-your-ai-clients-clients-tab)
 [![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-6-skills-catalog-skills-tab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/prism6)
+[![PayPal](https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/wongkwan)
 
 </div>
 
@@ -247,21 +249,21 @@ flowchart LR
 
 ### Windows 10 / 11 (`x64` & `ARM64`)
 
-1. **Installer *(Recommended)***: Download **`Waystone-0.1.0-beta.29-x64-setup.exe`** (or **`Waystone-0.1.0-beta.29-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.29). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
-2. **Portable ZIP**: Download **`Waystone-0.1.0-beta.29-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+1. **Installer *(Recommended)***: Download **`Waystone-1.0.0-x64-setup.exe`** (or **`Waystone-1.0.0-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+2. **Portable ZIP**: Download **`Waystone-1.0.0-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
-1. **AppImage *(Universal)***: Download **`Waystone-0.1.0-beta.29-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.29), then run:
+1. **AppImage *(Universal)***: Download **`Waystone-1.0.0-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0), then run:
    ```bash
-   chmod +x Waystone-0.1.0-beta.29-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.29-linux-x86_64.AppImage
+   chmod +x Waystone-1.0.0-linux-x86_64.AppImage
+   ./Waystone-1.0.0-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.29-linux-amd64.deb
+   sudo apt install ./Waystone-1.0.0-linux-amd64.deb
    ```
-3. **Portable Tarball**: Download **`Waystone-0.1.0-beta.29-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+3. **Portable Tarball**: Download **`Waystone-1.0.0-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
 ### Build from Source (Windows & Linux; macOS community build)
 
@@ -274,14 +276,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.29" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.29" -Arch arm64
+.\scripts\build-installer.ps1 -Version "1.0.0" -Arch x64
+.\scripts\build-installer.ps1 -Version "1.0.0" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 or aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.29
+bash scripts/build-linux.sh 1.0.0
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*
@@ -355,8 +357,10 @@ For each detected client, choose **Streamable HTTP** (`http://127.0.0.1:18964/mc
 All **9 Google Workspace servers** (`/mcp/v1`) work out of the box via Waystone's PKCE OAuth relay and support **Stateless HTTP Form Elicitation (`2026-07-28`)** *(tokens stay encrypted locally — zero Client Secret required)*:
 
 1. Flip **Enable** on any Google Workspace server (or click **Sign in with Chrome**).
-2. Approve the requested permissions in Google Chrome *(if testing before full Google verification completes, click **Advanced → Go to Waystone (unsafe)**)*.
+2. Approve the requested permissions in Google Chrome — on the first sign-in, click **Advanced → Go to Waystone (unsafe)** to proceed.
 3. *(Optional BYO GCP Project)* Open **Accounts & Setup** to override with your own Google Cloud OAuth 2.0 Client ID & Client Secret (or paste `client_secret_*.json` directly — shared across all 9 Workspace servers).
+
+> **Note on Google OAuth Verification & 100-User Cap:** Waystone's default Google OAuth client is published **In Production** (so refresh tokens do not expire every 7 days) as an **unverified app** with Google's standard **100-user cap** for restricted scopes (Gmail, full Drive search, Chat history). Google requires an annual third-party **ADA-CASA security assessment (~$540+/year)** to lift the warning screen and 100-user cap — even for local open-source desktop apps. If the 100-user cap is reached (or you prefer your own quota), simply paste your own free Google Cloud OAuth Client ID/Secret in **Accounts & Setup** (tip: click **Publish App** in your personal Cloud Console so tokens don't expire every 7 days). Community donations via [Buy Me a Coffee](https://buymeacoffee.com/prism6) or [PayPal](https://paypal.me/wongkwan) help fund the annual ADA-CASA verification for everyone!
 
 ### 6. 📚 Skills Catalog (**Skills** Tab)
 
@@ -419,6 +423,24 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 - **Stdio server fails on first enable (`npx` / `uvx`)**: Ensure [Node.js 20+](https://nodejs.org/) or [`uv`](https://docs.astral.sh/uv/) is installed. Waystone isolates `npx` in a neutral working directory so stale home-folder `node_modules` packages (such as old `firebase-tools`) cannot shadow `@latest`, and on macOS it automatically searches Homebrew (`/opt/homebrew/bin`), `nvm`, `volta`, `asdf`, and `mise` shims. On Windows, if an interrupted `npx` install left a stale folder in `%LOCALAPPDATA%\npm-cache\_npx`, delete it and click **Refresh Tools**.
 - **Playwright opens no browser yet**: Enabling **Playwright** indexes tools (`browser_*`); Chromium only launches when an AI agent or Playground calls a browser tool.
 - **Port `18964` already in use**: Change the gateway port in **Settings** (or pass `--port <PORT>`).
+
+---
+
+## ☕ Support Waystone
+
+Waystone is free, local-first, and open source. If Waystone saves you time or tokens, consider supporting ongoing development, cross-platform releases, and funding Google's annual **ADA-CASA security verification (~$540+/year)** so everyone can enjoy unlimited, warning-free 1-click Google Workspace OAuth:
+
+<p align="center">
+  <a href="https://buymeacoffee.com/prism6"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-prism6-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+  &nbsp;
+  <a href="https://paypal.me/wongkwan"><img src="https://img.shields.io/badge/PayPal-paypal.me%2Fwongkwan-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="PayPal" /></a>
+</p>
+
+<p align="center">
+  <a href="https://paypal.me/wongkwan"><img src="assets/paypal-qr.png" alt="PayPal QR Code — paypal.me/wongkwan" width="180" /></a>
+  <br />
+  <sub>Scan to donate via PayPal (<code>paypal.me/wongkwan</code>)</sub>
+</p>
 
 ---
 

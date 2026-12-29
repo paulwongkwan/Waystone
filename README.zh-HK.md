@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v0.1.0--beta.29-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.29)
+[![發佈版本](https://img.shields.io/badge/發佈-v1.0.0-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
@@ -18,6 +18,8 @@
 [![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2021%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
 [![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-6-技能目錄技能庫分頁)
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/prism6)
+[![PayPal](https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/wongkwan)
 
 </div>
 
@@ -247,21 +249,21 @@ flowchart LR
 
 ### Windows 10 / 11（`x64` 與 `ARM64`）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.29) 下載 **`Waystone-0.1.0-beta.29-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-0.1.0-beta.29-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-0.1.0-beta.29-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0) 下載 **`Waystone-1.0.0-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-1.0.0-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+2. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.0-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
-1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v0.1.0-beta.29) 下載 **`Waystone-0.1.0-beta.29-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0) 下載 **`Waystone-1.0.0-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
    ```bash
-   chmod +x Waystone-0.1.0-beta.29-linux-x86_64.AppImage
-   ./Waystone-0.1.0-beta.29-linux-x86_64.AppImage
+   chmod +x Waystone-1.0.0-linux-x86_64.AppImage
+   ./Waystone-1.0.0-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-0.1.0-beta.29-linux-amd64.deb
+   sudo apt install ./Waystone-1.0.0-linux-amd64.deb
    ```
-3. **免安裝壓縮檔**：下載 **`Waystone-0.1.0-beta.29-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+3. **免安裝壓縮檔**：下載 **`Waystone-1.0.0-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
 ### 從原始碼建置（Windows 與 Linux；macOS 可自行從原始碼建置）
 
@@ -274,14 +276,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.29" -Arch x64
-.\scripts\build-installer.ps1 -Version "0.1.0-beta.29" -Arch arm64
+.\scripts\build-installer.ps1 -Version "1.0.0" -Arch x64
+.\scripts\build-installer.ps1 -Version "1.0.0" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 或 aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 0.1.0-beta.29
+bash scripts/build-linux.sh 1.0.0
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*
@@ -354,8 +356,10 @@ Waystone 會自動掃描以下 **21 款** Windows / macOS 用戶端設定檔位�
 所有 **9 個 Google Workspace 伺服器**（`/mcp/v1`）已預設透過 Waystone 的 PKCE OAuth 中繼服務實現開箱即用，並支援 **無狀態 HTTP 表單授權（`2026-07-28`）** *（Token 僅加密儲存於本機，毋須填寫 Client Secret）*：
 
 1. 點擊任一 Google Workspace 伺服器的 **啟用**（或按 **使用 Chrome 登入**）。
-2. 於 Chrome 確認授權權限 *（若在完整 Google 應用程式審查通過前使用測試模式，請點「進階 → 前往 Waystone（不安全）」繼續）*。
+2. 於 Chrome 確認授權權限 — 首次登入時點擊「**進階 → 前往 Waystone（不安全）**」即可繼續。
 3. *（選用自訂 GCP 專案）* 開啟 **帳戶與設定** 即可覆寫為你自己的 Google Cloud OAuth 2.0 Client ID 與 Client Secret（或直接貼上 `client_secret_*.json`，9 個 Workspace 伺服器共用）。
+
+> **關於 Google OAuth 驗證與 100 位使用者上限：** Waystone 預設的 Google OAuth 用戶端已發佈至 **正式版（In Production）**（Token 不會每 7 天過期），目前屬於**未驗證應用程式**，受 Google 受限權限範圍（Gmail、完整 Drive 搜尋、Chat 訊息紀錄）的 **100 位使用者上限**限制。Google 規定所有使用受限權限的公開應用程式（即使是本機開源桌面應用）每年必須支付第三方 **ADA-CASA 安全審核費用（約 US$540+/年）**。如已達 100 人上限或希望使用個人配額，只需在 **帳戶與設定** 填入自己免費建立的 Google Cloud OAuth Client ID／Secret 即可（小貼士：在你的個人 Cloud Console 點擊「發佈應用程式」，Token 就不會每 7 天過期）。透過 [Buy Me a Coffee](https://buymeacoffee.com/prism6) 或 [PayPal](https://paypal.me/wongkwan) 贊助將用於支付每年的 ADA-CASA 審核費用，讓所有用戶享有免警告、無人數上限的一鍵 Google Workspace 登入！
 
 ### 6. 📚 技能目錄（**技能庫** 分頁）
 
@@ -418,6 +422,24 @@ Waystone 會自動掃描以下 **21 款** Windows / macOS 用戶端設定檔位�
 - **首次啟用 stdio 伺服器（`npx` / `uvx`）失敗**：請確認已安裝 [Node.js 20+](https://nodejs.org/) 或 [`uv`](https://docs.astral.sh/uv/)。Waystone 會於獨立中性工作目錄啟動 `npx`，避免使用者家目錄的舊版 `node_modules`（例如舊版 `firebase-tools`）遮蔽 `@latest`；macOS 版即使由 Finder 啟動亦會自動搜尋 Homebrew（`/opt/homebrew/bin`）、`nvm`、`volta`、`asdf` 與 `mise` 路徑；Windows 若先前中斷下載導致 `%LOCALAPPDATA%\npm-cache\_npx` 殘留損壞快取，刪除後按 **重新整理工具** 即可。
 - **啟用 Playwright 後未立即開啟瀏覽器**：屬正常現象。啟用時只會註冊 `browser_*` 工具，實際瀏覽器只在 AI 代理或測試場呼叫工具時啟動。
 - **連接埠 `18964` 已被佔用**：於 **設定** 頁面修改連接埠，或使用 `waystone --port <PORT>` 啟動。
+
+---
+
+## ☕ 贊助與支持 Waystone
+
+Waystone 是免費、本機優先的開源專案。如果 Waystone 幫你節省了時間與 Token，歡迎贊助支持持續開發、跨平台發佈，並協助籌措 Google 每年的 **ADA-CASA 安全驗證費用（約 US$540+/年）**，讓所有使用者都能享有免警告、無上限的一鍵 Google Workspace OAuth 體驗：
+
+<p align="center">
+  <a href="https://buymeacoffee.com/prism6"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-prism6-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+  &nbsp;
+  <a href="https://paypal.me/wongkwan"><img src="https://img.shields.io/badge/PayPal-paypal.me%2Fwongkwan-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="PayPal" /></a>
+</p>
+
+<p align="center">
+  <a href="https://paypal.me/wongkwan"><img src="assets/paypal-qr.png" alt="PayPal 二維碼 — paypal.me/wongkwan" width="180" /></a>
+  <br />
+  <sub>掃描二維碼透過 PayPal 贊助（<code>paypal.me/wongkwan</code>）</sub>
+</p>
 
 ---
 
