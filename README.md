@@ -17,7 +17,7 @@
 [![Desktop Pilot](https://img.shields.io/badge/Computer%20Use-Desktop%20Pilot%20(25%20Tools)-EC4899?style=for-the-badge)](#-desktop-pilot--built-in-computer-use)
 [![AI Clients](https://img.shields.io/badge/AI%20Clients-21%20Supported-0EA5E9?style=for-the-badge)](#-2-connect-your-ai-clients-clients-tab)
 [![External Skills](https://img.shields.io/badge/Skills-36%20External%20Playbooks-8B5CF6?style=for-the-badge)](#-6-skills-catalog-skills-tab)
-[![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/prism6)
 [![PayPal](https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/wongkwan)
 
@@ -446,4 +446,4 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 
 ## 📄 License
 
-MIT — see [Cargo.toml](Cargo.toml).
+MIT — see [LICENSE](LICENSE).

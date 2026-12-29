@@ -17,7 +17,7 @@
 [![Desktop Pilot](https://img.shields.io/badge/電腦操作-Desktop%20Pilot%20(25%20項工具)-EC4899?style=for-the-badge)](#-desktop-pilot--內置原生電腦操作computer-use)
 [![AI 用戶端](https://img.shields.io/badge/AI%20用戶端-支援%2021%20款-0EA5E9?style=for-the-badge)](#-2-連接-ai-用戶端ai-用戶端-分頁)
 [![外部官方技能](https://img.shields.io/badge/技能庫-36%20項外部官方技能-8B5CF6?style=for-the-badge)](#-6-技能目錄技能庫分頁)
-[![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](Cargo.toml)
+[![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/prism6)
 [![PayPal](https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/wongkwan)
 
@@ -445,4 +445,4 @@ Waystone 會自動掃描以下 **21 款** Windows / macOS 用戶端設定檔位�
 
 ## 📄 授權條款
 
-MIT — 詳見 [Cargo.toml](Cargo.toml)。
+MIT — 詳見 [LICENSE](LICENSE)。
