@@ -1,7 +1,7 @@
 # Created with Waystone v1.0.0 release metadata
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 
-PackageIdentifier: paulwongkwan.Waystone
+PackageIdentifier: prism6.Waystone
 PackageVersion: 1.0.0
 InstallerType: inno
 Scope: user

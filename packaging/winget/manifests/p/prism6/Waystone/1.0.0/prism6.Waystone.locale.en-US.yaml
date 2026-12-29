@@ -1,13 +1,13 @@
 # Created with Waystone v1.0.0 release metadata
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
-PackageIdentifier: paulwongkwan.Waystone
+PackageIdentifier: prism6.Waystone
 PackageVersion: 1.0.0
 PackageLocale: en-US
-Publisher: Paul Wong Kwan
-PublisherUrl: https://github.com/paulwongkwan
+Publisher: prism6
+PublisherUrl: https://github.com/paulwongkwan/Waystone
 PublisherSupportUrl: https://github.com/paulwongkwan/Waystone/issues
-Author: Paul Wong Kwan
+Author: prism6
 PackageName: Waystone
 PackageUrl: https://github.com/paulwongkwan/Waystone
 License: MIT

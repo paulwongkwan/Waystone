@@ -273,7 +273,7 @@ flowchart LR
    scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
    ```
 3. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.0-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
-4. **WinGet**：*官方清單已提交審核（[microsoft/winget-pkgs#520955](https://github.com/microsoft/winget-pkgs/pull/520955)）— 合併後即可透過 `winget install paulwongkwan.Waystone` 安裝。*
+4. **WinGet**：*官方清單已提交審核（[microsoft/winget-pkgs#521102](https://github.com/microsoft/winget-pkgs/pull/521102)）— 合併後即可透過 `winget install waystone`（或 `winget install prism6.Waystone`）安裝。*
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 

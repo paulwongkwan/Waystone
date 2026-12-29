@@ -273,7 +273,7 @@ flowchart LR
    scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
    ```
 3. **Portable ZIP**: Download **`Waystone-1.0.0-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
-4. **WinGet**: *Official manifest submitted ([microsoft/winget-pkgs#520955](https://github.com/microsoft/winget-pkgs/pull/520955)) — `winget install paulwongkwan.Waystone` will be available once merged.*
+4. **WinGet**: *Official manifest submitted ([microsoft/winget-pkgs#521102](https://github.com/microsoft/winget-pkgs/pull/521102)) — `winget install waystone` (or `winget install prism6.Waystone`) will be available once merged.*
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
