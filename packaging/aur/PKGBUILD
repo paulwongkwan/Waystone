@@ -1,0 +1,40 @@
+# Maintainer: Paul Wong Kwan <https://github.com/paulwongkwan>
+pkgname=waystone-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Native Rust MCP & Agent Skills Gateway with built-in Computer Use (Desktop Pilot)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/paulwongkwan/Waystone"
+license=('MIT')
+depends=('fontconfig' 'libxkbcommon' 'openssl')
+optdepends=(
+  'grim: fast Wayland screenshots on wlroots compositors (Sway, Hyprland, River)'
+  'ydotool: Wayland pointer and keyboard automation'
+  'wtype: Wayland virtual keyboard input on wlroots compositors'
+  'wl-clipboard: Wayland clipboard support'
+  'xclip: X11 clipboard support'
+  'tesseract: OCR fallback for Desktop Pilot'
+)
+provides=('waystone')
+conflicts=('waystone')
+source_x86_64=("${url}/releases/download/v${pkgver}/Waystone-${pkgver}-linux-x86_64.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/Waystone-${pkgver}-linux-aarch64.tar.gz")
+sha256sums_x86_64=('bc67655b703a851de03ad2a90d110616f548d3eb5b6cd4b9492b580e91b4c92d')
+sha256sums_aarch64=('300a661589905929b467855343d8a9622a54bc82c1cefe254c3b91880075718f')
+
+package() {
+  local bin_path
+  bin_path="$(find "${srcdir}" -maxdepth 2 -type f -name 'waystone' | head -n 1)"
+  install -Dm755 "${bin_path}" "${pkgdir}/usr/bin/waystone"
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/waystone.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Waystone
+GenericName=MCP Gateway & Skill Hub
+Comment=Slim, native cross-platform Skill & MCP Gateway
+Exec=waystone
+Icon=waystone
+Terminal=false
+Categories=Development;Utility;
+EOF
+}
