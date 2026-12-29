@@ -268,7 +268,12 @@ flowchart LR
 ### Windows 10 / 11（`x64` 與 `ARM64`）
 
 1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0) 下載 **`Waystone-1.0.0-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-1.0.0-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
-2. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.0-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+2. **Scoop**：
+   ```powershell
+   scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
+   ```
+3. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.0-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+4. **WinGet**：*官方清單已提交審核（[microsoft/winget-pkgs#520955](https://github.com/microsoft/winget-pkgs/pull/520955)）— 合併後即可透過 `winget install paulwongkwan.Waystone` 安裝。*
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
@@ -279,9 +284,14 @@ flowchart LR
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-1.0.0-linux-amd64.deb
+   sudo apt install ./Waystone-1.0.0-linux-amd64.deb   # ARM64 請改用 Waystone-1.0.0-linux-arm64.deb
    ```
-3. **免安裝壓縮檔**：下載 **`Waystone-1.0.0-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+3. **Arch Linux（`PKGBUILD`）**：
+   ```bash
+   curl -LO https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/aur/PKGBUILD
+   makepkg -si
+   ```
+4. **免安裝壓縮檔**：下載 **`Waystone-1.0.0-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
 ### 從原始碼建置（Windows 與 Linux；macOS 可自行從原始碼建置）
 

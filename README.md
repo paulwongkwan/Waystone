@@ -268,7 +268,12 @@ flowchart LR
 ### Windows 10 / 11 (`x64` & `ARM64`)
 
 1. **Installer *(Recommended)***: Download **`Waystone-1.0.0-x64-setup.exe`** (or **`Waystone-1.0.0-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
-2. **Portable ZIP**: Download **`Waystone-1.0.0-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+2. **Scoop**:
+   ```powershell
+   scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
+   ```
+3. **Portable ZIP**: Download **`Waystone-1.0.0-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+4. **WinGet**: *Official manifest submitted ([microsoft/winget-pkgs#520955](https://github.com/microsoft/winget-pkgs/pull/520955)) — `winget install paulwongkwan.Waystone` will be available once merged.*
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
@@ -279,9 +284,14 @@ flowchart LR
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-1.0.0-linux-amd64.deb
+   sudo apt install ./Waystone-1.0.0-linux-amd64.deb   # or Waystone-1.0.0-linux-arm64.deb on ARM64
    ```
-3. **Portable Tarball**: Download **`Waystone-1.0.0-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+3. **Arch Linux (`PKGBUILD`)**:
+   ```bash
+   curl -LO https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/aur/PKGBUILD
+   makepkg -si
+   ```
+4. **Portable Tarball**: Download **`Waystone-1.0.0-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
 ### Build from Source (Windows & Linux; macOS community build)
 
