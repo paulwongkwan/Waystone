@@ -27,6 +27,24 @@ Waystone 為 **Windows（`x64` 與 `ARM64`）** 與 **Linux（`x86_64` 與 `aarc
 
 ---
 
+## ☕ 贊助與支持 Waystone
+
+Waystone 是免費、本機優先的開源專案。如果 Waystone 幫你節省了時間與 Token，歡迎贊助支持持續開發、跨平台發佈，並協助籌措 Google 每年的 **ADA-CASA 安全驗證費用（約 US$540+/年）**，讓所有使用者都能享有免警告、無上限的一鍵 Google Workspace OAuth 體驗：
+
+<p align="center">
+  <a href="https://buymeacoffee.com/prism6"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-prism6-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+  &nbsp;
+  <a href="https://paypal.me/wongkwan"><img src="https://img.shields.io/badge/PayPal-paypal.me%2Fwongkwan-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="PayPal" /></a>
+</p>
+
+<p align="center">
+  <a href="https://paypal.me/wongkwan"><img src="assets/paypal-qr.png" alt="PayPal 二維碼 — paypal.me/wongkwan" width="180" /></a>
+  <br />
+  <sub>掃描二維碼透過 PayPal 贊助（<code>paypal.me/wongkwan</code>）</sub>
+</p>
+
+---
+
 ## 🤔 甚麼是 MCP Gateway？為甚麼你需要閘道？
 
 **MCP Gateway（MCP 閘道）** 是部署在本機的單一控制平面與探索代理，統一管理你所有的 MCP 伺服器與 Agent Skills。你毋須在每個 AI 編輯器重複設定相同的伺服器和權杖，只需讓 Claude Code、Claude Desktop、Cursor、VS Code、Windsurf、Gemini CLI、Antigravity、Codex CLI、Cline、Zed、OpenCode、Qwen Code、Copilot CLI、Roo Code、Kiro、Amp、LM Studio、Freebuff CLI、Freebuff Desktop、Hermes 與 Pi Agent 全部連向 **同一個端點**（`http://127.0.0.1:18964/mcp` 或 `waystone stdio`）。
@@ -422,24 +440,6 @@ Waystone 會自動掃描以下 **21 款** Windows / macOS 用戶端設定檔位�
 - **首次啟用 stdio 伺服器（`npx` / `uvx`）失敗**：請確認已安裝 [Node.js 20+](https://nodejs.org/) 或 [`uv`](https://docs.astral.sh/uv/)。Waystone 會於獨立中性工作目錄啟動 `npx`，避免使用者家目錄的舊版 `node_modules`（例如舊版 `firebase-tools`）遮蔽 `@latest`；macOS 版即使由 Finder 啟動亦會自動搜尋 Homebrew（`/opt/homebrew/bin`）、`nvm`、`volta`、`asdf` 與 `mise` 路徑；Windows 若先前中斷下載導致 `%LOCALAPPDATA%\npm-cache\_npx` 殘留損壞快取，刪除後按 **重新整理工具** 即可。
 - **啟用 Playwright 後未立即開啟瀏覽器**：屬正常現象。啟用時只會註冊 `browser_*` 工具，實際瀏覽器只在 AI 代理或測試場呼叫工具時啟動。
 - **連接埠 `18964` 已被佔用**：於 **設定** 頁面修改連接埠，或使用 `waystone --port <PORT>` 啟動。
-
----
-
-## ☕ 贊助與支持 Waystone
-
-Waystone 是免費、本機優先的開源專案。如果 Waystone 幫你節省了時間與 Token，歡迎贊助支持持續開發、跨平台發佈，並協助籌措 Google 每年的 **ADA-CASA 安全驗證費用（約 US$540+/年）**，讓所有使用者都能享有免警告、無上限的一鍵 Google Workspace OAuth 體驗：
-
-<p align="center">
-  <a href="https://buymeacoffee.com/prism6"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-prism6-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
-  &nbsp;
-  <a href="https://paypal.me/wongkwan"><img src="https://img.shields.io/badge/PayPal-paypal.me%2Fwongkwan-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="PayPal" /></a>
-</p>
-
-<p align="center">
-  <a href="https://paypal.me/wongkwan"><img src="assets/paypal-qr.png" alt="PayPal 二維碼 — paypal.me/wongkwan" width="180" /></a>
-  <br />
-  <sub>掃描二維碼透過 PayPal 贊助（<code>paypal.me/wongkwan</code>）</sub>
-</p>
 
 ---
 

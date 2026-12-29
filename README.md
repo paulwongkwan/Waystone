@@ -27,6 +27,24 @@ Waystone gives **Windows (`x64` & `ARM64`)** and **Linux (`x86_64` & `aarch64` A
 
 ---
 
+## ☕ Support Waystone
+
+Waystone is free, local-first, and open source. If Waystone saves you time or tokens, consider supporting ongoing development, cross-platform releases, and funding Google's annual **ADA-CASA security verification (~$540+/year)** so everyone can enjoy unlimited, warning-free 1-click Google Workspace OAuth:
+
+<p align="center">
+  <a href="https://buymeacoffee.com/prism6"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-prism6-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+  &nbsp;
+  <a href="https://paypal.me/wongkwan"><img src="https://img.shields.io/badge/PayPal-paypal.me%2Fwongkwan-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="PayPal" /></a>
+</p>
+
+<p align="center">
+  <a href="https://paypal.me/wongkwan"><img src="assets/paypal-qr.png" alt="PayPal QR Code — paypal.me/wongkwan" width="180" /></a>
+  <br />
+  <sub>Scan to donate via PayPal (<code>paypal.me/wongkwan</code>)</sub>
+</p>
+
+---
+
 ## 🤔 What is an MCP Gateway — and Why Do You Need One?
 
 An **MCP Gateway** is a single local proxy and control plane that sits between your AI clients (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Gemini CLI, Antigravity, Codex CLI, Cline, Zed, OpenCode, Qwen Code, Copilot CLI, Roo Code, Kiro, Amp, LM Studio, Freebuff CLI, Freebuff Desktop, Hermes, Pi Agent) and all of your MCP servers & Agent Skills. Instead of configuring every server separately inside every editor, every AI client connects to **one endpoint** (`http://127.0.0.1:18964/mcp` or `waystone stdio`).
@@ -423,24 +441,6 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 - **Stdio server fails on first enable (`npx` / `uvx`)**: Ensure [Node.js 20+](https://nodejs.org/) or [`uv`](https://docs.astral.sh/uv/) is installed. Waystone isolates `npx` in a neutral working directory so stale home-folder `node_modules` packages (such as old `firebase-tools`) cannot shadow `@latest`, and on macOS it automatically searches Homebrew (`/opt/homebrew/bin`), `nvm`, `volta`, `asdf`, and `mise` shims. On Windows, if an interrupted `npx` install left a stale folder in `%LOCALAPPDATA%\npm-cache\_npx`, delete it and click **Refresh Tools**.
 - **Playwright opens no browser yet**: Enabling **Playwright** indexes tools (`browser_*`); Chromium only launches when an AI agent or Playground calls a browser tool.
 - **Port `18964` already in use**: Change the gateway port in **Settings** (or pass `--port <PORT>`).
-
----
-
-## ☕ Support Waystone
-
-Waystone is free, local-first, and open source. If Waystone saves you time or tokens, consider supporting ongoing development, cross-platform releases, and funding Google's annual **ADA-CASA security verification (~$540+/year)** so everyone can enjoy unlimited, warning-free 1-click Google Workspace OAuth:
-
-<p align="center">
-  <a href="https://buymeacoffee.com/prism6"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-prism6-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
-  &nbsp;
-  <a href="https://paypal.me/wongkwan"><img src="https://img.shields.io/badge/PayPal-paypal.me%2Fwongkwan-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="PayPal" /></a>
-</p>
-
-<p align="center">
-  <a href="https://paypal.me/wongkwan"><img src="assets/paypal-qr.png" alt="PayPal QR Code — paypal.me/wongkwan" width="180" /></a>
-  <br />
-  <sub>Scan to donate via PayPal (<code>paypal.me/wongkwan</code>)</sub>
-</p>
 
 ---
 
