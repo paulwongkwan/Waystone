@@ -20,6 +20,8 @@ pub mod windows;
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod linux_events;
 
 #[derive(Debug, Clone)]
 pub struct DesktopConfig {
@@ -30,6 +32,7 @@ pub struct DesktopConfig {
     pub safety_mode: SafetyMode,
     pub verify_visual_patch: bool,
     pub skip_post_sleep: bool,
+    pub event_settle: bool,
     pub sensitive_app_denylist: Vec<String>,
     pub allowed_apps: Vec<String>,
     pub read_only: bool,
@@ -85,6 +88,7 @@ impl DesktopConfig {
         let read_only = env_flag_opt(env_map, "WAYSTONE_DESKTOP_READ_ONLY").unwrap_or(false);
         let delimit_untrusted_content = env_flag_opt(env_map, "WAYSTONE_DESKTOP_DELIMIT_UNTRUSTED")
             .unwrap_or(safety_mode.is_active());
+        let event_settle = env_flag_opt(env_map, "WAYSTONE_DESKTOP_EVENT_SETTLE").unwrap_or(true);
         let default_return_state = env_map
             .get("WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE")
             .cloned()
@@ -99,6 +103,7 @@ impl DesktopConfig {
             safety_mode,
             verify_visual_patch,
             skip_post_sleep: false,
+            event_settle,
             sensitive_app_denylist,
             allowed_apps,
             read_only,

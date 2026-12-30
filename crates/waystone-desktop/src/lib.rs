@@ -9,6 +9,7 @@ pub mod ocr;
 pub mod overlay_render;
 pub mod safety;
 pub mod session;
+pub mod settle;
 pub mod tools;
 
 use serde_json::Value;
@@ -81,6 +82,7 @@ impl DesktopPilotService {
     pub fn clear_cache(&self) {
         self.session.clear();
         self.kill_latched.store(false, Ordering::Release);
+        settle::clear_cache();
         backend::clear_overlays();
     }
 }

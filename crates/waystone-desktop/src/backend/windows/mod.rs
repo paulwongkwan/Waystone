@@ -127,6 +127,7 @@ mod input;
 mod overlay;
 mod uia;
 mod wgc;
+mod win_events;
 mod window_enum;
 
 use capture::*;
@@ -142,6 +143,7 @@ pub use hooks::ScopedInputMonitor;
 pub use input::{click, clipboard_op, drag, focus_window, hover, manage_window, move_window, perform_secondary_action, press_key, scroll, set_value, type_text};
 pub use overlay::{annotate_screen, clear_overlays};
 pub use uia::{element_at_point, get_focused_element, query_elements};
+pub use win_events::ensure_win_event_watcher;
 pub use window_enum::{check_window_alive, list_apps, list_displays, list_windows};
 #[cfg(test)]
 mod tests {

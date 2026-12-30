@@ -6,7 +6,7 @@ use crate::backend::{self, DesktopConfig, GetStateParams};
 use crate::image_enc::{ImageFormat, DEFAULT_MAX_IMAGE_BYTES};
 use crate::model::{DesktopContent, DesktopError, DesktopToolResult, TextLimit};
 use crate::session::SessionStore;
-use super::handlers::snapshot_to_result;
+use super::handlers::{attach_settle_meta, resolve_cached_pid, snapshot_to_result};
 use super::parse::*;
 use super::worker::run_desktop_blocking;
 use crate::tools::execute_tool;
@@ -111,6 +111,7 @@ pub(super) async fn execute_batch_actions(
     let mut skipped_optional_steps: Vec<Value> = Vec::new();
     let mut last_app = default_app.clone().unwrap_or_default();
     let mut last_wid = default_wid;
+    let mut last_step_baseline: Option<crate::settle::EventBaseline> = None;
 
     for (idx, step) in steps.iter().enumerate() {
         #[cfg(target_os = "windows")]
@@ -214,6 +215,7 @@ pub(super) async fn execute_batch_actions(
                 tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
             }
             completed_steps += 1;
+            last_step_baseline = None;
             continue;
         }
         let optional_step = step
@@ -246,6 +248,12 @@ pub(super) async fn execute_batch_actions(
                 last_wid = Some(w);
             }
         }
+        let step_baseline = if cfg.event_settle && tool != "wait_for_state" {
+            resolve_cached_pid(&last_app, last_wid, &session)
+                .and_then(|pid| crate::settle::snapshot_baseline(pid, true))
+        } else {
+            None
+        };
         let mut step_cfg = cfg.clone();
         step_cfg.skip_post_sleep = true;
         step_cfg.kill_latched = Some(Arc::clone(&kill_latched));
@@ -297,6 +305,19 @@ pub(super) async fn execute_batch_actions(
             }
         }
         completed_steps += 1;
+        let next_is_action = steps
+            .get(idx + 1)
+            .and_then(|s| s.get("tool"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| !matches!(t, "wait" | "wait_for_state"));
+        if next_is_action {
+            if let Some(b) = step_baseline {
+                let _ = crate::settle::wait_settle_async(b, Duration::from_millis(220)).await;
+            }
+            last_step_baseline = None;
+        } else {
+            last_step_baseline = step_baseline;
+        }
     }
     #[cfg(target_os = "windows")]
     drop(monitor);
@@ -319,7 +340,16 @@ pub(super) async fn execute_batch_actions(
             })),
         };
     }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    let final_settle_outcome = if let Some(b) = last_step_baseline {
+        let out = crate::settle::wait_settle_async(b, Duration::from_millis(450)).await;
+        if out.reason == crate::settle::Reason::Fallback {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        Some(out)
+    } else {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        None
+    };
     let state_params = GetStateParams {
         app: last_app,
         window_id: last_wid,
@@ -351,6 +381,7 @@ pub(super) async fn execute_batch_actions(
             if let Some(DesktopContent::Text(ref mut t)) = out.content.first_mut() {
                 *t = format!("Completed {completed_steps} batch step(s).\n\n{t}");
             }
+            attach_settle_meta(&mut out, final_settle_outcome.as_ref());
             out
         }
         Ok(Err(e)) => DesktopToolResult::from_error(&e),

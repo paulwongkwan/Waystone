@@ -110,6 +110,59 @@ pub(super) fn snapshot_to_result(
     }
 }
 
+pub(super) fn resolve_cached_pid(
+    app: &str,
+    window_id: Option<i64>,
+    session: &SessionStore,
+) -> Option<u32> {
+    if let Some(wid) = window_id {
+        if let Some(c) = session.get_by_window_id(wid) {
+            if c.pid > 0 {
+                return Some(c.pid);
+            }
+        }
+    }
+    if !app.is_empty() {
+        if let Some(c) = session.get(app) {
+            if c.pid > 0 {
+                return Some(c.pid);
+            }
+        }
+    }
+    None
+}
+
+fn capture_action_baseline(
+    app: &str,
+    window_id: Option<i64>,
+    return_state: ReturnStateMode,
+    cfg: &DesktopConfig,
+    session: &SessionStore,
+) -> Option<crate::settle::EventBaseline> {
+    if !cfg.event_settle || return_state == ReturnStateMode::None {
+        return None;
+    }
+    resolve_cached_pid(app, window_id, session)
+        .and_then(|pid| crate::settle::snapshot_baseline(pid, true))
+}
+
+pub(super) fn attach_settle_meta(
+    res: &mut DesktopToolResult,
+    outcome: Option<&crate::settle::Outcome>,
+) {
+    let Some(out) = outcome else {
+        return;
+    };
+    let obj = res
+        .structured_content
+        .get_or_insert_with(|| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("settle_ms".into(), json!(out.after.as_millis() as u64));
+        map.insert("settle_reason".into(), json!(out.reason.as_str()));
+        map.insert("settle_events".into(), json!(out.events));
+    }
+}
+
 pub(super) async fn finish_action(
     app: String,
     action_sig: String,
@@ -117,6 +170,7 @@ pub(super) async fn finish_action(
     mode: ReturnStateMode,
     cfg: DesktopConfig,
     session: Arc<SessionStore>,
+    baseline: Option<crate::settle::EventBaseline>,
 ) -> DesktopToolResult {
     let _ = app;
     if mode == ReturnStateMode::None {
@@ -173,9 +227,75 @@ pub(super) async fn finish_action(
     };
 
     if receipt.settle_after_action {
+        let mut settle_outcome: Option<crate::settle::Outcome> = None;
+        if let Some(b) = baseline {
+            let outcome = crate::settle::wait_settle_async(b, Duration::from_millis(650)).await;
+            settle_outcome = Some(outcome);
+            if matches!(
+                outcome.reason,
+                crate::settle::Reason::Quiet | crate::settle::Reason::Limit
+            ) {
+                let params = make_params(true, include_screenshot);
+                let cfg_p = cfg.clone();
+                let s2 = Arc::clone(&session);
+                match run_desktop_blocking(move || backend::get_app_state(&params, &cfg_p, &s2))
+                    .await
+                {
+                    Ok(Ok(snap)) => {
+                        let hash_changed = snap.tree_hash != 0
+                            && receipt
+                                .pre_action_tree_hash
+                                .is_some_and(|bh| bh != snap.tree_hash);
+                        if receipt.allow_hash_verification
+                            && receipt.delivery == DeliveryStatus::DeliveredUnverified
+                            && (hash_changed || outcome.events > 0)
+                        {
+                            receipt.delivery = DeliveryStatus::DeliveredVerified;
+                        }
+                        finalize_outcome(&mut receipt);
+                        let mut out = snapshot_to_result(snap, Some(&receipt));
+                        attach_settle_meta(&mut out, settle_outcome.as_ref());
+                        return out;
+                    }
+                    Ok(Err(err)) => {
+                        finalize_outcome(&mut receipt);
+                        let mut out = DesktopToolResult {
+                            content: vec![DesktopContent::Text(format!(
+                                "{}\n\nNote: post-action refresh failed: {}",
+                                receipt.message, err.message
+                            ))],
+                            is_error: false,
+                            structured_content: Some(json!({
+                                "delivery": receipt.delivery,
+                                "via": receipt.via,
+                                "window_id": receipt.window_id,
+                                "observation_error": err.message,
+                            })),
+                        };
+                        attach_settle_meta(&mut out, settle_outcome.as_ref());
+                        return out;
+                    }
+                    Err(join_err) => {
+                        return DesktopToolResult::from_error(&DesktopError::action_failed(
+                            format!("Worker join error: {join_err}"),
+                        ))
+                    }
+                }
+            }
+        }
+
+        // Fallback path (silent app, NoReaction, or event settle disabled):
+        // existing tree-hash polling loop, skipping the initial 45ms sleep if
+        // `NoReaction` already waited the reaction window.
         let mut backoff_ms = 45u64;
-        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-        let deadline = Instant::now() + Duration::from_millis(700);
+        let already_waited_ms = settle_outcome
+            .map(|o| o.after.as_millis() as u64)
+            .unwrap_or(0);
+        if already_waited_ms < 45 {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+        let rem_budget_ms = 700u64.saturating_sub(already_waited_ms).max(180);
+        let deadline = Instant::now() + Duration::from_millis(rem_budget_ms);
         let mut saw_change = receipt.pre_action_tree_hash.is_none();
         let mut prev_hash: Option<u64> = None;
         let mut last_snap: Option<crate::model::AppSnapshot> = None;
@@ -217,7 +337,9 @@ pub(super) async fn finish_action(
                                 snap.image_meta = shot_snap.image_meta;
                             }
                         }
-                        return snapshot_to_result(snap, Some(&receipt));
+                        let mut out = snapshot_to_result(snap, Some(&receipt));
+                        attach_settle_meta(&mut out, settle_outcome.as_ref());
+                        return out;
                     }
                     prev_hash = Some(h);
                     last_snap = Some(snap);
@@ -225,9 +347,11 @@ pub(super) async fn finish_action(
                 Ok(Err(err)) => {
                     finalize_outcome(&mut receipt);
                     if let Some(snap) = last_snap {
-                        return snapshot_to_result(snap, Some(&receipt));
+                        let mut out = snapshot_to_result(snap, Some(&receipt));
+                        attach_settle_meta(&mut out, settle_outcome.as_ref());
+                        return out;
                     }
-                    return DesktopToolResult {
+                    let mut out = DesktopToolResult {
                         content: vec![DesktopContent::Text(format!(
                             "{}\n\nNote: post-action refresh failed: {}",
                             receipt.message, err.message
@@ -240,6 +364,8 @@ pub(super) async fn finish_action(
                             "observation_error": err.message,
                         })),
                     };
+                    attach_settle_meta(&mut out, settle_outcome.as_ref());
+                    return out;
                 }
                 Err(join_err) => {
                     return DesktopToolResult::from_error(&DesktopError::action_failed(format!(
@@ -719,6 +845,7 @@ async fn execute_tool_inner(
             let mut visual_changed = false;
             let mut steady_since = Instant::now();
             let has_filter = wait_for_text.is_some() || wait_for_role.is_some();
+            let mut target_pid = resolve_cached_pid(&app, window_id, &session);
 
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -727,6 +854,17 @@ async fn execute_tool_inner(
                         "Timed out after {timeout_ms}ms waiting for state in `{app}`"
                     )));
                 }
+                let pre_events = if cfg.event_settle && !wait_for_visual_change {
+                    target_pid.and_then(|pid| {
+                        if crate::settle::is_pid_silent(pid) {
+                            None
+                        } else {
+                            crate::settle::current_event_count(pid, true)
+                        }
+                    })
+                } else {
+                    None
+                };
                 let params = GetStateParams {
                     app: app.clone(),
                     window_id,
@@ -771,6 +909,9 @@ async fn execute_tool_inner(
                         )))
                     }
                 };
+                if snap.window.pid > 0 {
+                    target_pid = Some(snap.window.pid);
+                }
 
                 if wait_for_visual_change {
                     if snap.window.is_minimized {
@@ -833,7 +974,23 @@ async fn execute_tool_inner(
                         "Timed out after {timeout_ms}ms waiting for state in `{app}`"
                     )));
                 }
-                tokio::time::sleep(rem_after.min(Duration::from_millis(45))).await;
+                if let (Some(pid), Some(since)) = (target_pid, pre_events) {
+                    let max_wait = if has_filter {
+                        Duration::from_millis(160)
+                    } else {
+                        let rem_settle = Duration::from_millis(settle_ms)
+                            .saturating_sub(steady_since.elapsed());
+                        rem_settle.clamp(Duration::from_millis(20), Duration::from_millis(160))
+                    };
+                    let _ = crate::settle::wait_for_event_or_timeout(
+                        pid,
+                        since,
+                        rem_after.min(max_wait),
+                    )
+                    .await;
+                } else {
+                    tokio::time::sleep(rem_after.min(Duration::from_millis(45))).await;
+                }
             }
         }
         "click" => {
@@ -940,11 +1097,12 @@ async fn execute_tool_inner(
                 confirm,
                 verify_patch,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::click(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1030,11 +1188,12 @@ async fn execute_tool_inner(
                 dwell_ms,
                 hover_method,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::hover(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1081,6 +1240,7 @@ async fn execute_tool_inner(
                 action,
                 confirm,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
@@ -1089,7 +1249,7 @@ async fn execute_tool_inner(
             })
             .await
             {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1159,11 +1319,12 @@ async fn execute_tool_inner(
                 direction,
                 pages,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::scroll(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1270,11 +1431,12 @@ async fn execute_tool_inner(
                 duration_ms,
                 confirm: args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false),
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::drag(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1352,11 +1514,12 @@ async fn execute_tool_inner(
                 submit,
                 confirm,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::type_text(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1397,11 +1560,12 @@ async fn execute_tool_inner(
                 key_method,
                 confirm,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::press_key(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1451,11 +1615,12 @@ async fn execute_tool_inner(
                 value,
                 confirm,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let mut cfg2 = cfg.clone();
             cfg2.skip_post_sleep = return_state == ReturnStateMode::None;
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::set_value(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1474,9 +1639,10 @@ async fn execute_tool_inner(
             };
             let sig = format!("focus:{}:{:?}", app, window_id);
             let params = FocusWindowParams { app: app.clone(), window_id };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::focus_window(&params, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1537,9 +1703,10 @@ async fn execute_tool_inner(
                 height,
                 display,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::move_window(&params, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }
@@ -1756,10 +1923,11 @@ async fn execute_tool_inner(
                 action,
                 confirm,
             };
+            let baseline = capture_action_baseline(&app, window_id, return_state, &cfg, &session);
             let cfg2 = cfg.clone();
             let s2 = Arc::clone(&session);
             match run_desktop_blocking(move || backend::manage_window(&params, &cfg2, &s2)).await {
-                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session).await,
+                Ok(Ok(receipt)) => finish_action(app, sig, receipt, return_state, cfg, session, baseline).await,
                 Ok(Err(e)) => DesktopToolResult::from_error(&e),
                 Err(e) => DesktopToolResult::from_error(&DesktopError::action_failed(e.to_string())),
             }

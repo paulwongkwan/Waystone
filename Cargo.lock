@@ -6448,7 +6448,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-agents"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -6463,7 +6463,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6493,7 +6493,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6511,10 +6511,11 @@ dependencies = [
 
 [[package]]
 name = "waystone-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "futures-util",
  "libc",
  "png 0.18.1",
  "serde",
@@ -6527,7 +6528,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -6555,7 +6556,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-server"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -6578,7 +6579,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-skills"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -6600,7 +6601,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "slint",
  "slint-build",
