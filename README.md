@@ -20,6 +20,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/prism6)
 [![PayPal](https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/wongkwan)
+[![Glama MCP](https://img.shields.io/badge/Glama-MCP%20Directory-6366F1?style=for-the-badge)](https://glama.ai/mcp/servers/paulwongkwan/Waystone)
+
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/paulwongkwan/waystone)
 
 </div>
 
@@ -451,6 +454,19 @@ You can change the Data Directory in **Settings**, or override it per-process wi
 - **Stdio server fails on first enable (`npx` / `uvx`)**: Ensure [Node.js 20+](https://nodejs.org/) or [`uv`](https://docs.astral.sh/uv/) is installed. Waystone isolates `npx` in a neutral working directory so stale home-folder `node_modules` packages (such as old `firebase-tools`) cannot shadow `@latest`, and on macOS it automatically searches Homebrew (`/opt/homebrew/bin`), `nvm`, `volta`, `asdf`, and `mise` shims. On Windows, if an interrupted `npx` install left a stale folder in `%LOCALAPPDATA%\npm-cache\_npx`, delete it and click **Refresh Tools**.
 - **Playwright opens no browser yet**: Enabling **Playwright** indexes tools (`browser_*`); Chromium only launches when an AI agent or Playground calls a browser tool.
 - **Port `18964` already in use**: Change the gateway port in **Settings** (or pass `--port <PORT>`).
+
+---
+
+## 🌐 MCP Directories
+
+Waystone is listed on public MCP registries:
+
+- **[mcpservers.org](https://mcpservers.org/servers/paulwongkwan/waystone)** — [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/paulwongkwan/waystone)
+- **[Glama MCP Registry](https://glama.ai/mcp/servers/paulwongkwan/Waystone)** — Browse Waystone's metadata, quality checks, and inspect MCP servers online with [Glama MCP Inspector](https://glama.ai/mcp/inspector).
+
+<a href="https://glama.ai/mcp/servers/paulwongkwan/Waystone">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/paulwongkwan/Waystone/badge" alt="Waystone MCP server" />
+</a>
 
 ---
 

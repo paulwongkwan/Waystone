@@ -20,6 +20,9 @@
 [![授權條款: MIT](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge)](LICENSE)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/prism6)
 [![PayPal](https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/wongkwan)
+[![Glama MCP](https://img.shields.io/badge/Glama-MCP%20目錄-6366F1?style=for-the-badge)](https://glama.ai/mcp/servers/paulwongkwan/Waystone)
+
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/paulwongkwan/waystone)
 
 </div>
 
@@ -450,6 +453,19 @@ Waystone 會自動掃描以下 **21 款** Windows / macOS 用戶端設定檔位�
 - **首次啟用 stdio 伺服器（`npx` / `uvx`）失敗**：請確認已安裝 [Node.js 20+](https://nodejs.org/) 或 [`uv`](https://docs.astral.sh/uv/)。Waystone 會於獨立中性工作目錄啟動 `npx`，避免使用者家目錄的舊版 `node_modules`（例如舊版 `firebase-tools`）遮蔽 `@latest`；macOS 版即使由 Finder 啟動亦會自動搜尋 Homebrew（`/opt/homebrew/bin`）、`nvm`、`volta`、`asdf` 與 `mise` 路徑；Windows 若先前中斷下載導致 `%LOCALAPPDATA%\npm-cache\_npx` 殘留損壞快取，刪除後按 **重新整理工具** 即可。
 - **啟用 Playwright 後未立即開啟瀏覽器**：屬正常現象。啟用時只會註冊 `browser_*` 工具，實際瀏覽器只在 AI 代理或測試場呼叫工具時啟動。
 - **連接埠 `18964` 已被佔用**：於 **設定** 頁面修改連接埠，或使用 `waystone --port <PORT>` 啟動。
+
+---
+
+## 🌐 MCP 目錄收錄
+
+Waystone 已獲以下公開 MCP 目錄收錄：
+
+- **[mcpservers.org](https://mcpservers.org/servers/paulwongkwan/waystone)** — [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/paulwongkwan/waystone)
+- **[Glama MCP 目錄](https://glama.ai/mcp/servers/paulwongkwan/Waystone)** — 瀏覽伺服器資訊與品質評估，或配合 [Glama MCP Inspector](https://glama.ai/mcp/inspector) 線上測試。
+
+<a href="https://glama.ai/mcp/servers/paulwongkwan/Waystone">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/paulwongkwan/Waystone/badge" alt="Waystone MCP server" />
+</a>
 
 ---
 
