@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v1.0.0-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0)
+[![發佈版本](https://img.shields.io/badge/發佈-v1.0.1-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
@@ -152,7 +152,7 @@ flowchart LR
 ### 核心能力
 
 - **無障礙樹優先 + 自適應視覺截圖**：預設只讀取原生 UI 無障礙樹（`include_screenshot=false`，支援 `interactive_only` 精簡過濾及 `ax_delta_summary`／`only_if_changed` 增量檢查）以大幅節省 Token，僅在需要視覺確認時透過 **純 Rust 零依賴基線 JPEG 編碼器** 與 **零複製 GDI/`BitBlt` 擷取** 回傳按 `max_image_bytes` 自適應壓縮的截圖。
-- **Slim & Fast 執行引擎**：使用單一會在閒置 30 秒後自動退出的熱工作執行緒（**零閒置背景執行緒**），快取執行緒區域 UIA/COM 介面、透過新鮮工作階段雜湊略過冗餘的操作前整樹遍歷，並以 `O(1)` 快速路徑優先重新鎖定即時 UIA 元件。
+- **Slim & Fast 執行引擎**：使用單一會在閒置 30 秒後自動退出的熱工作執行緒（**零閒置背景執行緒**），快取執行緒區域 UIA/COM 介面、透過新鮮工作階段雜湊略過冗餘的操作前整樹遍歷、以 `O(1)` 快速路徑優先重新鎖定即時 UIA 元件，並內建 **自適應無障礙事件靜止偵測**（Windows 採用零注入 `SetWinEventHook` `WINEVENT_OUTOFCONTEXT`，Linux 採用 `zbus` AT-SPI2 訊號監聽，閒置 30 秒自動退出），結合雜訊元件過濾、每程序自適應節奏、無事件應用程式自動回退與停用開關（`WAYSTONE_DESKTOP_EVENT_SETTLE=0`），全面加速操作後等待、`batch_actions` 及事件喚醒的 `wait_for_state`。
 - **原生多螢幕與混合 DPI 縮放支援**：全面支援 `PerMonitorV2` DPI 感知，採用虛擬桌面實體像素座標（支援負座標延伸螢幕），提供 `list_displays`、單螢幕或全桌面 `capture_screen`，以及支援跨縮放邊界 DWM 邊框補償兩段式修正的 `move_window`。
 - **精簡預設與可靠驗證**：操作工具預設 `return_state: "none"`（精簡回執；需要時傳入 `ax` 或 `full`，亦可用 `WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE` 覆寫），支援 `window_id` 直接鎖定視窗（即使視窗標題變更仍有效）、Chrome/Chromium 冷啟動無障礙樹自動預熱、ComboBox 下拉選單自動收合、`type_text` / `set_value` / 標題列 `drag` 回讀驗證，以及連續操作時自動更新視窗邊界快取。
 - **安全與輸入控制**：完整相容 **唯讀模式（Safe Mode）**（放行觀測工具與 `annotate_screen` 導引覆蓋層，封鎖全部 11 項輸入與視窗操作工具），並可在 Desktop Pilot 檢查器抽屜即時切換 **允許全域實體輸入與快捷鍵**（預設開啟）及可選的 **確定性安全閘門（`WAYSTONE_DESKTOP_SAFETY_GATE=1`，預設關閉）**（攔截混淆的破壞性終端指令，並要求高風險捷徑／目標傳入 `confirm: true`）。
@@ -270,31 +270,31 @@ flowchart LR
 
 ### Windows 10 / 11（`x64` 與 `ARM64`）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0) 下載 **`Waystone-1.0.0-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-1.0.0-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1) 下載 **`Waystone-1.0.1-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-1.0.1-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
 2. **Scoop**：
    ```powershell
    scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
    ```
-3. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.0-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+3. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.1-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 4. **WinGet**：*官方清單已提交審核（[microsoft/winget-pkgs#521102](https://github.com/microsoft/winget-pkgs/pull/521102)）— 合併後即可透過 `winget install waystone`（或 `winget install prism6.Waystone`）安裝。*
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
-1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0) 下載 **`Waystone-1.0.0-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1) 下載 **`Waystone-1.0.1-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
    ```bash
-   chmod +x Waystone-1.0.0-linux-x86_64.AppImage
-   ./Waystone-1.0.0-linux-x86_64.AppImage
+   chmod +x Waystone-1.0.1-linux-x86_64.AppImage
+   ./Waystone-1.0.1-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-1.0.0-linux-amd64.deb   # ARM64 請改用 Waystone-1.0.0-linux-arm64.deb
+   sudo apt install ./Waystone-1.0.1-linux-amd64.deb   # ARM64 請改用 Waystone-1.0.1-linux-arm64.deb
    ```
 3. **Arch Linux（`PKGBUILD`）**：
    ```bash
    curl -LO https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/aur/PKGBUILD
    makepkg -si
    ```
-4. **免安裝壓縮檔**：下載 **`Waystone-1.0.0-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+4. **免安裝壓縮檔**：下載 **`Waystone-1.0.1-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
 ### 從原始碼建置（Windows 與 Linux；macOS 可自行從原始碼建置）
 
@@ -307,14 +307,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "1.0.0" -Arch x64
-.\scripts\build-installer.ps1 -Version "1.0.0" -Arch arm64
+.\scripts\build-installer.ps1 -Version "1.0.1" -Arch x64
+.\scripts\build-installer.ps1 -Version "1.0.1" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 或 aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 1.0.0
+bash scripts/build-linux.sh 1.0.1
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*

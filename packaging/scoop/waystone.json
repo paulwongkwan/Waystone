@@ -1,16 +1,16 @@
 {
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "Native Rust MCP & Agent Skills Gateway with built-in Computer Use (Desktop Pilot) for Windows & Linux.",
     "homepage": "https://github.com/paulwongkwan/Waystone",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/paulwongkwan/Waystone/releases/download/v1.0.0/Waystone-1.0.0-x64-portable.zip",
-            "hash": "382f46dc5bdcf5927ba78c509b34fc9d3f5262eb6e8dace597d3af119a687e58"
+            "url": "https://github.com/paulwongkwan/Waystone/releases/download/v1.0.1/Waystone-1.0.1-x64-portable.zip",
+            "hash": "4f8cd189fba9db18ce23b4e80da5fa2960e016ddaf8196b45dbd882283cf4706"
         },
         "arm64": {
-            "url": "https://github.com/paulwongkwan/Waystone/releases/download/v1.0.0/Waystone-1.0.0-arm64-portable.zip",
-            "hash": "5da478d0f209992c5c87663d2681006aec6446dcc1222762e793864b374fdcd7"
+            "url": "https://github.com/paulwongkwan/Waystone/releases/download/v1.0.1/Waystone-1.0.1-arm64-portable.zip",
+            "hash": "597cef5cbc8586a7105e88f5baf4059584f2909519b53be4d9b01927ad8e707f"
         }
     },
     "bin": "waystone.exe",

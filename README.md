@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.0.1-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
@@ -152,7 +152,7 @@ flowchart LR
 ### Key Capabilities
 
 - **Accessibility-First + Adaptive Vision**: Inspects native UI accessibility trees (`include_screenshot=false` by default, with `interactive_only` compact filtering and `ax_delta_summary` / `only_if_changed` delta checks), and captures resized screenshots using a **pure-Rust zero-dep baseline JPEG encoder**, **zero-copy GDI/`BitBlt` capture**, and `max_image_bytes` adaptive budgets only when visual inspection is needed.
-- **Slim & Fast Execution Engine**: Reuses a single warm worker thread that auto-exits after 30s idle (**0 idle background threads**), caches thread-local UIA/COM interfaces, skips redundant pre-action tree walks via fresh session hashes, and performs `O(1)` live UIA element re-acquisition before bounded DFS fallback.
+- **Slim & Fast Execution Engine**: Reuses a single warm worker thread that auto-exits after 30s idle (**0 idle background threads**), caches thread-local UIA/COM interfaces, skips redundant pre-action tree walks via fresh session hashes, performs `O(1)` live UIA element re-acquisition before bounded DFS fallback, and uses **Adaptive Accessibility-Event Settling** (Win32 `SetWinEventHook` `WINEVENT_OUTOFCONTEXT` on Windows, `zbus` AT-SPI2 signals on Linux, 30s idle auto-shutdown) with noisy-control suppression, per-PID adaptive pacing, automatic silent-app fallback for games/`<canvas>`/RDP, and an opt-out kill-switch (`WAYSTONE_DESKTOP_EVENT_SETTLE=0`) to accelerate post-action waits, `batch_actions`, and event-woken `wait_for_state`.
 - **Multi-Monitor & Mixed-DPI Native**: Full `PerMonitorV2` DPI awareness using physical virtual-desktop pixel coordinates (including negative-origin displays) and `normalized` `0..=1000` coordinates, `list_displays`, per-display or full virtual-desktop `capture_screen`, and 2-pass DWM-frame-compensated cross-DPI `move_window` for exact window placement across scaling boundaries.
 - **Lean Defaults & Reliable Verification**: Action tools default to `return_state: "none"` (lean receipts; pass `ax` or `full` when needed, or override with `WAYSTONE_DESKTOP_DEFAULT_RETURN_STATE`), direct `window_id` targeting that keeps working even after window titles change, automatic Chrome/Chromium cold-start accessibility warm-up, ComboBox dropdown auto-collapse, read-back verification for `type_text` / `set_value` / title-bar `drag`, and auto-refreshed window bounds on chained actions.
 - **Safety & Input Controls**: Full **Safe Mode (Read-Only)** support (permits observation tools + `annotate_screen` Guide Mode and blocks all 11 input/window mutation tools), a live **Global Physical Input & Shortcuts** toggle in Desktop Pilot's inspector drawer (enabled by default; disable to restrict input to background-safe accessibility and window messages), and an opt-in **Deterministic Safety Gate** (`WAYSTONE_DESKTOP_SAFETY_GATE=1`, off by default) that blocks obfuscated destructive terminal commands and requires `confirm: true` on risky shortcuts/targets.
@@ -270,31 +270,31 @@ flowchart LR
 
 ### Windows 10 / 11 (`x64` & `ARM64`)
 
-1. **Installer *(Recommended)***: Download **`Waystone-1.0.0-x64-setup.exe`** (or **`Waystone-1.0.0-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+1. **Installer *(Recommended)***: Download **`Waystone-1.0.1-x64-setup.exe`** (or **`Waystone-1.0.1-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
 2. **Scoop**:
    ```powershell
    scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
    ```
-3. **Portable ZIP**: Download **`Waystone-1.0.0-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+3. **Portable ZIP**: Download **`Waystone-1.0.1-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 4. **WinGet**: *Official manifest submitted ([microsoft/winget-pkgs#521102](https://github.com/microsoft/winget-pkgs/pull/521102)) — `winget install waystone` (or `winget install prism6.Waystone`) will be available once merged.*
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
-1. **AppImage *(Universal)***: Download **`Waystone-1.0.0-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.0), then run:
+1. **AppImage *(Universal)***: Download **`Waystone-1.0.1-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1), then run:
    ```bash
-   chmod +x Waystone-1.0.0-linux-x86_64.AppImage
-   ./Waystone-1.0.0-linux-x86_64.AppImage
+   chmod +x Waystone-1.0.1-linux-x86_64.AppImage
+   ./Waystone-1.0.1-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-1.0.0-linux-amd64.deb   # or Waystone-1.0.0-linux-arm64.deb on ARM64
+   sudo apt install ./Waystone-1.0.1-linux-amd64.deb   # or Waystone-1.0.1-linux-arm64.deb on ARM64
    ```
 3. **Arch Linux (`PKGBUILD`)**:
    ```bash
    curl -LO https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/aur/PKGBUILD
    makepkg -si
    ```
-4. **Portable Tarball**: Download **`Waystone-1.0.0-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+4. **Portable Tarball**: Download **`Waystone-1.0.1-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
 ### Build from Source (Windows & Linux; macOS community build)
 
@@ -307,14 +307,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "1.0.0" -Arch x64
-.\scripts\build-installer.ps1 -Version "1.0.0" -Arch arm64
+.\scripts\build-installer.ps1 -Version "1.0.1" -Arch x64
+.\scripts\build-installer.ps1 -Version "1.0.1" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 or aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 1.0.0
+bash scripts/build-linux.sh 1.0.1
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*
