@@ -1057,7 +1057,8 @@ mod tests {
         let sanitized = crate::model::sanitize_error_token("<script>alert(1)</script>\0\n\t");
         assert!(!sanitized.contains('<') && !sanitized.contains('>') && !sanitized.contains('\0'));
 
-        // Linux D-2: unknown window_id returns STALE with actionable list_apps/list_windows hint.
+        // Linux D-2: unknown window_id returns STALE with actionable list_apps/list_windows hint
+        // (or STATE_UNAVAILABLE on headless Linux CI without DISPLAY/WAYLAND_DISPLAY).
         let close_confirmed = exec(
             "manage_window",
             json!({"window_id": 999_999_999, "action": "close", "confirm": true}),
@@ -1066,15 +1067,26 @@ mod tests {
         )
         .await;
         assert!(close_confirmed.is_error);
-        assert_eq!(close_confirmed.structured_content.unwrap()["code"], "STALE");
-        let stale_txt = match &close_confirmed.content[0] {
-            DesktopContent::Text(t) => t.as_str(),
-            _ => "",
-        };
-        assert!(
-            stale_txt.contains("list_apps") && stale_txt.contains("list_windows"),
-            "Stale error should suggest list_apps/list_windows, got: {stale_txt}"
-        );
+        let close_code = close_confirmed
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["code"].as_str());
+        if close_code == Some("STALE") {
+            let stale_txt = match &close_confirmed.content[0] {
+                crate::DesktopContent::Text(t) => t.as_str(),
+                _ => "",
+            };
+            assert!(
+                stale_txt.contains("list_apps") && stale_txt.contains("list_windows"),
+                "Stale error should suggest list_apps/list_windows, got: {stale_txt}"
+            );
+        } else {
+            assert_eq!(
+                close_code,
+                Some("STATE_UNAVAILABLE"),
+                "Expected STALE or headless STATE_UNAVAILABLE, got: {close_code:?}"
+            );
+        }
 
         // WS-0021: every Desktop Pilot schema property has a description (including nested drag/region/annotate/batch).
         for def in schema::all_tool_definitions() {
