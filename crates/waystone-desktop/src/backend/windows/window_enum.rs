@@ -552,6 +552,11 @@ pub(super) fn match_app_tier(w: &RawWindow, query: &str) -> Option<u8> {
     if w.title.eq_ignore_ascii_case(q) {
         return Some(2);
     }
+    // Require at least one alphanumeric character for substring matching so
+    // punctuation-only queries (e.g. `"-"`, `"/"`) do not spuriously match.
+    if !ql.chars().any(|c| c.is_alphanumeric()) {
+        return None;
+    }
     if w.exe_stem.to_ascii_lowercase().contains(&ql) {
         return Some(1);
     }
@@ -588,8 +593,10 @@ pub(super) fn resolve_target_window_in(
             });
             if explicit_other_pid || explicit_other_exe {
                 return Err(DesktopError::stale(format!(
-                    "Window ID {wid} belongs to `{}` (\"{}\"), not `{q}`",
-                    found.exe_stem, found.title
+                    "Window ID {wid} belongs to `{}` (\"{}\"), not `{}`",
+                    found.exe_stem,
+                    found.title,
+                    crate::model::sanitize_error_token(q)
                 )));
             }
             return Ok(found);
@@ -597,10 +604,10 @@ pub(super) fn resolve_target_window_in(
         let label = if q.is_empty() {
             wid.to_string()
         } else {
-            q.to_string()
+            crate::model::sanitize_error_token(q)
         };
         return Err(DesktopError::stale(format!(
-            "Window ID {wid} is no longer open or does not belong to `{label}`"
+            "Window ID {wid} is no longer open or does not belong to `{label}`. Call `list_apps` or `list_windows` to get valid window IDs."
         )));
     }
 
@@ -616,7 +623,8 @@ pub(super) fn resolve_target_window_in(
             ""
         };
         return Err(DesktopError::app_not_found(format!(
-            "No running visible window matched `{query}`. Call `list_apps` to see running desktop apps.{screen_hint}"
+            "No running visible window matched `{}`. Call `list_apps` to see running desktop apps.{screen_hint}",
+            crate::model::sanitize_error_token(query)
         )));
     }
 
@@ -742,8 +750,10 @@ pub(super) fn resolve_target_window(query: &str, window_id: Option<i64>) -> Resu
             }
             if q.parse::<u32>().ok().is_some_and(|p| p != win.pid) {
                 return Err(DesktopError::stale(format!(
-                    "Window ID {wid} belongs to `{}` (\"{}\"), not `{q}`",
-                    win.exe_stem, win.title
+                    "Window ID {wid} belongs to `{}` (\"{}\"), not `{}`",
+                    win.exe_stem,
+                    win.title,
+                    crate::model::sanitize_error_token(q)
                 )));
             }
             // Fall through to full enumeration so explicit other-app names are rejected
@@ -928,7 +938,8 @@ pub(super) fn list_windows_in(
         let Some(did) = resolve_display_id(displays, d_raw) else {
             let avail: Vec<&str> = displays.iter().map(|d| d.id.as_str()).collect();
             return Err(DesktopError::invalid_args(format!(
-                "Unknown display `{d_raw}`. Available displays: {}",
+                "Unknown display `{}`. Available displays: {}",
+                crate::model::sanitize_error_token(d_raw),
                 avail.join(", ")
             )));
         };
@@ -940,7 +951,8 @@ pub(super) fn list_windows_in(
     let app_wins = filter_list_windows(all, app, None, displays);
     if app_wins.is_empty() {
         return Err(DesktopError::app_not_found(format!(
-            "No visible windows found for `{app}`"
+            "No visible windows found for `{}`",
+            crate::model::sanitize_error_token(app)
         )));
     }
     if let Some(did) = target_did {

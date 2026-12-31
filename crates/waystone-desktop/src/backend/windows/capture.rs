@@ -20,7 +20,8 @@ pub fn capture_screen(
             let Some(did) = resolve_display_id(&layout.displays, d) else {
                 let avail: Vec<&str> = layout.displays.iter().map(|di| di.id.as_str()).collect();
                 return Err(DesktopError::invalid_args(format!(
-                    "Unknown display `{d}`. Available displays: {}, or omit / pass \"all\" for full virtual desktop.",
+                    "Unknown display `{}`. Available displays: {}, or omit / pass \"all\" for full virtual desktop.",
+                    crate::model::sanitize_error_token(d),
                     avail.join(", ")
                 )));
             };

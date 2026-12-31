@@ -15,6 +15,20 @@ pub(super) fn req_str(args: &Value, key: &str) -> Result<String, DesktopError> {
 pub(super) fn req_app_or_window(args: &Value) -> Result<(String, Option<i64>), DesktopError> {
     let app = opt_str(args, "app").unwrap_or_default();
     let window_id = opt_i64(args, "window_id")?;
+    if app == "*" {
+        return Err(DesktopError::invalid_args(
+            "Wildcard `*` is not valid in `app`; call `list_apps` to discover running applications.",
+        ));
+    }
+    if (app.starts_with("0x") || app.starts_with("0X"))
+        && app.len() > 2
+        && app[2..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(DesktopError::invalid_args(format!(
+            "Hex window ID `{}` cannot be passed in `app`; pass a numeric `window_id` from `list_windows` instead.",
+            crate::model::sanitize_error_token(&app)
+        )));
+    }
     if app.is_empty() && window_id.is_none() {
         return Err(DesktopError::invalid_args(
             "Provide `app` or `window_id`",

@@ -399,6 +399,41 @@ impl fmt::Display for DesktopError {
 
 impl std::error::Error for DesktopError {}
 
+/// Sanitizes untrusted user-supplied identifiers (e.g. `app`, `display`) before
+/// echoing them in error messages: strips control characters/NUL, collapses
+/// whitespace, replaces HTML angle brackets, and caps length at 64 chars.
+pub fn sanitize_error_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(68));
+    let mut prev_ws = false;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let mapped = match ch {
+            '<' | '>' => '?',
+            c if c.is_whitespace() => {
+                if prev_ws || out.is_empty() {
+                    continue;
+                }
+                prev_ws = true;
+                ' '
+            }
+            c => {
+                prev_ws = false;
+                c
+            }
+        };
+        if count >= 64 {
+            out.push_str("...");
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    out.trim_end().to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct ActionReceipt {
     pub delivery: DeliveryStatus,

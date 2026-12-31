@@ -90,7 +90,21 @@ impl McpGateway {
             }
             "ping" => Ok(json!({})),
             "notifications/initialized" => return None,
-            "tools/list" => Ok(json!({ "tools": gateway_meta_tools_for(&self.enabled_manifests()) })),
+            "tools/list" => {
+                if let Some(p) = req.params.as_ref().filter(|v| !v.is_null()) {
+                    if !p.is_object() {
+                        if is_notification {
+                            return None;
+                        }
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "Invalid params: expected JSON object for `tools/list`",
+                        ));
+                    }
+                }
+                Ok(json!({ "tools": gateway_meta_tools_for(&self.enabled_manifests()) }))
+            }
             "tools/call" => {
                 let params = req.params.unwrap_or(Value::Null);
                 let Some(params_obj) = params.as_object() else {
@@ -127,6 +141,18 @@ impl McpGateway {
                 Ok(serde_json::to_value(call_res).unwrap_or(Value::Null))
             }
             "prompts/list" => {
+                if let Some(p) = req.params.as_ref().filter(|v| !v.is_null()) {
+                    if !p.is_object() {
+                        if is_notification {
+                            return None;
+                        }
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "Invalid params: expected JSON object for `prompts/list`",
+                        ));
+                    }
+                }
                 let list = self.list_active_skills_for_rpc();
                 let prompts: Vec<Value> = list
                     .items
@@ -142,6 +168,18 @@ impl McpGateway {
                 Ok(json!({ "prompts": prompts }))
             }
             "prompts/get" => {
+                if let Some(p) = req.params.as_ref().filter(|v| !v.is_null()) {
+                    if !p.is_object() {
+                        if is_notification {
+                            return None;
+                        }
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "Invalid params: expected JSON object for `prompts/get`",
+                        ));
+                    }
+                }
                 let name = req
                     .params
                     .as_ref()
@@ -180,6 +218,18 @@ impl McpGateway {
                 }
             }
             "skills/list" => {
+                if let Some(p) = req.params.as_ref().filter(|v| !v.is_null()) {
+                    if !p.is_object() {
+                        if is_notification {
+                            return None;
+                        }
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "Invalid params: expected JSON object for `skills/list`",
+                        ));
+                    }
+                }
                 let list = self.list_active_skills_for_rpc();
                 let skills: Vec<Value> = list
                     .items
@@ -212,6 +262,18 @@ impl McpGateway {
                 Ok(json!({ "skills": skills }))
             }
             "skills/get" => {
+                if let Some(p) = req.params.as_ref().filter(|v| !v.is_null()) {
+                    if !p.is_object() {
+                        if is_notification {
+                            return None;
+                        }
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "Invalid params: expected JSON object for `skills/get`",
+                        ));
+                    }
+                }
                 let raw_name = req
                     .params
                     .as_ref()
@@ -264,15 +326,41 @@ impl McpGateway {
                 }
                 Ok(json!({}))
             }
-            "resources/templates/list" => Ok(json!({
-                "resourceTemplates": [{
-                    "uriTemplate": "skill://{qualified_name}/{rel_path}",
-                    "name": "Skill Resource",
-                    "description": "Read a Waystone skill markdown file or bundled resource",
-                    "mimeType": "text/markdown"
-                }]
-            })),
+            "resources/templates/list" => {
+                if let Some(p) = req.params.as_ref().filter(|v| !v.is_null()) {
+                    if !p.is_object() {
+                        if is_notification {
+                            return None;
+                        }
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "Invalid params: expected JSON object for `resources/templates/list`",
+                        ));
+                    }
+                }
+                Ok(json!({
+                    "resourceTemplates": [{
+                        "uriTemplate": "skill://{qualified_name}/{rel_path}",
+                        "name": "Skill Resource",
+                        "description": "Read a Waystone skill markdown file or bundled resource",
+                        "mimeType": "text/markdown"
+                    }]
+                }))
+            }
             "resources/list" => {
+                if let Some(p) = req.params.as_ref().filter(|v| !v.is_null()) {
+                    if !p.is_object() {
+                        if is_notification {
+                            return None;
+                        }
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "Invalid params: expected JSON object for `resources/list`",
+                        ));
+                    }
+                }
                 let offset = req
                     .params
                     .as_ref()
@@ -315,13 +403,35 @@ impl McpGateway {
                 Ok(out)
             }
             "resources/read" => {
-                let uri = req
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("uri"))
+                let Some(params_obj) = req.params.as_ref().and_then(|v| v.as_object()) else {
+                    if is_notification {
+                        return None;
+                    }
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "Invalid params: expected JSON object with `uri` for `resources/read`",
+                    ));
+                };
+                let uri = params_obj
+                    .get("uri")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                self.read_skill_resource_uri(uri)
+                match self.read_skill_resource_uri(uri) {
+                    Ok(v) => Ok(v),
+                    Err(err) => {
+                        if is_notification {
+                            return None;
+                        }
+                        let msg = err.to_string();
+                        let code = if msg.starts_with("Skill resource not found") {
+                            -32002
+                        } else {
+                            -32603
+                        };
+                        return Some(JsonRpcResponse::err(id, code, msg));
+                    }
+                }
             }
             "resources/directory/read" => {
                 let uri = req
@@ -537,12 +647,29 @@ impl McpGateway {
                     };
                 }
 
+                let tool_page = match args.get("page").filter(|v| !v.is_null()) {
+                    None => 1usize,
+                    Some(v) => {
+                        let Some(n) = v.as_i64() else {
+                            return McpCallToolResult::error(
+                                "Invalid argument `page`: expected integer >= 1",
+                            );
+                        };
+                        if n < 1 {
+                            return McpCallToolResult::error(
+                                "Invalid argument `page`: must be >= 1",
+                            );
+                        }
+                        n as usize
+                    }
+                };
                 let tool_limit = parsed_limit.unwrap_or(5);
                 if kind == "tools" {
-                    let res = self.search_tools_with_format(
+                    let res = self.search_tools_with_format_paged(
                         query,
                         plugin_filter,
                         tool_limit,
+                        tool_page,
                         schema_format,
                     );
                     let ms = start.elapsed().as_millis() as i64;
@@ -585,10 +712,11 @@ impl McpGateway {
                     || args.get("available_only").is_some_and(|v| !v.is_null());
 
                 let mut payload = if !query.trim().is_empty() || plugin_filter.is_some() {
-                    match self.search_tools_with_format(
+                    match self.search_tools_with_format_paged(
                         query,
                         plugin_filter,
                         tool_limit,
+                        tool_page,
                         schema_format,
                     ) {
                         Ok(val) => val,
@@ -734,6 +862,11 @@ impl McpGateway {
                         self.inflight_cancels.lock().await.remove(k);
                     }
                     return out;
+                }
+                if tool_name.trim().is_empty() {
+                    return McpCallToolResult::error(
+                        "Missing `name` or `code` for `call_tool` (provide a discovered tool `name` or JavaScript `code`).",
+                    );
                 }
                 let tool_args = args
                     .get("arguments")
@@ -1642,7 +1775,15 @@ impl McpGateway {
     pub(crate) fn resolve_tool_target(&self, raw_name: &str) -> Result<(String, String)> {
         let trimmed = raw_name.trim();
         if trimmed.is_empty() {
-            anyhow::bail!("Missing tool `name`");
+            anyhow::bail!("Missing `name` or `code` for `call_tool`");
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "search_tools" | "call_tool"
+        ) {
+            anyhow::bail!(
+                "`{trimmed}` is a top-level MCP tool — invoke it directly via `tools/call` (or `await search(...)` / `await call(...)` in Code Mode), not nested inside `call_tool`."
+            );
         }
         if trimmed.starts_with("skill:") {
             return Ok(("waystone".to_string(), "load_skill".to_string()));

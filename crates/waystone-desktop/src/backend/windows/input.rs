@@ -986,11 +986,37 @@ pub fn move_window(
         )));
     }
 
+    let mut notes: Vec<String> = Vec::new();
+    if err_x > 0.5 || err_y > 0.5 {
+        notes.push(format!("DPI-rounded from requested origin ({tx}, {ty})"));
+    }
+    if let Some(req_w) = params.width {
+        if (after.width - req_w as f64).abs() > 1.0 {
+            notes.push(format!(
+                "width adjusted/clamped by OS from requested {req_w} to {:.0}",
+                after.width
+            ));
+        }
+    }
+    if let Some(req_h) = params.height {
+        if (after.height - req_h as f64).abs() > 1.0 {
+            notes.push(format!(
+                "height adjusted/clamped by OS from requested {req_h} to {:.0}",
+                after.height
+            ));
+        }
+    }
+    let note_suffix = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    };
+
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredVerified,
         via: "set_window_pos".into(),
         message: format!(
-            "Moved window [{wid}] to ({:.0}, {:.0}, {:.0}x{:.0}).",
+            "Moved window [{wid}] to ({:.0}, {:.0}, {:.0}x{:.0}).{note_suffix}",
             after.x, after.y, after.width, after.height
         ),
         window_id: wid,
@@ -1348,34 +1374,66 @@ pub fn click(
     let sxi = sx.round() as i32;
     let syi = sy.round() as i32;
 
-    if params.verify_patch == Some(true)
-        && params
+    let explicit_verify = params.verify_patch == Some(true);
+    let verify_meta = if explicit_verify {
+        let sid = params
             .screenshot_id
             .as_deref()
             .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-    {
-        return Err(DesktopError::invalid_args(
-            "`verify_patch: true` requires `screenshot_id` from a prior `get_app_state(include_screenshot: true)` call.",
-        ));
-    }
-
-    if params.verify_patch.unwrap_or(cfg.verify_visual_patch)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DesktopError::invalid_args(
+                    "`verify_patch: true` requires `screenshot_id` from a prior `get_app_state(include_screenshot: true)` call.",
+                )
+            })?;
+        let matched = img_meta
+            .as_ref()
+            .filter(|m| m.screenshot_id == sid)
+            .cloned()
+            .or_else(|| {
+                session
+                    .get_screenshot(sid)
+                    .filter(|c| c.window_id == wid)
+                    .and_then(|c| c.image_meta)
+            })
+            .or_else(|| {
+                session
+                    .get_screen_screenshot(sid)
+                    .map(|c| c.image_meta)
+            });
+        let Some(meta) = matched else {
+            return Err(DesktopError::stale(format!(
+                "Unknown or expired `screenshot_id` `{sid}` for `verify_patch: true`; call `get_app_state(include_screenshot: true)` again."
+            )));
+        };
+        Some(meta)
+    } else if cfg.verify_visual_patch
         && matches!(params.coord_space, CoordSpace::Screenshot | CoordSpace::Normalized)
     {
-        if let Some(ref meta) = img_meta {
-            if meta.patch_grid.len() == 256 && bounds.width > 0.0 && bounds.height > 0.0 {
-                let norm_x = (sx - bounds.x) / bounds.width;
-                let norm_y = (sy - bounds.y) / bounds.height;
-                if let Some(live_luma) = sample_live_cell_luma(win_hwnd, sxi, syi, bounds) {
-                    if !patch_cell_matches(&meta.patch_grid, norm_x, norm_y, live_luma, 36) {
-                        return Err(DesktopError::stale(
-                            "Visual target under screenshot/normalized coordinates changed since last observation; call `get_app_state` again.",
-                        ));
-                    }
+        img_meta.clone()
+    } else {
+        None
+    };
+
+    if let Some(ref meta) = verify_meta {
+        if meta.patch_grid.len() == 256 && bounds.width > 0.0 && bounds.height > 0.0 {
+            let norm_x = (sx - bounds.x) / bounds.width;
+            let norm_y = (sy - bounds.y) / bounds.height;
+            if let Some(live_luma) = sample_live_cell_luma(win_hwnd, sxi, syi, bounds) {
+                if !patch_cell_matches(&meta.patch_grid, norm_x, norm_y, live_luma, 36) {
+                    return Err(DesktopError::stale(
+                        "Visual target under click coordinates changed since last observation; call `get_app_state` again.",
+                    ));
                 }
+            } else if explicit_verify {
+                return Err(DesktopError::state_unavailable(
+                    "Unable to sample live visual patch for `verify_patch: true`; re-observe with `get_app_state`.",
+                ));
             }
+        } else if explicit_verify {
+            return Err(DesktopError::stale(
+                "Cached screenshot lacks visual patch metadata for `verify_patch: true`; call `get_app_state(include_screenshot: true)` again.",
+            ));
         }
     }
 

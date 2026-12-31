@@ -1118,7 +1118,7 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
             json!({"uri": "skill://missing/does-not-exist"}),
         )
         .await;
-    assert_eq!(res_missing["error"]["code"], -32603);
+    assert_eq!(res_missing["error"]["code"], -32002);
 
     // =========================================================================
     // 5b. Dynamic MCP Session Management (`add_tool` & `remove_tool` + duplicate guard)
@@ -1191,11 +1191,21 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
     // =========================================================================
     // 6. All Skill Gateway REST Endpoints & Link Update Edge Cases
     // =========================================================================
-    // 6a. GET /api/skills pagination clamping & OR tags & sort order
-    let clamped_list: Value = agent
+    // 6a. GET /api/skills pagination validation, OR tags & sort order
+    let bad_page_resp = agent
         .http
         .get(format!(
             "http://{gw_addr}/api/skills?page=0&page_size=500&sort=usage&order=desc"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_page_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let sorted_list: Value = agent
+        .http
+        .get(format!(
+            "http://{gw_addr}/api/skills?page=1&page_size=100&sort=usage&order=desc"
         ))
         .send()
         .await
@@ -1203,10 +1213,10 @@ async fn comprehensive_mock_mcp_and_mock_agent_e2e() {
         .json()
         .await
         .unwrap();
-    assert_eq!(clamped_list["page"], 1);
-    assert_eq!(clamped_list["page_size"], 100);
+    assert_eq!(sorted_list["page"], 1);
+    assert_eq!(sorted_list["page_size"], 100);
     // sidecar-skill and timezone-scheduling have usage >= 1 so appear at the top
-    assert!(clamped_list["items"][0]["usage_count"].as_u64().unwrap() >= 1);
+    assert!(sorted_list["items"][0]["usage_count"].as_u64().unwrap() >= 1);
 
     let empty_page: Value = agent
         .http

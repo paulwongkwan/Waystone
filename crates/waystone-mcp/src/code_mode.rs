@@ -681,18 +681,40 @@ fn encode_tagged_result(res: std::result::Result<Value, String>) -> String {
     }
 }
 
+fn is_oom_message(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("out of memory") || low.contains("allocation failed")
+}
+
 fn format_caught_error(err: CaughtError<'_>) -> String {
     match err {
         CaughtError::Exception(exc) => {
             let msg = exc.message().unwrap_or_else(|| "JavaScript exception".to_string());
+            if is_oom_message(&msg) {
+                return "Resource exhausted: QuickJS Code Mode memory limit exceeded (out of memory).".to_string();
+            }
             if let Some(stack) = exc.stack().filter(|s| !s.trim().is_empty()) {
                 format!("{msg}\n{stack}")
             } else {
                 msg
             }
         }
-        CaughtError::Value(val) => format!("JavaScript threw: {val:?}"),
-        CaughtError::Error(e) => format!("QuickJS error: {e}"),
+        CaughtError::Value(val) => {
+            let s = format!("{val:?}");
+            if is_oom_message(&s) {
+                "Resource exhausted: QuickJS Code Mode memory limit exceeded (out of memory).".to_string()
+            } else {
+                format!("JavaScript threw: {s}")
+            }
+        }
+        CaughtError::Error(e) => {
+            let s = e.to_string();
+            if is_oom_message(&s) {
+                "Resource exhausted: QuickJS Code Mode memory limit exceeded (out of memory).".to_string()
+            } else {
+                format!("QuickJS error: {s}")
+            }
+        }
     }
 }
 

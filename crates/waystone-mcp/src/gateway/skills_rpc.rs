@@ -34,7 +34,17 @@ impl McpGateway {
     }
 
     pub(super) fn read_skill_resource_uri(&self, uri: &str) -> Result<Value> {
-        let stripped = uri.strip_prefix("skill://").unwrap_or(uri);
+        let trimmed = uri.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains("..")
+            || (trimmed.contains("://") && !trimmed.starts_with("skill://"))
+        {
+            return Err(anyhow::anyhow!(
+                "Skill resource not found (expected a valid `skill://` URI)."
+            ));
+        }
+        let stripped = trimmed.strip_prefix("skill://").unwrap_or(trimmed);
         let base_qname = stripped.strip_suffix("/SKILL.md").unwrap_or(stripped);
 
         if let Ok(SkillResolution::Found(resolved)) = self.skills.resolve_qualified_name(base_qname) {

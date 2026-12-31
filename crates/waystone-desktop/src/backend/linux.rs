@@ -733,7 +733,14 @@ fn resolve_display_id<'a>(
         .displays
         .iter()
         .find(|d| d.id.eq_ignore_ascii_case(&q) || d.name.eq_ignore_ascii_case(&q))
-        .ok_or_else(|| DesktopError::invalid_args(format!("Display `{query}` not found")))
+        .ok_or_else(|| {
+            let avail: Vec<&str> = layout.displays.iter().map(|d| d.id.as_str()).collect();
+            DesktopError::invalid_args(format!(
+                "Display `{}` not found. Available displays: {}",
+                crate::model::sanitize_error_token(query),
+                avail.join(", ")
+            ))
+        })
 }
 
 fn assign_display_info(bounds: Rect, layout: &DisplayLayout) -> (Option<String>, Option<f64>) {
@@ -1052,10 +1059,11 @@ fn active_window_id() -> Option<i64> {
 fn resolve_live_window(window_id: Option<i64>, app: &str) -> Result<WindowInfo, DesktopError> {
     let wins = parse_wmctrl_windows()?;
     if let Some(wid) = window_id {
-        return wins
-            .into_iter()
-            .find(|w| w.window_id == wid)
-            .ok_or_else(|| DesktopError::stale(format!("Window ID {wid} not found")));
+        return wins.into_iter().find(|w| w.window_id == wid).ok_or_else(|| {
+            DesktopError::stale(format!(
+                "Window ID {wid} not found. Call `list_apps` or `list_windows` to get valid window IDs."
+            ))
+        });
     }
     let mut pid_meta: HashMap<u32, (String, String)> = HashMap::new();
     let mut matched: Vec<(u8, WindowInfo)> = wins
@@ -1077,7 +1085,8 @@ fn resolve_live_window(window_id: Option<i64>, app: &str) -> Result<WindowInfo, 
         .collect();
     if matched.is_empty() {
         return Err(DesktopError::app_not_found(format!(
-            "No visible windows matched `{app}` (matches executable name, WM_CLASS, PID, or window title)"
+            "No visible windows matched `{}` (matches executable name, WM_CLASS, PID, or window title). Call `list_apps` to see running windows.",
+            crate::model::sanitize_error_token(app)
         )));
     }
     matched.sort_by_key(|(rank, w)| std::cmp::Reverse((*rank, w.is_focused as u8)));
@@ -2402,7 +2411,8 @@ pub fn list_windows(app: &str, display: Option<&str>) -> Result<Vec<WindowInfo>,
         .collect();
     if wins.is_empty() {
         return Err(DesktopError::app_not_found(format!(
-            "No visible windows matched `{app}`"
+            "No visible windows matched `{}`",
+            crate::model::sanitize_error_token(app)
         )));
     }
     if let Some(ref did) = target_display_id {
@@ -3621,34 +3631,76 @@ pub fn click(
             win.bounds,
             img_meta,
         )?;
-        let do_patch = params.verify_patch.unwrap_or(cfg.verify_visual_patch);
-        if do_patch {
-            if let Some(im) = img_meta {
-                if im.patch_grid.len() == 256 {
-                    if let Ok((_, live_im)) = capture_region_encoded(
-                        win.bounds,
-                        Some(win.window_id as u32),
-                        false,
-                        None,
-                        im.width.max(im.height),
-                        ImageFormat::Jpeg,
-                        DEFAULT_MAX_IMAGE_BYTES,
-                        None,
-                        &[],
-                        None,
-                    ) {
-                        if live_im.patch_grid.len() == 256 {
-                            let nx = ((rx - win.bounds.x) / win.bounds.width.max(1.0)).clamp(0.0, 0.9999);
-                            let ny = ((ry - win.bounds.y) / win.bounds.height.max(1.0)).clamp(0.0, 0.9999);
-                            let idx = (((ny * 16.0) as usize).min(15)) * 16 + (((nx * 16.0) as usize).min(15));
-                            if !patch_cell_matches(&im.patch_grid, nx, ny, live_im.patch_grid[idx], 36) {
-                                return Err(DesktopError::stale(
-                                    "Visual patch at click coordinates changed since screenshot; re-observe with `get_app_state`.",
-                                ));
-                            }
+        let explicit_verify = params.verify_patch == Some(true);
+        let verify_meta = if explicit_verify {
+            let sid = params
+                .screenshot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DesktopError::invalid_args(
+                        "`verify_patch: true` requires `screenshot_id` from a prior `get_app_state(include_screenshot: true)` call.",
+                    )
+                })?;
+            let matched = img_meta
+                .filter(|m| m.screenshot_id == sid)
+                .cloned()
+                .or_else(|| {
+                    session
+                        .get_screenshot(sid)
+                        .filter(|c| c.window_id == win.window_id)
+                        .and_then(|c| c.image_meta.map(|arc| (*arc).clone()))
+                })
+                .or_else(|| {
+                    session
+                        .get_screen_screenshot(sid)
+                        .map(|c| (*c.image_meta).clone())
+                });
+            let Some(meta) = matched else {
+                return Err(DesktopError::stale(format!(
+                    "Unknown or expired `screenshot_id` `{sid}` for `verify_patch: true`; call `get_app_state(include_screenshot: true)` again."
+                )));
+            };
+            Some(meta)
+        } else if cfg.verify_visual_patch {
+            img_meta.cloned()
+        } else {
+            None
+        };
+        if let Some(ref im) = verify_meta {
+            if im.patch_grid.len() == 256 {
+                if let Ok((_, live_im)) = capture_region_encoded(
+                    win.bounds,
+                    Some(win.window_id as u32),
+                    false,
+                    None,
+                    im.width.max(im.height),
+                    ImageFormat::Jpeg,
+                    DEFAULT_MAX_IMAGE_BYTES,
+                    None,
+                    &[],
+                    None,
+                ) {
+                    if live_im.patch_grid.len() == 256 {
+                        let nx = ((rx - win.bounds.x) / win.bounds.width.max(1.0)).clamp(0.0, 0.9999);
+                        let ny = ((ry - win.bounds.y) / win.bounds.height.max(1.0)).clamp(0.0, 0.9999);
+                        let idx = (((ny * 16.0) as usize).min(15)) * 16 + (((nx * 16.0) as usize).min(15));
+                        if !patch_cell_matches(&im.patch_grid, nx, ny, live_im.patch_grid[idx], 36) {
+                            return Err(DesktopError::stale(
+                                "Visual patch at click coordinates changed since screenshot; re-observe with `get_app_state`.",
+                            ));
                         }
                     }
+                } else if explicit_verify {
+                    return Err(DesktopError::state_unavailable(
+                        "Unable to capture live visual patch for `verify_patch: true`; re-observe with `get_app_state`.",
+                    ));
                 }
+            } else if explicit_verify {
+                return Err(DesktopError::stale(
+                    "Cached screenshot lacks visual patch metadata for `verify_patch: true`; call `get_app_state(include_screenshot: true)` again.",
+                ));
             }
         }
         (rx, ry, win.window_id, win.pid)
@@ -3690,7 +3742,7 @@ pub fn click(
                 return Ok(ActionReceipt {
                     delivery: DeliveryStatus::DeliveredUnverified,
                     via: "ydotool".into(),
-                    message: format!("Clicked ({sx:.0}, {sy:.0}) via Wayland ydotool."),
+                    message: format!("Clicked at screen ({sx:.0}, {sy:.0}) via Wayland ydotool."),
                     window_id: wid,
                     pre_action_tree_hash: None,
                     allow_hash_verification: false,
@@ -3710,7 +3762,7 @@ pub fn click(
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
                 via: "dotool".into(),
-                message: format!("Clicked ({sx:.0}, {sy:.0}) via Wayland dotool."),
+                message: format!("Clicked at screen ({sx:.0}, {sy:.0}) via Wayland dotool."),
                 window_id: wid,
                 pre_action_tree_hash: None,
                 allow_hash_verification: false,
@@ -3735,7 +3787,7 @@ pub fn click(
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
                 via: "x11_xtest".into(),
-                message: format!("Clicked ({sx:.0}, {sy:.0}) via X11 XTest."),
+                message: format!("Clicked at screen ({sx:.0}, {sy:.0}) via X11 XTest."),
                 window_id: wid,
                 pre_action_tree_hash: None,
                 allow_hash_verification: false,
@@ -3760,7 +3812,7 @@ pub fn click(
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
-        message: format!("Clicked ({sx:.0}, {sy:.0}) via xdotool."),
+        message: format!("Clicked at screen ({sx:.0}, {sy:.0}) via xdotool."),
         window_id: wid,
         pre_action_tree_hash: None,
         allow_hash_verification: false,
@@ -3839,7 +3891,7 @@ pub fn hover(
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
                 via: "ydotool".into(),
-                message: format!("Hovered pointer at ({sx:.0}, {sy:.0}) via Wayland ydotool."),
+                message: format!("Hovered pointer at screen ({sx:.0}, {sy:.0}) via Wayland ydotool."),
                 window_id: wid,
                 pre_action_tree_hash: None,
                 allow_hash_verification: false,
@@ -3853,7 +3905,7 @@ pub fn hover(
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
                 via: "dotool".into(),
-                message: format!("Hovered pointer at ({sx:.0}, {sy:.0}) via Wayland dotool."),
+                message: format!("Hovered pointer at screen ({sx:.0}, {sy:.0}) via Wayland dotool."),
                 window_id: wid,
                 pre_action_tree_hash: None,
                 allow_hash_verification: false,
@@ -3873,7 +3925,7 @@ pub fn hover(
             return Ok(ActionReceipt {
                 delivery: DeliveryStatus::DeliveredUnverified,
                 via: "x11_xtest".into(),
-                message: format!("Hovered pointer at ({sx:.0}, {sy:.0}) via X11 XTest."),
+                message: format!("Hovered pointer at screen ({sx:.0}, {sy:.0}) via X11 XTest."),
                 window_id: wid,
                 pre_action_tree_hash: None,
                 allow_hash_verification: false,
@@ -3895,7 +3947,7 @@ pub fn hover(
     Ok(ActionReceipt {
         delivery: DeliveryStatus::DeliveredUnverified,
         via: "xdotool".into(),
-        message: format!("Hovered pointer at ({sx:.0}, {sy:.0})."),
+        message: format!("Hovered pointer at screen ({sx:.0}, {sy:.0})."),
         window_id: wid,
         pre_action_tree_hash: None,
         allow_hash_verification: false,
@@ -5610,13 +5662,13 @@ pub fn manage_window(
     cfg: &DesktopConfig,
     session: &SessionStore,
 ) -> Result<ActionReceipt, DesktopError> {
+    ensure_display_session()?;
+    let win = resolve_live_window(params.window_id, &params.app)?;
     if params.action == "close" && cfg.safety_mode.is_active() && !params.confirm {
         return Err(DesktopError::perm_denied(
             "[SafetyGate] Confirmation required (retry with `confirm: true`): closing a window.",
         ));
     }
-    ensure_display_session()?;
-    let win = resolve_live_window(params.window_id, &params.app)?;
     if matches!(
         params.action.as_str(),
         "snap_left" | "snap_right" | "center"
@@ -5718,13 +5770,42 @@ pub fn manage_window(
         session.remove_window(win.window_id);
         remove_atspi_window(win.window_id);
     }
+    // Brief post-action verification so callers know whether the WM applied the state transition.
+    std::thread::sleep(Duration::from_millis(60));
+    let verified = match params.action.as_str() {
+        "close" => resolve_live_window(Some(win.window_id), &params.app).is_err(),
+        "minimize" => resolve_live_window(Some(win.window_id), &params.app)
+            .map(|w| w.is_minimized)
+            .unwrap_or(false),
+        "maximize" => resolve_live_window(Some(win.window_id), &params.app)
+            .map(|w| w.is_maximized)
+            .unwrap_or(false),
+        "restore" => resolve_live_window(Some(win.window_id), &params.app)
+            .map(|w| !w.is_minimized && !w.is_maximized)
+            .unwrap_or(false),
+        _ => false,
+    };
+    let (delivery, message) = if verified {
+        (
+            DeliveryStatus::DeliveredVerified,
+            format!(
+                "Applied and verified Linux window action `{}` on [{}].",
+                params.action, win.window_id
+            ),
+        )
+    } else {
+        (
+            DeliveryStatus::DeliveredUnverified,
+            format!(
+                "Requested Linux window action `{}` on [{}] (window manager state change not yet confirmed).",
+                params.action, win.window_id
+            ),
+        )
+    };
     Ok(ActionReceipt {
-        delivery: DeliveryStatus::DeliveredUnverified,
+        delivery,
         via: via_label,
-        message: format!(
-            "Requested Linux window action `{}` on [{}].",
-            params.action, win.window_id
-        ),
+        message,
         window_id: win.window_id,
         pre_action_tree_hash: None,
         allow_hash_verification: false,

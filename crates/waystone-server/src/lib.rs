@@ -132,6 +132,9 @@ async fn security_middleware(
     if !is_allowed_host(req.headers()) {
         return (StatusCode::FORBIDDEN, "Forbidden Host").into_response();
     }
+    if !mcp_routes::is_allowed_origin(req.headers()) {
+        return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
+    }
     let path = req.uri().path();
     let requires_auth = !matches!(path, "/health" | "/oauth/callback");
     if requires_auth {
@@ -161,6 +164,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(mcp_routes::router())
         .merge(skill_routes::router())
         .merge(oauth_routes::router())
+        .layer(axum::extract::DefaultBodyLimit::max(512 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_middleware,

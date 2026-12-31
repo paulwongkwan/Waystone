@@ -1027,4 +1027,66 @@ mod tests {
             focused.content
         );
     }
+
+    #[tokio::test]
+    async fn app_input_guards_and_verify_patch_reject_bogus_screenshot_id() {
+        let session = Arc::new(SessionStore::new());
+        let cfg = DesktopConfig::default();
+
+        // Linux D: wildcard "*" and hex window ID in `app` are rejected with InvalidArgs.
+        let star = exec("get_app_state", json!({"app": "*"}), cfg.clone(), Arc::clone(&session)).await;
+        assert!(star.is_error);
+        assert_eq!(star.structured_content.unwrap()["code"], "INVALID_ARGS");
+
+        let hex = exec("get_app_state", json!({"app": "0x2800004"}), cfg.clone(), Arc::clone(&session)).await;
+        assert!(hex.is_error);
+        assert_eq!(hex.structured_content.unwrap()["code"], "INVALID_ARGS");
+
+        // Linux D-1 / I-1: punctuation-only query does not match; error tokens strip control/HTML chars and cap length.
+        assert_eq!(
+            crate::backend::common::match_linux_app_query(
+                "-",
+                "Antigravity",
+                "antigravity-app",
+                "antigravity-app",
+                "antigravity-app",
+                1234,
+            ),
+            None
+        );
+        let sanitized = crate::model::sanitize_error_token("<script>alert(1)</script>\0\n\t");
+        assert!(!sanitized.contains('<') && !sanitized.contains('>') && !sanitized.contains('\0'));
+
+        // Linux D-2: unknown window_id returns STALE with actionable list_apps/list_windows hint.
+        let close_confirmed = exec(
+            "manage_window",
+            json!({"window_id": 999_999_999, "action": "close", "confirm": true}),
+            cfg.clone(),
+            Arc::clone(&session),
+        )
+        .await;
+        assert!(close_confirmed.is_error);
+        assert_eq!(close_confirmed.structured_content.unwrap()["code"], "STALE");
+        let stale_txt = match &close_confirmed.content[0] {
+            DesktopContent::Text(t) => t.as_str(),
+            _ => "",
+        };
+        assert!(
+            stale_txt.contains("list_apps") && stale_txt.contains("list_windows"),
+            "Stale error should suggest list_apps/list_windows, got: {stale_txt}"
+        );
+
+        // WS-0021: every Desktop Pilot schema property has a description (including nested drag/region/annotate/batch).
+        for def in schema::all_tool_definitions() {
+            if let Some(props) = def.input_schema.get("properties").and_then(|v| v.as_object()) {
+                for (k, v) in props {
+                    assert!(
+                        v.get("description").and_then(|d| d.as_str()).is_some_and(|s| !s.is_empty()),
+                        "Desktop Pilot tool `{}` property `{k}` missing description",
+                        def.name
+                    );
+                }
+            }
+        }
+    }
 }

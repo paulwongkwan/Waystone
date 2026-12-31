@@ -32,6 +32,19 @@ impl McpGateway {
         limit: usize,
         schema_format: SchemaFormat,
     ) -> Result<Value> {
+        self.search_tools_with_format_paged(query, plugin_filter, limit, 1, schema_format)
+    }
+
+    pub fn search_tools_with_format_paged(
+        &self,
+        query: &str,
+        plugin_filter: Option<&str>,
+        limit: usize,
+        page: usize,
+        schema_format: SchemaFormat,
+    ) -> Result<Value> {
+        let page = page.max(1);
+        let limit = limit.max(1);
         self.metrics
             .search_queries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -136,7 +149,7 @@ impl McpGateway {
             })
             .collect();
 
-        let mut hits = rank_documents(query, &candidates, limit);
+        let mut hits = rank_documents(query, &candidates, candidates.len().max(1));
         if plugin_filter.is_none() && !query.trim().is_empty() && hits.len() > 1 {
             let cutoff = hits[0].score * 0.30;
             let mut idx = 1;
@@ -149,6 +162,9 @@ impl McpGateway {
             }
             hits.truncate(idx);
         }
+        let tools_total = hits.len();
+        let offset = (page - 1).saturating_mul(limit);
+        let page_hits = hits.into_iter().skip(offset).take(limit);
         let by_id: HashMap<&str, &ToolRecord> = tools
             .iter()
             .map(|t| (t.qualified_name.as_str(), t))
@@ -159,8 +175,7 @@ impl McpGateway {
         } else {
             160
         };
-        let results: Vec<Value> = hits
-            .into_iter()
+        let results: Vec<Value> = page_hits
             .filter_map(|h| {
                 let rec = by_id.get(h.id.as_str())?;
                 let mut obj = json!({
@@ -186,16 +201,26 @@ impl McpGateway {
             .filter(|pid| !tools.iter().any(|t| t.plugin_id == **pid))
             .map(|pid| {
                 let err = self.read_plugin_errors().get(pid).cloned();
-                json!({
+                let mut item = json!({
                     "plugin_id": pid,
                     "last_error": err
-                })
+                });
+                if item["last_error"].is_null() {
+                    item["hint"] = json!(
+                        "Enabled plugin has 0 indexed tools and no recorded error yet; verify the upstream server is reachable and refresh tools."
+                    );
+                }
+                item
             })
             .collect();
 
+        let has_more = offset.saturating_add(results.len()) < tools_total;
         let mut payload = json!({
             "query": query,
             "count": results.len(),
+            "tools_total": tools_total,
+            "page": page,
+            "has_more": has_more,
             "tools": results
         });
         if !results.is_empty() {
@@ -255,7 +280,8 @@ pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
                     "qualified_name": { "type": "string", "description": "Qualified skill name (`owner/name`) or unambiguous short skill name" },
                     "include_files": { "type": "boolean", "description": "Include contents of bundled scripts/references (default false)" }
                 },
-                "required": ["qualified_name"]
+                "required": ["qualified_name"],
+                "additionalProperties": false
             }),
             annotations: Some(ToolAnnotations {
                 read_only_hint: Some(true),
@@ -275,19 +301,23 @@ pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
                 "properties": {
                     "name": { "type": "string", "description": "Catalog plugin ID/name to attach, or display name for a new custom server" },
                     "id": { "type": "string", "description": "Optional explicit plugin ID slug" },
-                    "json": { "description": "Raw MCP JSON string or object (`{\"mcpServers\": {...}}`)" },
-                    "description": { "type": "string" },
-                    "category": { "type": "string" },
+                    "json": {
+                        "anyOf": [{ "type": "string" }, { "type": "object" }],
+                        "description": "Raw MCP JSON string or object (`{\"mcpServers\": {...}}`)"
+                    },
+                    "description": { "type": "string", "description": "Short human-readable description for a custom server" },
+                    "category": { "type": "string", "description": "Category label for grouping in the Waystone catalog (default \"Custom\")" },
                     "command": { "type": "string", "description": "Stdio executable (mutually exclusive with `url`)" },
-                    "args": { "type": "array", "items": { "type": "string" } },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "env_keys": { "type": "array", "items": { "type": "string" } },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Command-line arguments passed to the stdio executable" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables map (`KEY: value`) stored encrypted for the server" },
+                    "env_keys": { "type": "array", "items": { "type": "string" }, "description": "Environment variable keys required by the server before enabling" },
                     "url": { "type": "string", "description": "Streamable HTTP endpoint URL (mutually exclusive with `command`)" },
-                    "auth_mode": { "type": "string", "enum": ["none", "oauth2", "bearer"] },
-                    "bearer_secret_key": { "type": "string" },
-                    "bearer_token": { "type": "string" },
-                    "attach": { "type": "boolean" }
-                }
+                    "auth_mode": { "type": "string", "enum": ["none", "oauth2", "bearer"], "description": "Authentication mode for a remote HTTP server" },
+                    "bearer_secret_key": { "type": "string", "description": "Vault secret key name used for Bearer token authentication" },
+                    "bearer_token": { "type": "string", "description": "Bearer token value stored encrypted in Waystone's vault" },
+                    "attach": { "type": "boolean", "description": "Enable and index the plugin immediately after adding (default true)" }
+                },
+                "additionalProperties": false
             }),
             annotations: Some(ToolAnnotations {
                 read_only_hint: Some(false),
@@ -308,7 +338,8 @@ pub(super) fn waystone_builtin_control_tools() -> Vec<ToolRecord> {
                     "name": { "type": "string", "description": "Plugin ID or display name to detach/remove" },
                     "delete_custom": { "type": "boolean", "description": "Permanently delete a custom server (default false)" }
                 },
-                "required": ["name"]
+                "required": ["name"],
+                "additionalProperties": false
             }),
             annotations: Some(ToolAnnotations {
                 read_only_hint: Some(false),
@@ -352,7 +383,7 @@ pub fn gateway_meta_tools_for(enabled: &[PluginManifest]) -> Vec<McpToolDef> {
                     "kind": { "type": "string", "enum": ["all", "tools", "skills"], "default": "all" },
                     "plugin": { "type": "string", "description": "Optional plugin ID filter (or \"waystone\")" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results (default 5 tools / 20 skills)" },
-                    "page": { "type": "integer", "minimum": 1, "description": "1-based page number for paginated skill results (kind: \"skills\")" },
+                    "page": { "type": "integer", "minimum": 1, "description": "1-based page number for paginated tool or skill results (default 1)" },
                     "schema_format": { "type": "string", "enum": ["ts", "json", "none"], "default": "ts", "description": "Parameter format: compact TypeScript signature (default), full JSON Schema, or none" }
                 }
             }),

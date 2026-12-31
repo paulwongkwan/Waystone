@@ -356,6 +356,21 @@ async fn mcp_post_handler(
         )
             .into_response();
     }
+    if let Some(accept_raw) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        let lower = accept_raw.trim().to_ascii_lowercase();
+        if !lower.is_empty()
+            && !lower.contains("application/json")
+            && !lower.contains("text/event-stream")
+            && !lower.contains("application/*")
+            && !lower.contains("*/*")
+        {
+            return (
+                StatusCode::NOT_ACCEPTABLE,
+                "Accept header must allow application/json or text/event-stream",
+            )
+                .into_response();
+        }
+    }
     let incoming_session = match extract_session_id(&headers) {
         Ok(s) => s,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -485,7 +500,7 @@ async fn mcp_post_handler(
             }
             let eff_session = session_id.as_deref().unwrap_or("default");
             let resp = match state.gateway.handle_rpc_in_session(eff_session, req).await {
-                Some(resp) if wants_sse => {
+                Some(resp) if wants_sse && resp.error.is_none() => {
                     let data = serde_json::to_string(&resp).unwrap_or_default();
                     let stream = futures_util::stream::once(async move {
                         Ok::<Event, Infallible>(Event::default().event("message").data(data))

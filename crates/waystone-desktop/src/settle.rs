@@ -500,6 +500,8 @@ pub async fn wait_settle_async(baseline: EventBaseline, max_limit: Duration) -> 
     let mut settle = Settle::begin(baseline.captured_at, baseline.before, rules);
     loop {
         let notified = h.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let activity = h.activity(baseline.pid);
         match settle.poll(Instant::now(), activity) {
             Poll::Done(outcome) => {
@@ -514,7 +516,7 @@ pub async fn wait_settle_async(baseline: EventBaseline, max_limit: Duration) -> 
                 }
                 tokio::select! {
                     biased;
-                    _ = notified => {}
+                    _ = &mut notified => {}
                     _ = tokio::time::sleep(wait) => {}
                 }
             }
@@ -533,6 +535,8 @@ pub async fn wait_for_event_or_timeout(pid: u32, since_events: u64, timeout: Dur
     let deadline = Instant::now() + timeout;
     loop {
         let notified = h.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if h.activity(pid).events > since_events {
             return true;
         }
@@ -542,7 +546,7 @@ pub async fn wait_for_event_or_timeout(pid: u32, since_events: u64, timeout: Dur
         }
         tokio::select! {
             biased;
-            _ = notified => {}
+            _ = &mut notified => {}
             _ = tokio::time::sleep(rem) => return h.activity(pid).events > since_events,
         }
     }

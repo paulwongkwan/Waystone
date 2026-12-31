@@ -191,6 +191,11 @@ pub fn match_linux_app_query(
     {
         return Some(3);
     }
+    // Require at least one alphanumeric character for substring matching so
+    // punctuation-only queries (e.g. `"-"`, `"/"`) do not spuriously match.
+    if !q.chars().any(|c| c.is_alphanumeric()) {
+        return None;
+    }
     if (!exe_low.is_empty() && exe_low.contains(&q))
         || (!comm_low.is_empty() && comm_low.contains(&q))
         || (!class_low.is_empty() && class_low.contains(&q))

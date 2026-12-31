@@ -2707,4 +2707,187 @@ for line in sys.stdin:
         );
         gw.shutdown_all().await;
     }
+
+    #[tokio::test]
+    async fn bug_hunt_fixes_pagination_schema_validation_and_rpc_hygiene() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::open_path(dir.path().join("secrets.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.watched_skill_dirs.clear();
+        cfg.plugins.insert(
+            "cloudflare-docs".into(),
+            PluginUserConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        cfg.plugins.insert(
+            "anthropic-docs".into(),
+            PluginUserConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let gw = McpGateway::new(db.clone(), cfg, vault).unwrap();
+
+        // WS-0001: >50 tools in one plugin must paginate cleanly with tools_total & has_more.
+        let many_tools: Vec<ToolRecord> = (1..=55)
+            .map(|i| ToolRecord {
+                qualified_name: format!("cloudflare-docs__tool_{i:02}"),
+                plugin_id: "cloudflare-docs".into(),
+                tool_name: format!("tool_{i:02}"),
+                description: format!("Synthetic tool #{i}"),
+                input_schema: json!({"type": "object", "properties": {}}),
+                annotations: None,
+                updated_at: "2026-12-31T00:00:00Z".into(),
+            })
+            .collect();
+        db.replace_plugin_tools("cloudflare-docs", &many_tools).unwrap();
+
+        let p1_res = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"plugin": "cloudflare-docs", "kind": "tools", "limit": 50, "page": 1}),
+            )
+            .await;
+        assert!(!p1_res.is_error);
+        let p1: Value = serde_json::from_str(p1_res.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(p1["count"], 50);
+        assert_eq!(p1["tools_total"], 55);
+        assert_eq!(p1["page"], 1);
+        assert_eq!(p1["has_more"], true);
+
+        let p2_res = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"plugin": "cloudflare-docs", "kind": "tools", "limit": 50, "page": 2}),
+            )
+            .await;
+        assert!(!p2_res.is_error);
+        let p2: Value = serde_json::from_str(p2_res.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(p2["count"], 5);
+        assert_eq!(p2["tools_total"], 55);
+        assert_eq!(p2["page"], 2);
+        assert_eq!(p2["has_more"], false);
+
+        // WS-0002: enabled-but-unindexed plugin includes actionable hint when last_error is null.
+        let unidx_res = gw
+            .handle_meta_tool_call(
+                "search_tools",
+                json!({"plugin": "anthropic-docs", "kind": "tools", "limit": 10}),
+            )
+            .await;
+        let unidx: Value =
+            serde_json::from_str(unidx_res.content[0].text.as_deref().unwrap()).unwrap();
+        assert!(
+            unidx["unindexed_enabled_plugins"][0]["hint"]
+                .as_str()
+                .is_some_and(|s| s.contains("0 indexed tools")),
+            "expected hint on unindexed plugin: {unidx}"
+        );
+
+        // WS-0023: empty call_tool {} mentions both `name` and `code`.
+        let empty_call = gw.handle_meta_tool_call("call_tool", json!({})).await;
+        assert!(empty_call.is_error);
+        let empty_msg = empty_call.content[0].text.as_deref().unwrap();
+        assert!(empty_msg.contains("name") && empty_msg.contains("code"));
+
+        // Linux C: nested call_tool({name: "search_tools"}) explains top-level tool rule.
+        let nested = gw
+            .handle_meta_tool_call("call_tool", json!({"name": "search_tools"}))
+            .await;
+        assert!(nested.is_error);
+        assert!(nested.content[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("top-level MCP tool"));
+
+        // WS-0010 & Linux A: schema validator enforces object-typed additionalProperties & lists enum values.
+        let map_schema = json!({
+            "type": "object",
+            "properties": {
+                "format": { "type": "string", "enum": ["jpeg", "png"] },
+                "texts": { "type": "object", "additionalProperties": { "type": "string" } }
+            }
+        });
+        let enum_err = super::schema_validate::validate_arguments_against_schema(
+            &map_schema,
+            &json!({"format": "bmp"}),
+        )
+        .unwrap_err();
+        assert!(
+            enum_err.contains("\"jpeg\"") && enum_err.contains("\"png\""),
+            "enum error should list allowed values: {enum_err}"
+        );
+        let ap_err = super::schema_validate::validate_arguments_against_schema(
+            &map_schema,
+            &json!({"texts": {"a": 123}}),
+        )
+        .unwrap_err();
+        assert!(ap_err.contains("must be a string"), "got: {ap_err}");
+        assert!(super::schema_validate::validate_arguments_against_schema(
+            &map_schema,
+            &json!({"texts": {"a": "hello"}}),
+        )
+        .is_ok());
+
+        // WS-0332..0334 & WS-1185: waystone admin tool schemas have strict additionalProperties and json anyOf.
+        let add_def = super::search_tools::waystone_builtin_control_tools()
+            .into_iter()
+            .find(|t| t.qualified_name == "waystone__add_plugin")
+            .unwrap();
+        assert_eq!(add_def.input_schema["additionalProperties"], json!(false));
+        assert!(add_def.input_schema["properties"]["json"]["anyOf"].is_array());
+        assert!(super::schema_validate::validate_arguments_against_schema(
+            &add_def.input_schema,
+            &json!({"json": "{\"mcpServers\":{}}"}),
+        )
+        .is_ok());
+        assert!(super::schema_validate::validate_arguments_against_schema(
+            &add_def.input_schema,
+            &json!({"json": {"mcpServers": {}}}),
+        )
+        .is_ok());
+        assert!(super::schema_validate::validate_arguments_against_schema(
+            &add_def.input_schema,
+            &json!({"bogus_key": 1}),
+        )
+        .is_err());
+
+        // Linux F: non-object params on list/get RPCs -> -32602; non-skill URI on resources/read -> -32002 without echo.
+        for method in [
+            "tools/list",
+            "prompts/list",
+            "resources/list",
+            "resources/templates/list",
+            "skills/list",
+            "prompts/get",
+            "skills/get",
+        ] {
+            let bad_req: JsonRpcRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": ["not-an-object"]
+            }))
+            .unwrap();
+            let resp = gw.handle_rpc(bad_req).await.unwrap();
+            assert_eq!(
+                resp.error.unwrap().code,
+                -32602,
+                "method `{method}` should reject array params with -32602"
+            );
+        }
+
+        let bad_res: JsonRpcRequest = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}"#,
+        )
+        .unwrap();
+        let bad_res_resp = gw.handle_rpc(bad_res).await.unwrap();
+        let res_err = bad_res_resp.error.unwrap();
+        assert_eq!(res_err.code, -32002);
+        assert!(!res_err.message.contains("/etc/passwd"));
+    }
 }

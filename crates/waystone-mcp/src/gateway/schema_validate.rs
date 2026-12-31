@@ -124,7 +124,12 @@ fn validate_json_value_inner(
 
     if let Some(enum_vals) = s_obj.get("enum").and_then(|v| v.as_array()) {
         if !enum_vals.iter().any(|e| e == val) {
-            return Err(format!("`{path}` must be one of the allowed enum values"));
+            let allowed: Vec<String> = enum_vals.iter().take(20).map(|e| e.to_string()).collect();
+            let suffix = if enum_vals.len() > 20 { ", ..." } else { "" };
+            return Err(format!(
+                "`{path}` must be one of: {}{suffix}",
+                allowed.join(", ")
+            ));
         }
     }
 
@@ -199,6 +204,21 @@ fn validate_object_keywords(
                     continue;
                 }
                 validate_json_value_inner(root, prop_schema, v, k, visited_refs, depth + 1)?;
+            }
+        }
+    }
+    if let Some(ap_schema) = s_obj.get("additionalProperties").filter(|v| v.is_object()) {
+        for (k, v) in obj {
+            if !props.is_some_and(|m| m.contains_key(k)) {
+                let child_path = format!("{path}.{k}");
+                validate_json_value_inner(
+                    root,
+                    ap_schema,
+                    v,
+                    &child_path,
+                    visited_refs,
+                    depth + 1,
+                )?;
             }
         }
     }

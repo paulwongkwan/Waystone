@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.0.1}"
+VERSION="${1:-1.0.2}"
 RAW_ARCH="${2:-$(uname -m)}"
 case "$RAW_ARCH" in
   x86_64|amd64)

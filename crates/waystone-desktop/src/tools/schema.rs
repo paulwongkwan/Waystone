@@ -38,7 +38,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                 "type": "object",
                 "properties": {
                     "display": { "type": "string", "description": "Display id (e.g. display-1), 1-based index, \"primary\", device name, or \"all\"/omitted" },
-                    "max_image_edge": { "type": "integer", "minimum": 256, "description": "Max screenshot long edge in pixels (default 1280)" },
+                    "max_image_edge": { "type": "integer", "minimum": 256, "maximum": 4096, "description": "Max screenshot long edge in pixels (default 1280)" },
                     "image_format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Screenshot encoding format (default jpeg)" },
                     "max_image_bytes": { "type": "integer", "minimum": 16384, "maximum": 2000000, "description": "Adaptive raw image byte budget (default 110000)" },
                     "since_image_hash": { "type": "string", "description": "Previous image_hash to check for visual changes" },
@@ -48,12 +48,12 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                         "type": "object",
                         "description": "Optional crop rectangle (physical px relative to captured origin by default, or set coord_space=\"normalized\" for 0..=1000 / \"screenshot\" with screenshot_id)",
                         "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
-                            "width": { "type": "number", "exclusiveMinimum": 0 },
-                            "height": { "type": "number", "exclusiveMinimum": 0 },
-                            "coord_space": { "type": "string", "enum": ["window", "screen", "screenshot", "normalized"] },
-                            "screenshot_id": { "type": "string" }
+                            "x": { "type": "number", "description": "Region left X coordinate" },
+                            "y": { "type": "number", "description": "Region top Y coordinate" },
+                            "width": { "type": "number", "exclusiveMinimum": 0, "description": "Region width (> 0)" },
+                            "height": { "type": "number", "exclusiveMinimum": 0, "description": "Region height (> 0)" },
+                            "coord_space": { "type": "string", "enum": ["window", "screen", "screenshot", "normalized"], "description": "Coordinate space for the region rectangle" },
+                            "screenshot_id": { "type": "string", "description": "Cached screenshot ID when coord_space=\"screenshot\"" }
                         },
                         "required": ["x", "y", "width", "height"],
                         "additionalProperties": false
@@ -102,9 +102,9 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                         ],
                         "description": "Max characters per element text/value (default 500 or \"max\"). Note: TreeHash hashes the rendered tree at the requested text_limit/interactive_only settings."
                     },
-                    "max_tree_nodes": { "type": "integer", "minimum": 1, "description": "Max accessibility nodes (default 1200)" },
-                    "max_tree_depth": { "type": "integer", "minimum": 1, "description": "Max accessibility tree depth (default 64)" },
-                    "max_image_edge": { "type": "integer", "minimum": 256, "description": "Max screenshot long edge in pixels (default 1280)" },
+                    "max_tree_nodes": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Max accessibility nodes (default 1200)" },
+                    "max_tree_depth": { "type": "integer", "minimum": 1, "maximum": 256, "description": "Max accessibility tree depth (default 64)" },
+                    "max_image_edge": { "type": "integer", "minimum": 256, "maximum": 4096, "description": "Max screenshot long edge in pixels (default 1280)" },
                     "image_format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg", "description": "Screenshot format (default jpeg)" },
                     "max_image_bytes": { "type": "integer", "minimum": 16384, "maximum": 2000000, "description": "Adaptive raw image byte budget (default 110000)" },
                     "since_tree_hash": {
@@ -125,12 +125,12 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                         "type": "object",
                         "description": "Optional crop rectangle (window-local px by default, or set coord_space=\"normalized\" for 0..=1000 / \"screenshot\" with screenshot_id for 2-step zoom)",
                         "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
-                            "width": { "type": "number", "exclusiveMinimum": 0 },
-                            "height": { "type": "number", "exclusiveMinimum": 0 },
-                            "coord_space": { "type": "string", "enum": ["window", "screen", "screenshot", "normalized"] },
-                            "screenshot_id": { "type": "string" }
+                            "x": { "type": "number", "description": "Region left X coordinate" },
+                            "y": { "type": "number", "description": "Region top Y coordinate" },
+                            "width": { "type": "number", "exclusiveMinimum": 0, "description": "Region width (> 0)" },
+                            "height": { "type": "number", "exclusiveMinimum": 0, "description": "Region height (> 0)" },
+                            "coord_space": { "type": "string", "enum": ["window", "screen", "screenshot", "normalized"], "description": "Coordinate space for the region rectangle" },
+                            "screenshot_id": { "type": "string", "description": "Cached screenshot ID when coord_space=\"screenshot\"" }
                         },
                         "required": ["x", "y", "width", "height"],
                         "additionalProperties": false
@@ -168,7 +168,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "wait_for_role": { "type": "string", "description": "Role name to wait for" },
                     "wait_for_visual_change": { "type": "boolean", "default": false, "description": "Wait until the window screenshot visually changes" },
                     "absent": { "type": "boolean", "default": false, "description": "Wait until matching text/role disappears" },
-                    "settle_ms": { "type": "integer", "minimum": 50, "description": "Steady-tree settle window in ms (default 150)" },
+                    "settle_ms": { "type": "integer", "minimum": 50, "maximum": 5000, "description": "Steady-tree settle window in ms (default 150)" },
                     "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Max wait duration in ms (default 5000)" }
                 },
                 "additionalProperties": false
@@ -183,7 +183,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Specific window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
-                    "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
+                    "element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Element index from get_app_state or query_elements" },
                     "ocr_text": { "type": "string", "description": "Visible text phrase to locate via OCR/AX and click its center (ideal for canvas/GPU apps)" },
                     "x": { "type": "number", "description": "X coordinate" },
                     "y": { "type": "number", "description": "Y coordinate" },
@@ -193,7 +193,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "mouse_button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default left)" },
                     "click_method": { "type": "string", "enum": ["auto", "accessibility", "app_post", "global"], "description": "Click delivery method (default auto)" },
                     "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional modifier keys held during click" },
-                    "verify_patch": { "type": "boolean", "description": "Verify 16x16 visual patch matches cached screenshot before clicking" },
+                    "verify_patch": { "type": "boolean", "description": "Verify 16x16 visual patch matches cached screenshot before clicking (coordinate clicks only; requires a valid cached screenshot_id)" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
@@ -209,7 +209,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
-                    "element_index": { "type": "integer", "minimum": 1, "description": "Element index from get_app_state or query_elements" },
+                    "element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Element index from get_app_state or query_elements" },
                     "ocr_text": { "type": "string", "description": "Visible text phrase to locate via OCR/AX and click its center (ideal for canvas/GPU apps)" },
                     "x": { "type": "number", "description": "X coordinate" },
                     "y": { "type": "number", "description": "Y coordinate" },
@@ -231,7 +231,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
-                    "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
+                    "element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Element index" },
                     "action": { "type": "string", "enum": ["invoke", "default_action", "toggle", "select", "expand", "collapse", "focus", "scroll_into_view", "increment", "decrement"], "description": "Accessibility action name" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
@@ -250,12 +250,12 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
-                    "element_index": { "type": "integer", "minimum": 1, "description": "Target element index" },
+                    "element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Target element index" },
                     "x": { "type": "number", "description": "X coordinate (if element target omitted)" },
                     "y": { "type": "number", "description": "Y coordinate (if element target omitted)" },
                     "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for (x, y)" },
                     "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\"" },
-                    "pages": { "type": "number", "exclusiveMinimum": 0, "description": "Viewport pages to scroll (> 0, default 1)" },
+                    "pages": { "type": "number", "minimum": 0.05, "maximum": 50, "description": "Viewport pages to scroll (0.05..=50, default 1)" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
                 },
                 "required": ["direction"],
@@ -271,13 +271,13 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "from_element_id": { "type": "string", "description": "Source element ID from get_app_state or query_elements" },
-                    "from_element_index": { "type": "integer", "minimum": 1, "description": "Source element index" },
+                    "from_element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Source element index" },
                     "to_element_id": { "type": "string", "description": "Destination element ID from get_app_state or query_elements" },
-                    "to_element_index": { "type": "integer", "minimum": 1, "description": "Destination element index" },
-                    "from_x": { "type": "number" },
-                    "from_y": { "type": "number" },
-                    "to_x": { "type": "number" },
-                    "to_y": { "type": "number" },
+                    "to_element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Destination element index" },
+                    "from_x": { "type": "number", "description": "Drag start X coordinate" },
+                    "from_y": { "type": "number", "description": "Drag start Y coordinate" },
+                    "to_x": { "type": "number", "description": "Drag destination X coordinate" },
+                    "to_y": { "type": "number", "description": "Drag destination Y coordinate" },
                     "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for drag endpoints" },
                     "screenshot_id": { "type": "string", "description": "Screenshot ID for coord_space=\"screenshot\"" },
                     "mouse_button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left", "description": "Mouse button held during drag (default left)" },
@@ -300,7 +300,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "text": { "type": "string", "minLength": 1, "description": "Non-empty literal text to type" },
                     "element_id": { "type": "string", "description": "Element ID to focus before typing" },
-                    "element_index": { "type": "integer", "minimum": 1, "description": "Optional element index to focus before typing" },
+                    "element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional element index to focus before typing" },
                     "key_method": { "type": "string", "enum": ["auto", "global"], "description": "Keyboard delivery method (default auto)" },
                     "input_mode": { "type": "string", "enum": ["auto", "keys", "paste"], "default": "auto", "description": "Text entry mode: auto/keys (keystrokes) or paste (fast clipboard paste with automatic clipboard restore)" },
                     "clear_first": { "type": "boolean", "default": false, "description": "Select-all and clear the target field before typing" },
@@ -338,7 +338,7 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                     "app": { "type": "string", "description": "App name, executable, window title, or PID (optional when `window_id` is provided)" },
                     "window_id": { "type": "integer", "minimum": 1, "description": "Optional window_id from list_windows" },
                     "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements" },
-                    "element_index": { "type": "integer", "minimum": 1, "description": "Element index" },
+                    "element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Element index" },
                     "value": { "type": "string", "description": "Value to assign" },
                     "confirm": { "type": "boolean", "default": false, "description": "Explicit confirmation when safety gate flags a risky target" },
                     "return_state": { "type": "string", "enum": ["ax", "full", "none"], "default": "none", "description": "Post-action state refresh: none (default, lean receipt), ax (accessibility tree), or full (tree + screenshot)" }
@@ -396,22 +396,22 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "app": { "type": "string" },
-                                "window_id": { "type": "integer", "minimum": 1 },
-                                "element_id": { "type": "string" },
-                                "element_index": { "type": "integer", "minimum": 1 },
-                                "shape": { "type": "string", "enum": ["box", "circle", "arrow", "badge"], "default": "box" },
-                                "label": { "type": "string" },
-                                "color": { "type": "string" },
-                                "step": { "type": "integer", "minimum": 1 },
-                                "x": { "type": "number" },
-                                "y": { "type": "number" },
-                                "width": { "type": "number" },
-                                "height": { "type": "number" },
-                                "to_x": { "type": "number" },
-                                "to_y": { "type": "number" },
-                                "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window" },
-                                "screenshot_id": { "type": "string" }
+                                "app": { "type": "string", "description": "Target app name, executable, title, or PID for this item" },
+                                "window_id": { "type": "integer", "minimum": 1, "description": "Target window_id for this item" },
+                                "element_id": { "type": "string", "description": "Element ID from get_app_state or query_elements to highlight" },
+                                "element_index": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Element index to highlight" },
+                                "shape": { "type": "string", "enum": ["box", "circle", "arrow", "badge"], "default": "box", "description": "Annotation shape to draw" },
+                                "label": { "type": "string", "description": "Optional text label displayed alongside the annotation" },
+                                "color": { "type": "string", "description": "Highlight color (hex like #22c55e or named color)" },
+                                "step": { "type": "integer", "minimum": 1, "maximum": 999, "description": "Optional numeric step badge" },
+                                "x": { "type": "number", "description": "Anchor X coordinate" },
+                                "y": { "type": "number", "description": "Anchor Y coordinate" },
+                                "width": { "type": "number", "description": "Box/circle width" },
+                                "height": { "type": "number", "description": "Box/circle height" },
+                                "to_x": { "type": "number", "description": "Arrow endpoint X coordinate" },
+                                "to_y": { "type": "number", "description": "Arrow endpoint Y coordinate" },
+                                "coord_space": { "type": "string", "enum": ["window", "screenshot", "screen", "normalized"], "default": "window", "description": "Coordinate space for this annotation item" },
+                                "screenshot_id": { "type": "string", "description": "Cached screenshot ID when coord_space=\"screenshot\"" }
                             },
                             "additionalProperties": false
                         }
@@ -436,8 +436,8 @@ pub fn all_tool_definitions() -> Vec<DesktopToolDef> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "tool": { "type": "string", "enum": ["click", "hover", "type_text", "press_key", "scroll", "drag", "perform_secondary_action", "set_value", "focus_window", "move_window", "wait", "wait_for_state"] },
-                                "args": { "type": "object" },
+                                "tool": { "type": "string", "enum": ["click", "hover", "type_text", "press_key", "scroll", "drag", "perform_secondary_action", "set_value", "focus_window", "move_window", "wait", "wait_for_state"], "description": "Desktop Pilot tool name to execute for this step" },
+                                "args": { "type": "object", "description": "Tool arguments object matching the chosen step tool's schema" },
                                 "ms": { "type": "integer", "minimum": 10, "maximum": 10000, "description": "Wait duration in ms when tool=\"wait\"" },
                                 "optional": { "type": "boolean", "default": false, "description": "If true, log and skip step failure instead of aborting the batch" }
                             },

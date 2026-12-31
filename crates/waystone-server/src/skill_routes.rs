@@ -28,11 +28,23 @@ pub fn router() -> Router<AppState> {
         )
 }
 
-fn parse_filter_and_query(raw: Option<&str>) -> (SkillListQuery, bool) {
+fn validate_skill_path_param(raw: &str) -> Result<String, &'static str> {
+    let qname = raw.trim_start_matches('/').trim();
+    if qname.is_empty()
+        || qname.len() > 256
+        || qname.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '\\'))
+        || qname.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err("Invalid skill identifier");
+    }
+    Ok(qname.to_string())
+}
+
+fn parse_filter_and_query(raw: Option<&str>) -> Result<(SkillListQuery, bool), String> {
     let mut query = SkillListQuery::default();
     let mut include_content = false;
     let Some(qs) = raw else {
-        return (query, include_content);
+        return Ok((query, include_content));
     };
 
     for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
@@ -46,15 +58,18 @@ fn parse_filter_and_query(raw: Option<&str>) -> (SkillListQuery, bool) {
             "plugin" if !val.is_empty() => query.filter.plugin = Some(val.to_string()),
             "source" if !val.is_empty() => query.filter.source = Some(val.to_string()),
             "available" | "available_only" => {
-                if let Ok(b) = val.parse::<bool>() {
-                    query.filter.available_only = Some(b);
-                }
+                let b = val
+                    .parse::<bool>()
+                    .map_err(|_| format!("Invalid `{key}` query parameter: expected true or false"))?;
+                query.filter.available_only = Some(b);
             }
             "sort" => {
                 if val.eq_ignore_ascii_case("usage") {
                     query.sort = SortBy::Usage;
                 } else if val.eq_ignore_ascii_case("name") {
                     query.sort = SortBy::Name;
+                } else {
+                    return Err("Invalid `sort` query parameter: expected `name` or `usage`".into());
                 }
             }
             "order" => {
@@ -62,35 +77,50 @@ fn parse_filter_and_query(raw: Option<&str>) -> (SkillListQuery, bool) {
                     query.order = Some(SortOrder::Asc);
                 } else if val.eq_ignore_ascii_case("desc") {
                     query.order = Some(SortOrder::Desc);
+                } else {
+                    return Err("Invalid `order` query parameter: expected `asc` or `desc`".into());
                 }
             }
             "page" => {
-                if let Ok(p) = val.parse::<usize>() {
-                    query.page = p.max(1);
-                }
+                let p = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| "Invalid `page` query parameter: expected integer >= 1".to_string())?;
+                query.page = p;
             }
             "page_size" | "limit" | "per_page" => {
-                if let Ok(ps) = val.parse::<usize>() {
-                    query.page_size = ps.clamp(1, 100);
-                }
+                let ps = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| (1..=100).contains(&n))
+                    .ok_or_else(|| {
+                        format!("Invalid `{key}` query parameter: expected integer between 1 and 100")
+                    })?;
+                query.page_size = ps;
             }
             "include_content" => {
-                if let Ok(b) = val.parse::<bool>() {
-                    include_content = b;
-                }
+                include_content = val.parse::<bool>().map_err(|_| {
+                    "Invalid `include_content` query parameter: expected true or false".to_string()
+                })?;
             }
             _ => {}
         }
     }
 
-    (query, include_content)
+    Ok((query, include_content))
 }
 
 async fn list_skills_handler(
     State(state): State<AppState>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let (query, _) = parse_filter_and_query(raw.as_deref());
+    let (query, _) = match parse_filter_and_query(raw.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
     match state.gateway.skills().list_skills(&query) {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => (
@@ -106,14 +136,24 @@ async fn get_skill_handler(
     Path(raw_qname): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let (_, include_content) = parse_filter_and_query(raw.as_deref());
-    let qname = raw_qname.trim_start_matches('/').to_string();
+    let (_, include_content) = match parse_filter_and_query(raw.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
+    let qname = match validate_skill_path_param(&raw_qname) {
+        Ok(q) => q,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
 
     match state.gateway.skills().get_skill(&qname, include_content, false) {
         Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("Skill `{qname}` not found") })),
+            Json(json!({ "error": "Skill not found" })),
         )
             .into_response(),
         Err(err) => (
@@ -175,7 +215,12 @@ async fn facets_handler(
     State(state): State<AppState>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let (query, _) = parse_filter_and_query(raw.as_deref());
+    let (query, _) = match parse_filter_and_query(raw.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
     let filter: SkillFilter = query.filter;
     match state.gateway.skills().get_facets(&filter) {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
@@ -313,14 +358,19 @@ async fn delete_skill_handler(
     if !crate::mcp_routes::is_allowed_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Forbidden Origin").into_response();
     }
-    let qname = raw_qname.trim_start_matches('/').to_string();
+    let qname = match validate_skill_path_param(&raw_qname) {
+        Ok(q) => q,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
 
     let detail = match state.gateway.skills().get_skill(&qname, false, false) {
         Ok(Some(d)) => d,
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(json!({ "error": format!("Skill `{qname}` not found") })),
+                Json(json!({ "error": "Skill not found" })),
             )
                 .into_response();
         }
@@ -336,7 +386,7 @@ async fn delete_skill_handler(
     if !(detail.source.starts_with("link") || detail.source.starts_with("import:")) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("Bundled or local watched skill `{}` cannot be deleted via API", detail.qualified_name) })),
+            Json(json!({ "error": "Skill cannot be deleted via API (only linked or imported skills can be deleted)." })),
         )
             .into_response();
     }
@@ -674,5 +724,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_hardening_rejects_bad_origin_query_params_and_path_injection() {
+        let (app, _gw, _dir) = test_router_with_gw();
+
+        // Cross-origin rejected globally including /health and /api/skills.
+        for uri in ["/health", "/api/skills"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("origin", "http://evil.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for {uri}");
+        }
+
+        // Invalid query params return 400 Bad Request instead of silently returning 200.
+        for bad_qs in [
+            "/api/skills?limit=abc",
+            "/api/skills?limit=0",
+            "/api/skills?page=-1",
+            "/api/skills?page_size=100000",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_qs).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_qs}"
+            );
+        }
+
+        // Path traversal / HTML reflection rejected cleanly without echoing payload.
+        let xss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/%3Cscript%3Ealert(1)%3C%2Fscript%3E")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(xss.status(), StatusCode::BAD_REQUEST);
+        let xss_body = String::from_utf8_lossy(
+            &xss.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .to_string();
+        assert!(!xss_body.contains("<script>"));
+
+        // Accept: text/html on POST /mcp returns 406 Not Acceptable.
+        let bad_accept = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/html")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_accept.status(), StatusCode::NOT_ACCEPTABLE);
+
+        // Oversized >512 KiB body returns 413 Payload Too Large.
+        let big = vec![b'a'; 600 * 1024];
+        let too_big = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(big))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // JSON-RPC unknown method returns JSON (not SSE) even when Accept includes text/event-stream.
+        let unknown_rpc = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":9,"method":"bogus/method"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_rpc.status(), StatusCode::OK);
+        let ct = unknown_rpc
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("application/json"), "expected JSON error, got {ct}");
     }
 }
