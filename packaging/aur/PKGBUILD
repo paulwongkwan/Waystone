@@ -1,6 +1,6 @@
 # Maintainer: Paul Wong Kwan <https://github.com/paulwongkwan>
 pkgname=waystone-bin
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="Native Rust MCP & Agent Skills Gateway with built-in Computer Use (Desktop Pilot)"
 arch=('x86_64' 'aarch64')
@@ -19,8 +19,8 @@ provides=('waystone')
 conflicts=('waystone')
 source_x86_64=("${url}/releases/download/v${pkgver}/Waystone-${pkgver}-linux-x86_64.tar.gz")
 source_aarch64=("${url}/releases/download/v${pkgver}/Waystone-${pkgver}-linux-aarch64.tar.gz")
-sha256sums_x86_64=('b7b81a64f19374e6c2676cf40cbbec271b1f2630c261366bec27544980b73708')
-sha256sums_aarch64=('844bfc32f340688d44039e8b3bcf91737d2773a72c49c1bd881ff0cc342e25b5')
+sha256sums_x86_64=('306e00b7bf74779c265b7537c677e68604cb1e3fda79c46464c1a7333f593a75')
+sha256sums_aarch64=('204df3c55d779c396338671b08184cf059645f7c9698c4acc2979057d2a4bb9e')
 
 package() {
   local bin_path

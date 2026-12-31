@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![Release](https://img.shields.io/badge/release-v1.0.1-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1)
+[![Release](https://img.shields.io/badge/release-v1.0.2-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.2)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint%20Native-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
@@ -270,31 +270,31 @@ flowchart LR
 
 ### Windows 10 / 11 (`x64` & `ARM64`)
 
-1. **Installer *(Recommended)***: Download **`Waystone-1.0.1-x64-setup.exe`** (or **`Waystone-1.0.1-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
+1. **Installer *(Recommended)***: Download **`Waystone-1.0.2-x64-setup.exe`** (or **`Waystone-1.0.2-arm64-setup.exe`** for Windows on ARM) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.2). Per-user install (no Administrator privileges required), optional Desktop shortcut & Windows login autostart.
 2. **Scoop**:
    ```powershell
    scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
    ```
-3. **Portable ZIP**: Download **`Waystone-1.0.1-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
+3. **Portable ZIP**: Download **`Waystone-1.0.2-x64-portable.zip`** (or **`-arm64-portable.zip`**), extract anywhere, and run `waystone.exe`. Data lives cleanly in `%APPDATA%\Waystone\` (or your custom Data Directory).
 4. **WinGet**: *Official manifest submitted ([microsoft/winget-pkgs#521102](https://github.com/microsoft/winget-pkgs/pull/521102)) — `winget install waystone` (or `winget install prism6.Waystone`) will be available once merged.*
 
 ### Linux (`x86_64` & `aarch64` ARM64, X11 & Wayland)
 
-1. **AppImage *(Universal)***: Download **`Waystone-1.0.1-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1), then run:
+1. **AppImage *(Universal)***: Download **`Waystone-1.0.2-linux-x86_64.AppImage`** (or **`-linux-aarch64.AppImage`**) from [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.2), then run:
    ```bash
-   chmod +x Waystone-1.0.1-linux-x86_64.AppImage
-   ./Waystone-1.0.1-linux-x86_64.AppImage
+   chmod +x Waystone-1.0.2-linux-x86_64.AppImage
+   ./Waystone-1.0.2-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu (`.deb`)**:
    ```bash
-   sudo apt install ./Waystone-1.0.1-linux-amd64.deb   # or Waystone-1.0.1-linux-arm64.deb on ARM64
+   sudo apt install ./Waystone-1.0.2-linux-amd64.deb   # or Waystone-1.0.2-linux-arm64.deb on ARM64
    ```
 3. **Arch Linux (`PKGBUILD`)**:
    ```bash
    curl -LO https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/aur/PKGBUILD
    makepkg -si
    ```
-4. **Portable Tarball**: Download **`Waystone-1.0.1-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
+4. **Portable Tarball**: Download **`Waystone-1.0.2-linux-x86_64.tar.gz`** (or **`-linux-aarch64.tar.gz`**), extract, and run `./waystone`. Data lives in `~/.config/Waystone/` (or `$XDG_CONFIG_HOME/Waystone/`).
 
 ### Build from Source (Windows & Linux; macOS community build)
 
@@ -307,14 +307,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "1.0.1" -Arch x64
-.\scripts\build-installer.ps1 -Version "1.0.1" -Arch arm64
+.\scripts\build-installer.ps1 -Version "1.0.2" -Arch x64
+.\scripts\build-installer.ps1 -Version "1.0.2" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 or aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 1.0.1
+bash scripts/build-linux.sh 1.0.2
 ```
 
 ### Runtime Prerequisites *(Optional, Per Plugin Type)*

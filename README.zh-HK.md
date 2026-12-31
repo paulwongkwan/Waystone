@@ -9,7 +9,7 @@
 
 [English](README.md) · [繁體中文（香港）](README.zh-HK.md)
 
-[![發佈版本](https://img.shields.io/badge/發佈-v1.0.1-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1)
+[![發佈版本](https://img.shields.io/badge/發佈-v1.0.2-2563EB?style=for-the-badge&logo=github)](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.2)
 [![Windows](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078D4?style=for-the-badge&logo=windows)](https://github.com/paulwongkwan/Waystone/releases)
 [![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/paulwongkwan/Waystone/releases)
 [![技術架構](https://img.shields.io/badge/Rust-Slint%20原生介面-F97316?style=for-the-badge&logo=rust)](Cargo.toml)
@@ -270,31 +270,31 @@ flowchart LR
 
 ### Windows 10 / 11（`x64` 與 `ARM64`）
 
-1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1) 下載 **`Waystone-1.0.1-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-1.0.1-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
+1. **安裝程式 *（建議）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.2) 下載 **`Waystone-1.0.2-x64-setup.exe`**（或 Windows ARM64 專用 **`Waystone-1.0.2-arm64-setup.exe`**）。預設單一使用者安裝，毋須系統管理員權限，可選擇建立桌面捷徑及登入自動啟動。
 2. **Scoop**：
    ```powershell
    scoop install https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/scoop/waystone.json
    ```
-3. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.1-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
+3. **免安裝便攜版 ZIP**：下載 **`Waystone-1.0.2-x64-portable.zip`**（或 **`-arm64-portable.zip`**），解壓後直接執行 `waystone.exe`。設定檔與資料庫仍儲存於 `%APPDATA%\Waystone\`（或自訂資料目錄）。
 4. **WinGet**：*官方清單已提交審核（[microsoft/winget-pkgs#521102](https://github.com/microsoft/winget-pkgs/pull/521102)）— 合併後即可透過 `winget install waystone`（或 `winget install prism6.Waystone`）安裝。*
 
 ### Linux（`x86_64` 與 `aarch64` ARM64，支援 X11 與 Wayland）
 
-1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.1) 下載 **`Waystone-1.0.1-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
+1. **AppImage *（通用版）***：前往 [GitHub Releases](https://github.com/paulwongkwan/Waystone/releases/tag/v1.0.2) 下載 **`Waystone-1.0.2-linux-x86_64.AppImage`**（或 **`-linux-aarch64.AppImage`**），然後執行：
    ```bash
-   chmod +x Waystone-1.0.1-linux-x86_64.AppImage
-   ./Waystone-1.0.1-linux-x86_64.AppImage
+   chmod +x Waystone-1.0.2-linux-x86_64.AppImage
+   ./Waystone-1.0.2-linux-x86_64.AppImage
    ```
 2. **Debian / Ubuntu（`.deb`）**：
    ```bash
-   sudo apt install ./Waystone-1.0.1-linux-amd64.deb   # ARM64 請改用 Waystone-1.0.1-linux-arm64.deb
+   sudo apt install ./Waystone-1.0.2-linux-amd64.deb   # ARM64 請改用 Waystone-1.0.2-linux-arm64.deb
    ```
 3. **Arch Linux（`PKGBUILD`）**：
    ```bash
    curl -LO https://raw.githubusercontent.com/paulwongkwan/Waystone/main/packaging/aur/PKGBUILD
    makepkg -si
    ```
-4. **免安裝壓縮檔**：下載 **`Waystone-1.0.1-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
+4. **免安裝壓縮檔**：下載 **`Waystone-1.0.2-linux-x86_64.tar.gz`**（或 **`-linux-aarch64.tar.gz`**）解壓後執行 `./waystone`。資料儲存於 `~/.config/Waystone/`（或 `$XDG_CONFIG_HOME/Waystone/`）。
 
 ### 從原始碼建置（Windows 與 Linux；macOS 可自行從原始碼建置）
 
@@ -307,14 +307,14 @@ flowchart LR
 cargo test --workspace
 cargo build --release
 .\target\release\waystone.exe
-.\scripts\build-installer.ps1 -Version "1.0.1" -Arch x64
-.\scripts\build-installer.ps1 -Version "1.0.1" -Arch arm64
+.\scripts\build-installer.ps1 -Version "1.0.2" -Arch x64
+.\scripts\build-installer.ps1 -Version "1.0.2" -Arch arm64
 ```
 
 ```bash
 # Linux (x86_64 或 aarch64)
 cargo test --workspace
-bash scripts/build-linux.sh 1.0.1
+bash scripts/build-linux.sh 1.0.2
 ```
 
 ### 執行期選用前置需求 *（視乎啟用的 MCP 類型）*
